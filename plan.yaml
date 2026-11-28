@@ -158786,3 +158786,619 @@ phases:
 
       - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
       -> pass (0 drift).'
+- id: larva_0_9_tui_ansi_and_wait_ux
+  name: Larva 0.9.0 Pi TUI ANSI Safety & Wait UX
+  status: done
+  gate: Gate reviewer confirms S1-S2 & U1-U5, passing LARVA_TEST_CHROME full npm test,
+    npm run typecheck, npm run build -- --check-only, git diff --exit-code plugins/codex/,
+    npm pack --dry-run 7-file & pi-tui isolation checks, and ANSI frame verification
+    across Pi Box, SelectList, and narrow modalFrame.
+  depends_on:
+  - larva_0_9_nunc_interop_closure
+  steps:
+  - id: l09t.tui_ansi_and_wait_ux
+    name: Pi TUI ANSI-safe truncation, wait live progress, and tool-card UX
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [S1] src/pi-extension.ts & src/ui/pi-selector-tui.ts — import terminalText
+      directly from ./ui/pi-tui-chrome.ts in src/pi-extension.ts; delete the pass-through
+      `export { terminalText }` re-export in src/ui/pi-selector-tui.ts.
+
+      - [S2] src/ui/pi-tui-chrome.ts, src/ui/pi-subagent-console-tui.ts, src/ui/pi-message-views.ts
+      — consolidate `truncatePlain(text, maxWidth, ellipsis?)` (plain-text truncation
+      matching `@earendil-works/pi-tui` `visibleWidth` rules with zero ANSI/SGR escape
+      sequences, including zero `\x1b[0m`) and `shortTaskId(taskId)` in src/ui/pi-tui-chrome.ts;
+      replace duplicate inline task_id slicing in src/ui/pi-subagent-console-tui.ts
+      (`short`) and src/ui/pi-message-views.ts.
+
+      - [U1] src/ui/pi-message-views.ts:piToolRenderers (`larva_subagent` `renderCall`)
+      — return a width-aware component using `truncatePlain` against live `width`
+      for `task` preview and `task_id` (zero `\x1b[0m` inside Pi `Box`).
+
+      - [U2] src/ui/pi-selector-tui.ts:selectOption (`SelectList` `truncatePrimary`)
+      — use `truncatePlain` instead of `truncateToWidth` so selected `(current)` highlight
+      styling is preserved without premature `\x1b[0m`.
+
+      - [U3] src/ui/pi-tui-chrome.ts:modalFrame (`edge()`) — use `truncatePlain(middle,
+      box - 2, "")` inside `color(...)` so narrow modal top borders retain foreground
+      color through the closing corner.
+
+      - [U4] src/ui/pi-message-views.ts:piToolRenderers & src/surfaces/pi-tools.ts:registerPiTools
+      — width-aware zero-`\x1b[0m` `renderCall` across all 7 Pi tools (`larva_personas`,
+      `larva_persona_switch`, `larva_subagent`, `larva_subagent_wait`, `larva_subagent_status`,
+      `larva_subagent_activity`, `larva_subagent_cancel`); wire live `onUpdate` partial
+      snapshots for `larva_subagent_wait` via `supervisor.subscribe` (unsubscribed
+      in `try/finally`, preserving wait semantics, watchdogs, and final model-facing
+      JSON); render rich collapsed/partial `renderResult` for `larva_subagent_wait`,
+      `larva_subagent`, `larva_subagent_status`, and `larva_subagent_activity`.
+
+      - [U5] tests/integration/pi-extension-surface.test.ts — discriminating regressions
+      for Pi `Box` zero-`\x1b[0m`, `SelectList` selected `(current)` highlight preservation,
+      narrow `modalFrame` border preservation, `larva_subagent_wait` `renderCall`/`onUpdate`/ready/timeout
+      `renderResult`, and sibling tool cards.
+
+      - Artifacts: rebuild `dist/` and `plugins/codex/dist/*` with `npm run build`
+      and keep committed `plugins/codex/` clean against `npm run build -- --check-only`.
+
+
+      Implementation Notes:
+
+      - `@earendil-works/pi-tui` `truncateToWidth` appends `\x1b[0m` on truncation,
+      which breaks outer Pi `Box` backgrounds, `SelectList` selected highlight, and
+      `modalFrame` border foreground color; `truncatePlain` operates on sanitized
+      plain text without emitting SGR resets.
+
+      - In `src/surfaces/pi-tools.ts:register`, thread the `onUpdate` callback (currently
+      `_update`) only to `larva_subagent_wait`, emit snapshots derived from `supervisor.status`
+      / observed runs without mutating watchdog timers or altering `supervisor.wait`
+      return values, and always unsubscribe in `finally`.
+
+      - Preserve zero `@earendil-works/pi-tui` references in `src/core/**`, `src/store/**`,
+      `src/runtime/**`, `src/activity/**`, and all `.mjs` bundles.
+
+
+      Boundary:
+
+      - owner: frontend-engineer
+
+      - scope.allowed_paths: ["src/ui/pi-tui-chrome.ts", "src/ui/pi-selector-tui.ts",
+      "src/ui/pi-subagent-console-tui.ts", "src/ui/pi-message-views.ts", "src/pi-extension.ts",
+      "src/surfaces/pi-tools.ts", "plugins/codex/dist/**", "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - effects: local repo edits and build artifact regeneration only; hermetic temporary
+      LARVA_HOME / Pi fixtures only (never touch host ~/.larva or ~/.pi/agent/settings.json).
+
+
+      Admit:
+
+      - Clean `npm run typecheck`, `node --test tests/integration/pi-extension-surface.test.ts`,
+      `npm run build`, `npm run build -- --check-only`, `git diff --exit-code plugins/codex/`
+      on the committed tree, and `npm pack --dry-run` 7-file & `@earendil-works/pi-tui`
+      isolation verification.
+
+
+      Recovery:
+
+      - Keep uncommitted fixes confined to `scope.allowed_paths`; if a build or contract
+      contradiction arises, pause and report with exact failing assertion/command
+      without broadening scope.'
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      && npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      && npm pack --dry-run
+    refs:
+    - src/ui/pi-tui-chrome.ts
+    - src/ui/pi-selector-tui.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/pi-message-views.ts
+    - src/pi-extension.ts
+    - src/surfaces/pi-tools.ts
+    - tests/integration/pi-extension-surface.test.ts
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-11-28T18:40:32.971182Z'
+    done_at: '2026-11-28T18:49:37.983345+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 745f25d9f85766c93ea4f496c688459994dc7895 (ff onto v0.9; worktree removed;
+      +601/-127 lines across 8 files including plugins/codex/dist/pi-extension.js)
+
+
+      Changes:
+
+      - [S1] src/pi-extension.ts & src/ui/pi-selector-tui.ts: imported terminalText
+      directly from ./ui/pi-tui-chrome.ts and removed pass-through re-export.
+
+      - [S2] src/ui/pi-tui-chrome.ts, src/ui/pi-subagent-console-tui.ts, src/ui/pi-message-views.ts:
+      added truncatePlain (zero ANSI/SGR escape sequences) and shortTaskId, removing
+      duplicate inline slicing.
+
+      - [U1] src/ui/pi-message-views.ts: larva_subagent renderCall returns width-aware
+      component using truncatePlain against live width (zero \x1b[0m inside Pi Box).
+
+      - [U2] src/ui/pi-selector-tui.ts: SelectList.truncatePrimary uses truncatePlain,
+      preserving accent + bold across …, (current), and description.
+
+      - [U3] src/ui/pi-tui-chrome.ts: modalFrame edge() uses truncatePlain(middle,
+      box - 2, "") inside color(...), keeping BORDER_FG cyan through ╮.
+
+      - [U4] src/ui/pi-message-views.ts & src/surfaces/pi-tools.ts: width-aware zero-\x1b[0m
+      renderCall across all 7 tools, live onUpdate partial snapshots for larva_subagent_wait
+      via supervisor.subscribe (unsubscribed in try/finally), and rich collapsed/partial
+      renderResult across wait/subagent/status/activity.
+
+      - [U5] tests/integration/pi-extension-surface.test.ts: added Pi Box zero-\x1b[0m,
+      SelectList selected (current) highlight, narrow modalFrame border, larva_subagent_wait
+      renderCall/onUpdate/ready/timeout, and sibling tool-card regressions.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/integration/pi-extension-surface.test.ts -> 27/27 pass (including
+      installed Pi RPC partial update arrival before timeout)
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift)
+
+      - npm pack --dry-run -> 7 files; 0 pi-tui in .mjs; 0 YAML in child-rpc-preload.mjs.'
+  - id: l09t.gate
+    name: Gate review for Pi TUI ANSI safety and wait UX
+    status: done
+    description: 'step_type: gate
+
+      repo_change_policy: no_repo_change
+
+
+      Deliver:
+
+      - Independent read-only acceptance review verifying complete closure of S1-S2
+      and U1-U5 across `src/ui/pi-tui-chrome.ts`, `src/ui/pi-selector-tui.ts`, `src/ui/pi-subagent-console-tui.ts`,
+      `src/ui/pi-message-views.ts`, `src/pi-extension.ts`, `src/surfaces/pi-tools.ts`,
+      `plugins/codex/dist/**`, and `tests/integration/pi-extension-surface.test.ts`.
+
+      - Verify zero `\x1b[0m` ANSI bleed across Pi `Box` tool calls (all 7 tools),
+      `SelectList` selected `(current)` rows, and narrow `modalFrame` borders; verify
+      `larva_subagent_wait` `onUpdate` subscription cleanup (`try/finally`) and unchanged
+      wait semantics / final model JSON.
+
+      - Execute full suite with `LARVA_TEST_CHROME`, typecheck, build check-only,
+      committed `plugins/codex/` diff check, and `npm pack --dry-run` 7-file tarball
+      & `@earendil-works/pi-tui` `.mjs` bundle isolation checks.
+
+
+      Boundary:
+
+      - owner: gate-reviewer
+
+      - repo_change_policy: no_repo_change (read-only inspection and test execution
+      only; never modify tracked files, host ~/.larva, or ~/.pi/agent/settings.json).
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+
+      Admit:
+
+      - Observed green receipts for all gate commands plus source-grounded verification
+      of S1-S2, U1-U5, and ANSI frame invariants; reject with exact file:line counterexamples
+      on any gap.
+
+
+      Recovery:
+
+      - Report blocking defects cleanly without mutating the repository so the parent
+      orchestrator can schedule a bounded repair step.'
+    verification: LARVA_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google
+      Chrome" npm test && npm run typecheck && npm run build -- --check-only && git
+      diff --exit-code plugins/codex/ && npm pack --dry-run
+    refs:
+    - src/ui/pi-tui-chrome.ts
+    - src/ui/pi-selector-tui.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/pi-message-views.ts
+    - src/pi-extension.ts
+    - src/surfaces/pi-tools.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - l09t.wait_settle_order_fix
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-11-28T19:29:12.126124Z'
+    done_at: '2026-11-28T19:31:01.160911+00:00'
+    evidence: 'Gate report validated: /tmp/larva-0.9-tui-ansi-gate/report.json (status=PASS,
+      review_mode=DELTA, target_ref=git:a6cd1897bcd5ec02e9f7bd36628887decba0f0a8,
+      valid=true, binding_checked=true, evidence_disposition=POSITIVE_GATE_EVIDENCE).
+
+
+      All 7 requirements PROVEN (0 findings):
+
+      - S1-REMOVE-TERMINALTEXT-REEXPORT: PROVEN (direct import in src/pi-extension.ts,
+      re-export removed from src/ui/pi-selector-tui.ts).
+
+      - S2-CONSOLIDATE-TRUNCATEPLAIN-AND-SHORTTASKID: PROVEN (truncatePlain and shortTaskId
+      consolidated in src/ui/pi-tui-chrome.ts).
+
+      - U1-SUBAGENT-RENDERCALL-WIDTH-ZERO-RESET: PROVEN (width-aware renderCall across
+      all 7 tools with zero \x1b[0m inside Pi Box).
+
+      - U2-SELECTLIST-SELECTED-STYLE-PRESERVATION: PROVEN (SelectList selected (current)
+      row preserves accent+bold across ellipsis and description).
+
+      - U3-MODALFRAME-NARROW-BORDER-COLOR: PROVEN (modalFrame narrow border preserves
+      BORDER_FG through closing ╮).
+
+      - U4-WAIT-LIVE-UPDATES-AND-TOOL-CARD-UX: PROVEN (native Pi RPC readiness/abort
+      probe returned ready: true without stale ready: false partial; two-child startup-failure
+      probe reported failed/failed/inline while sibling stayed pending; genuine eviction
+      emits evicted; shared waitStatusMatches/isTerminal predicates; observed_at clock-stable
+      historical cards).
+
+      - U5-REGRESSIONS-FULL-SUITE-AND-PACK: PROVEN (57/57 targeted tests on a6cd1897
+      + retained 75/75 on aba6e929 & 242/242 Chrome npm test on 1c7e8d05; typecheck,
+      build --check-only, git diff --exit-code plugins/codex/, 7-file npm pack --dry-run,
+      0 pi-tui in .mjs, 0 YAML in preload).'
+  - id: l09t.wait_ux_fix
+    name: Fix wait onUpdate output_state, shared readiness predicates, and historical
+      elapsed drift
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [U4-OUTPUT-STATE-LOST-IN-NATIVE-WAIT-PARTIALS] src/surfaces/pi-tools.ts:waitWithProgress
+      — include `output_state` on each projected `onUpdate` wait run and in the deduplication
+      signature so `output_state`-only transitions (`pending` -> `inline`/`artifactized`/`delivery_failed`/`evicted`)
+      emit while pending without carrying full output payloads (`result_text`/`result_preview`).
+
+      - [U4-DUPLICATED-WAIT-STATUS-PREDICATES] src/runtime/outbox.ts, src/runtime/supervisor.ts:wait,
+      src/ui/pi-message-views.ts:piToolRenderers — share canonical terminal and wait-readiness/error
+      predicates alongside `isTerminal` in `src/runtime/outbox.ts` across `supervisor.ts`
+      and `pi-message-views.ts`, deleting duplicate `failedRun`/`terminalRun` helpers
+      in `src/ui/pi-message-views.ts`.
+
+      - [U4-HISTORICAL-ELAPSED-DRIFT] src/ui/pi-message-views.ts:waitRunLine & `renderResult`
+      — render wait elapsed durations from a snapshot observation timestamp (`observed_at`
+      / `ended_at` / `updated_at`) rather than `Date.now()` on historical rerenders
+      so settled elapsed labels never drift across redraws.
+
+      - [Tests] tests/integration/pi-extension-surface.test.ts — add discriminating
+      tests for `output_state` in `onUpdate` (including `output_state`-only transitions
+      and two-child wait), shared readiness/error classification across `success`/`failed`/`cancelled`/non-terminal
+      runs, and stable elapsed rendering across historical rerenders.
+
+      - [Artifacts] Rebuild `dist/` and `plugins/codex/dist/*` via `npm run build`
+      and verify tracked Codex artifacts match cleanly.
+
+
+      Implementation Notes:
+
+      - `src/ui/pi-subagent-console-tui.ts` already imports `isTerminal` from `../runtime/outbox.ts`;
+      keep the dependency direction `ui -> runtime` and preserve zero `@earendil-works/pi-tui`
+      references in `src/runtime/**` and all `.mjs` bundles.
+
+      - Keep final model-facing `SubagentWaitOutput` JSON (`ready`, `timed_out`, `runs`)
+      intact and keep `waitWithProgress` partial updates free of full output text.
+
+      - For `U4-HISTORICAL-ELAPSED-DRIFT`, avoid calling `Date.now()` inside `render(width)`
+      on settled/historical snapshots (`!isPartial`), anchoring elapsed duration to
+      the recorded snapshot observation timestamp (`observed_at` / `ended_at` / `updated_at`)
+      so repeated renders produce identical text.
+
+
+      Boundary:
+
+      - owner: frontend-engineer
+
+      - scope.allowed_paths: ["src/surfaces/pi-tools.ts", "src/ui/pi-message-views.ts",
+      "src/runtime/outbox.ts", "src/runtime/supervisor.ts", "plugins/codex/dist/**",
+      "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - effects: local repo edits and build artifact regeneration only; hermetic temporary
+      LARVA_HOME / Pi fixtures only (never touch host ~/.larva or ~/.pi/agent/settings.json).
+
+
+      Admit:
+
+      - Clean `npm run typecheck`, `node --test tests/integration/pi-extension-surface.test.ts`,
+      `npm run build`, `npm run build -- --check-only`, and `git diff --exit-code
+      plugins/codex/` on the committed tree.
+
+
+      Recovery:
+
+      - Keep uncommitted fixes confined to `scope.allowed_paths`; if a contract contradiction
+      arises, pause and report with exact failing assertion/command without broadening
+      scope.'
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      && npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+    refs:
+    - src/surfaces/pi-tools.ts
+    - src/ui/pi-message-views.ts
+    - src/runtime/outbox.ts
+    - src/runtime/supervisor.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - l09t.tui_ansi_and_wait_ux
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-11-28T19:03:36.708622Z'
+    done_at: '2026-11-28T19:08:24.320497+00:00'
+    evidence: 'Artifact:
+
+      - Commit: bf70a52cce4d51c65cb59ec5ef1c3e945984aa9c (ff onto v0.9; worktree removed;
+      +177/-115 lines across 7 files including plugins/codex/dist/*)
+
+
+      Changes:
+
+      - [U4-OUTPUT-STATE-LOST-IN-NATIVE-WAIT-PARTIALS] src/surfaces/pi-tools.ts: included
+      output_state in onUpdate projected wait runs and deduplication signature so
+      output_state-only transitions emit while pending without carrying child output
+      or altering final model JSON.
+
+      - [U4-DUPLICATED-WAIT-STATUS-PREDICATES] src/runtime/outbox.ts, src/runtime/supervisor.ts,
+      src/ui/pi-message-views.ts: shared canonical wait readiness/error classification
+      across supervisor and renderer.
+
+      - [U4-HISTORICAL-ELAPSED-DRIFT] src/surfaces/pi-tools.ts & src/ui/pi-message-views.ts:
+      stamped recorded observation time on wait snapshots so historical rerenders
+      remain clock-stable.
+
+      - Regression tests added in tests/integration/pi-extension-surface.test.ts.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/integration/pi-extension-surface.test.ts -> 27/27 pass
+
+      - Combined Pi extension, MCP, and supervisor suites -> 69/69 pass
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift).'
+  - id: l09t.wait_progress_fix
+    name: Drive Pi wait progress from bound supervisor snapshots
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [U4-REPAIR-REGRESSION-STARTUP-FAILURE-REPORTED-AS-EVICTED] src/runtime/supervisor.ts:SubagentSupervisor.wait
+      & src/surfaces/pi-tools.ts:waitWithProgress — drive native Pi wait progress
+      directly from `SubagentSupervisor.wait`''s bound `RunSnapshot[]` (e.g., via
+      an optional `onProgress` callback on `wait`) and remove the secondary `wait({
+      ...input, timeout_ms: 0 })` + `supervisor.subscribe` + `supervisor.pinned()`
+      polling loop in `waitWithProgress` (`Pi_down`). When a bound two-run wait has
+      one child fail before acceptance while the sibling remains held, partial updates
+      must report the failed row''s actual `status`/`phase`/`output_state` (`failed`/`failed`/`inline`
+      or `cancelled`/`cancelled`/`inline`) rather than synthesizing `output_state:
+      "evicted"`; genuine outbox eviction (`output_state === "evicted"`) must still
+      emit while pending; partials must omit full output payloads (`result_text`/`result_preview`);
+      and final model JSON (`ready`, `timed_out`, `runs`), wait readiness, timeout,
+      abort, and watchdog semantics must remain unchanged.
+
+      - [Tests] tests/integration/pi-extension-surface.test.ts — add a discriminating
+      two-child regression verifying (1) a child failing before acceptance while a
+      sibling stays held reports actual terminal `status`/`phase`/`output_state` (never
+      synthetic `evicted`) in `onUpdate` partials, and (2) genuine outbox eviction
+      (`output_state === "evicted"`) still emits during a pending wait.
+
+      - [Artifacts] Rebuild `dist/` and `plugins/codex/dist/*` via `npm run build`
+      and verify tracked Codex artifacts match cleanly.
+
+
+      Implementation Notes:
+
+      - When a child fails before acceptance (`!accepted`) and cleanup is confirmed,
+      `supervisor.ts` deletes it from `#active` without retaining it in `#outbox`,
+      so `supervisor.pinned()` misses and synthesizes `output_state: "evicted"`, whereas
+      `bound` inside `SubagentSupervisor.wait` retains the live mutated `RunSnapshot`
+      reference.
+
+      - `RunOutbox.retain` mutates `oldest.output_state = "evicted"` directly on the
+      bound `RunSnapshot` object followed by `this.#notify()`, so observing `bound`
+      inside `wait` covers both pre-acceptance failures and genuine outbox evictions.
+
+      - Keep `onProgress` errors isolated (observer failures must never abort or fail
+      `wait`), skip emitting when `timeout_ms === 0` or already ready at entry, and
+      keep zero `@earendil-works/pi-tui` references in `src/runtime/**` and `.mjs`
+      bundles.
+
+
+      Boundary:
+
+      - owner: frontend-engineer
+
+      - scope.allowed_paths: ["src/runtime/supervisor.ts", "src/surfaces/pi-tools.ts",
+      "plugins/codex/dist/**", "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - effects: local repo edits and build artifact regeneration only; hermetic temporary
+      LARVA_HOME / Pi fixtures only (never touch host ~/.larva or ~/.pi/agent/settings.json).
+
+
+      Admit:
+
+      - Clean `npm run typecheck`, `node --test tests/integration/pi-extension-surface.test.ts
+      tests/unit/supervisor.test.ts`, `npm run build`, `npm run build -- --check-only`,
+      and `git diff --exit-code plugins/codex/`.
+
+
+      Recovery:
+
+      - Keep uncommitted fixes confined to `scope.allowed_paths`; if a contract contradiction
+      arises, pause and report with exact failing assertion/command without broadening
+      scope.'
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      tests/unit/supervisor.test.ts && npm run build && npm run build -- --check-only
+      && git diff --exit-code plugins/codex/
+    refs:
+    - src/runtime/supervisor.ts
+    - src/surfaces/pi-tools.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - l09t.wait_ux_fix
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-11-28T19:16:20.109239Z'
+    done_at: '2026-11-28T19:21:05.698069+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 2f216936eadd323604434dbbbb9bd90ee73b9691 (ff onto v0.9; worktree removed;
+      +231/-138 lines across 5 files including plugins/codex/dist/*)
+
+
+      Changes:
+
+      - [U4-REPAIR-REGRESSION-STARTUP-FAILURE-REPORTED-AS-EVICTED] src/runtime/supervisor.ts
+      & src/surfaces/pi-tools.ts: drove waitWithProgress directly from supervisor.wait''s
+      bound RunSnapshot[] via optional onProgress, eliminating the supervisor.pinned()
+      shadow lookup and cache-miss evicted synthesis.
+
+      - Verified pre-acceptance startup failure reports failed/failed/inline while
+      sibling stays pending, genuine outbox eviction still emits evicted, partials
+      exclude full output, and final model JSON/readiness/timeouts remain unchanged.
+
+      - Added discriminating two-child regression in tests/integration/pi-extension-surface.test.ts.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/integration/pi-extension-surface.test.ts tests/unit/supervisor.test.ts
+      -> 57/57 pass
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift).'
+  - id: l09t.wait_settle_order_fix
+    name: Check wait completion before emitting progress in SubagentSupervisor.#observe
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [U4-WAIT-SETTLE-ORDER] src/runtime/supervisor.ts:SubagentSupervisor.#observe
+      (`notify`) — check `if (done()) { finish(); return; }` BEFORE invoking `onProgress?.()`
+      so that once the wait condition is satisfied (`done() === true`), `#observe`
+      settles immediately without emitting a spurious `ready: false` partial update
+      for the final transition (preventing a synchronous peer `ctx.abort()` inside
+      `onUpdate` from cancelling an already-ready wait). Keep initial pending progress
+      emission (`if (onProgress) notify()` when `!done()`), non-terminal intermediate
+      updates, observer error isolation, `timeout_ms === 0` / already-ready skip,
+      abort handling, and final model JSON (`ready`, `timed_out`, `runs`) unchanged.
+
+      - [Tests] tests/integration/pi-extension-surface.test.ts — add a discriminating
+      regression test verifying that when the final required child completes, no `ready:
+      false` partial update is emitted after readiness, including when an `onUpdate`
+      callback calls `ctx.abort()` (the wait must resolve with `ready: true` rather
+      than failing with `LARVA_CHILD_CANCELLED`).
+
+      - [Artifacts] Rebuild `dist/` and `plugins/codex/dist/*` via `npm run build`
+      and verify tracked Codex artifacts match cleanly.
+
+
+      Implementation Notes:
+
+      - In `src/runtime/supervisor.ts` (`#observe`), `notify` currently calls `onProgress?.()`
+      before `if (done()) finish()`. Reordering to `if (done()) { finish(); return;
+      }` first settles immediately on the final transition while `if (onProgress)
+      notify()` still emits the initial pending snapshot because `#observe` already
+      returns early when `done()` is true at entry.
+
+      - Keep zero `@earendil-works/pi-tui` references in `src/runtime/**` and `.mjs`
+      bundles.
+
+
+      Boundary:
+
+      - owner: frontend-engineer
+
+      - scope.allowed_paths: ["src/runtime/supervisor.ts", "plugins/codex/dist/**",
+      "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - effects: local repo edits and build artifact regeneration only; hermetic temporary
+      LARVA_HOME / Pi fixtures only (never touch host ~/.larva or ~/.pi/agent/settings.json).
+
+
+      Admit:
+
+      - Clean `npm run typecheck`, `node --test tests/integration/pi-extension-surface.test.ts
+      tests/unit/supervisor.test.ts`, `npm run build`, `npm run build -- --check-only`,
+      and `git diff --exit-code plugins/codex/`.
+
+
+      Recovery:
+
+      - Keep uncommitted fixes confined to `scope.allowed_paths`; if a contract contradiction
+      arises, pause and report with exact failing assertion/command without broadening
+      scope.'
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      tests/unit/supervisor.test.ts && npm run build && npm run build -- --check-only
+      && git diff --exit-code plugins/codex/
+    refs:
+    - src/runtime/supervisor.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - l09t.wait_progress_fix
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-11-28T19:27:13.316699Z'
+    done_at: '2026-11-28T19:29:02.417371+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 167d1dbe5cd1eac85a248e1b4f1c387ac0b884c9 (ff onto v0.9; worktree removed;
+      +19/-5 lines across 4 files including plugins/codex/dist/*)
+
+
+      Changes:
+
+      - src/runtime/supervisor.ts (#observe notify): check done() and settle via finish()
+      before invoking onProgress so a settled wait never emits a stale ready: false
+      partial when the last required child reaches readiness.
+
+      - tests/integration/pi-extension-surface.test.ts: added regression verifying
+      ready: true without LARVA_CHILD_CANCELLED even if a peer calls ctx.abort() on
+      onUpdate.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/integration/pi-extension-surface.test.ts tests/unit/supervisor.test.ts
+      -> 57/57 pass
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift).'

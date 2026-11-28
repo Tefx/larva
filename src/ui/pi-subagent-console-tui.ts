@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { inspectSubagentActivity } from "../activity/inspector.ts";
@@ -9,7 +8,7 @@ import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import * as capsule from "../store/capsule.ts";
 import { scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
-import { centeredOverlay, fieldLines, modalFrame, presentSubagentResult, terminalLines, terminalText } from "./pi-tui-chrome.ts";
+import { centeredOverlay, fieldLines, modalFrame, presentSubagentResult, shortTaskId, terminalLines, terminalText } from "./pi-tui-chrome.ts";
 
 type Row = RunSnapshot | DiskSessionSummary;
 const scopes = ["Active", "Recent", "Disk"] as const;
@@ -18,10 +17,6 @@ const terminalMarker = { success: "✓", failed: "✗", cancelled: "⚠" } as co
 const key = (row: Row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
 const actionFor = (row: Row | undefined) => row && "run_epoch" in row
   ? row.cleanup_unconfirmed ? "Retry cleanup" : !isTerminal(row.status) && row.status !== "cancelling" ? "Cancel" : undefined : undefined;
-const short = (row: Row) => {
-  const name = basename(row.task_id, ".jsonl");
-  return name.length <= 14 ? name : `${name.slice(0, 5)}…${name.slice(-8)}`;
-};
 const time = (value: string) => /^\d{4}-\d\d-\d\dT/.test(value) ? `${value.slice(5, 10)} ${value.slice(11, 19)}` : value;
 const diskStatus = (row: DiskSessionSummary) => row.lock_state === "unlocked" ? "Recorded session" : `Busy (${row.lock_state})`;
 
@@ -285,8 +280,8 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             const first = Math.max(0, Math.min(index - Math.floor(viewport / 2), list.length - viewport));
             for (const item of list.slice(first, first + viewport)) {
               const button = actionFor(item);
-              const text = "run_epoch" in item ? `${time(item.started_at)} ${short(item)} ${item.persona_id} · ${item.task_preview || item.phase}`
-                : `${short(item)} ${item.lock_state} · ${item.cwd}`;
+              const text = "run_epoch" in item ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${item.persona_id} · ${item.task_preview || item.phase}`
+                : `${shortTaskId(item.task_id)} ${item.lock_state} · ${item.cwd}`;
               const prefix = item === active ? "› " : "  ";
               const actionText = button ? `[${button}] ` : "";
               const label = terminalText(prefix + actionText + text);

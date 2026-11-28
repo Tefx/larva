@@ -21,7 +21,7 @@ import { PersonaStore } from "../store/persona-store.ts";
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, type ChildRpcClient } from "./child-rpc-client.ts";
-import { isTerminal, mintRunEpoch, RunOutbox, terminalOutput } from "./outbox.ts";
+import { isTerminal, mintRunEpoch, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
 import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
 
@@ -620,29 +620,43 @@ export class SubagentSupervisor {
     } catch { /* Missing or unreadable inputs are not valid empty slices. */ }
     return unavailable;
   };
-  async #observe(done: () => boolean, deadline?: number, signal?: AbortSignal) {
+  async #observe(done: () => boolean, deadline?: number, signal?: AbortSignal, onProgress?: () => void) {
     if (signal?.aborted) throw cancelled("Subagent wait was aborted.");
     if (done() || (deadline !== undefined && deadline <= performance.now())) return;
     let timer: NodeJS.Timeout | undefined;
+    let settled = false;
     const result = Promise.withResolvers<void>();
-    const notify = () => { if (done()) result.resolve(); };
+    const finish = (error?: LarvaError) => {
+      if (settled) return;
+      settled = true;
+      if (error) result.reject(error); else result.resolve();
+    };
+    const notify = () => {
+      if (settled) return;
+      if (done()) { finish(); return; }
+      try { onProgress?.(); } catch { /* observers do not own the wait */ }
+    };
     const unsubscribe = this.subscribe(notify);
-    const abort = signal && addAbortListener(signal, () => result.reject(cancelled("Subagent wait was aborted.")));
-    if (deadline !== undefined) timer = setTimeout(result.resolve, Math.max(0, deadline - performance.now()));
-    try { await result.promise; } finally { clearTimeout(timer); unsubscribe(); abort?.[Symbol.dispose](); }
+    const abort = signal && addAbortListener(signal, () => finish(cancelled("Subagent wait was aborted.")));
+    if (deadline !== undefined) timer = setTimeout(finish, Math.max(0, deadline - performance.now()));
+    try {
+      if (onProgress) notify();
+      await result.promise;
+    } finally { clearTimeout(timer); unsubscribe(); abort?.[Symbol.dispose](); }
   }
   wait(input: SubagentWaitToolInput, surface?: "mcp", signal?: AbortSignal): Promise<McpSubagentWaitOutput>;
-  wait(input: SubagentWaitToolInput, surface: "pi", signal?: AbortSignal): Promise<SubagentWaitOutput>;
-  async wait(input: SubagentWaitToolInput, surface: "mcp" | "pi" = "mcp", signal?: AbortSignal) {
+  wait(input: SubagentWaitToolInput, surface: "pi", signal?: AbortSignal, onProgress?: (runs: RunSnapshot[]) => void): Promise<SubagentWaitOutput>;
+  async wait(input: SubagentWaitToolInput, surface: "mcp" | "pi" = "mcp", signal?: AbortSignal, onProgress?: (runs: RunSnapshot[]) => void) {
     const start = performance.now();
     keys(input, ["task_ids", "return_when", "timeout_ms"]); this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 10000 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 86400000) bad("Invalid wait condition or timeout.");
     const bound = input.task_ids.map(id => this.#lookup(id) ?? bad("No observed run for requested task_id."));
-    const matches = (s: RunSnapshot) => mode === "first_error" ? s.status === "failed" || s.status === "cancelled" : isTerminal(s.status);
+    const matches = (s: RunSnapshot) => waitStatusMatches(s.status, mode);
     const satisfied = (predicate: (s: RunSnapshot) => boolean) => mode === "all" ? bound.every(predicate) : bound.some(predicate);
     const ready = () => satisfied(matches);
-    await this.#observe(() => satisfied(s => matches(s) && (surface === "pi" || s.output_state !== "pending")), start + timeout, signal);
+    await this.#observe(() => satisfied(s => matches(s) && (surface === "pi" || s.output_state !== "pending")), start + timeout, signal,
+      surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : undefined);
     const runs = structuredClone(bound);
     const result = { runs, ready: ready(), timed_out: !ready() };
     return surface === "pi" ? result : { ...result, terminal_outputs: Object.fromEntries(runs.filter(s => isTerminal(s.status)).map(s => [s.task_id, terminalOutput(s)])) } satisfies McpSubagentWaitOutput;

@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { Markdown, replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { MarkdownTheme, OverlayHandle, OverlayOptions } from "@earendil-works/pi-tui";
 
@@ -21,6 +22,19 @@ export function paintSurface(line: string, paint = (text: string) => SURFACE_BG 
 export function terminalText(value: string): string {
   return replaceControlCharacters(stripTerminalSequences(value)).replace(/[\r\n\t]/g, " ");
 }
+
+export function truncatePlain(text: string, maxWidth: number, ellipsis = "…"): string {
+  // Pi measures grapheme cells, but adds full resets when it clips even plain text.
+  return stripTerminalSequences(truncateToWidth(terminalText(text), maxWidth, terminalText(ellipsis)));
+}
+
+export function shortTaskId(taskId: string): string {
+  const name = terminalText(basename(taskId, ".jsonl"));
+  const segments = Array.from(taskIdSegmenter.segment(name), ({ segment }) => segment);
+  return segments.length <= 14 ? name : `${segments.slice(0, 5).join("")}…${segments.slice(-8).join("")}`;
+}
+
+const taskIdSegmenter = new Intl.Segmenter();
 
 function safeSource(value: string): string {
   return stripTerminalSequences(value).replace(/\r\n?/g, "\n").replaceAll("\t", "   ")
@@ -46,7 +60,7 @@ export function modalFrame(width: number, rows: number, maxRows = Infinity) {
   const room = height - 2 * Number(bordered) - Number(shadow);
   const color = (text: string) => `${BORDER_FG}${text}\x1b[39m`;
   const edge = (left: string, middle: string, right: string) => {
-    const clipped = truncateToWidth(middle, box - 2, "");
+    const clipped = truncatePlain(middle, box - 2, "");
     return color(left + clipped + "─".repeat(box - 2 - visibleWidth(clipped)) + right);
   };
   const shade = (text: string) => SHADOW_FG + text + RESET;

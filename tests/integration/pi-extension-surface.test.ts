@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
+import { createServer as createRpcServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,13 +11,16 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { compile } from "@earendil-works/pi-schema";
 import { getCurrentSystemPrompt, type SystemMessage } from "@earendil-works/pi-ai";
-import { CombinedAutocompleteProvider, CURSOR_MARKER, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { Theme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import larvaExtension, { formatSubagentMessage } from "../../src/pi-extension.ts";
 import { SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
 import { registerPiCommands } from "../../src/surfaces/pi-commands.ts";
-import type { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
-import type { RunSnapshot, SubagentCancelToolInput } from "../../src/core/types.ts";
+import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
+import { selectOption } from "../../src/ui/pi-selector-tui.ts";
+import { modalFrame, truncatePlain } from "../../src/ui/pi-tui-chrome.ts";
+import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
+import type { RunSnapshot, SubagentCancelToolInput, SubagentWaitOutput, SubagentWaitToolInput } from "../../src/core/types.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const spec = (id: string, extra = {}) => ({ id, description: `Persona ${id}`, prompt: `private prompt ${id}`, model: `surface/${id}`, thinking: "off", can_spawn: true, ...extra });
@@ -495,7 +499,7 @@ test("Pi callback cards and all seven tool views render structured display data"
   const structured = render("success", true, '{"answer":42}').join("\n");
   assert.match(structured, /\x1b\[92m[^\n]*"answer": 42/);
   const cases = {
-    larva_personas: [[{ id: "bob" }], /1 matching personas/, /"id": "bob"/],
+    larva_personas: [[{ id: "bob" }], /1 matching persona\b/, /"id": "bob"/],
     larva_persona_switch: [{ ok: true, persona_id: "bob", persistent: false }, /Borrowed: bob/, /"persistent": false/],
     larva_subagent: [{ status: "accepted", task_id: "/tmp/task.jsonl", run_epoch: "id" }, /Accepted.*callback/, /"run_epoch": "id"/],
     larva_subagent_wait: [{ ready: false, timed_out: true }, /Wait timed out/, /"timed_out": true/],
@@ -516,6 +520,333 @@ test("Pi callback cards and all seven tool views render structured display data"
   }
   const resume = f.tools.get("larva_subagent").renderCall({ persona_id: "bob", task_id: "/tmp/task.jsonl", task: "review\nagain" }, tuiTheme);
   assert.match(plain(resume.render(80).join("\n")), /larva_subagent -> bob \[resume\] review again *\ntask_id: \/tmp\/task\.jsonl/);
+});
+
+const boxTheme = new Theme({ ...fgColors, text: 15, thinkingXhigh: 13 } as ConstructorParameters<typeof Theme>[0],
+  { ...bgColors, selectedBg: 24 } as ConstructorParameters<typeof Theme>[1], "256color");
+function boxed(component: Component, width: number): string[] {
+  const box = new Box(1, 1, t => boxTheme.bg("toolSuccessBg", t));
+  box.addChild(component);
+  const lines = box.render(width);
+  assert.ok(lines.length > 2);
+  for (const line of lines) {
+    assert.equal(visibleWidth(line), width);
+    assert.match(line, /^\x1b\[48;5;22m .*\x1b\[49m$/);
+    assert.doesNotMatch(line, /\x1b\[0?m/);
+  }
+  return lines.slice(1, -1);
+}
+
+const toolTask = "/tmp/parent/worker-abcdefghijklmnop.jsonl";
+const toolRun: RunSnapshot = { task_id: toolTask, run_epoch: "bound", cwd: "/tmp", persona_id: "bob",
+  status: "running", phase: "waiting_for_child", output_state: "pending", started_at: "2026-02-01T12:00:00Z",
+  updated_at: "2026-02-01T12:00:05Z", tool_call_count: 2, active_tool: { tool_call_id: "first", name: "bash", status: "running" } };
+
+test("Pi tool cards fit the live Box width without resetting its background", () => {
+  const f = tuiHost("/tmp");
+  larvaExtension(f.pi);
+  const task_ids = [toolTask, "/tmp/other.jsonl", "/tmp/third.jsonl"];
+  const reason = "決定👩🏽‍💻".repeat(30) + "\x1b[0m\x1b[2J";
+  const calls = [
+    ["larva_subagent", { persona_id: "bob", task_id: toolTask, task: reason }, /bob \[resume\] 決定/],
+    ["larva_subagent_wait", { task_ids, timeout_ms: 60_000 }, /wait \[all · 60s\] · 3 tasks: …worke…ijklmnop, …other, \+1/],
+    ["larva_subagent_wait", { task_ids: [toolTask], return_when: "any", timeout_ms: 0 }, /\[any · 0ms snapshot\] · 1 task \(…worke…ijklmnop\)/],
+    ["larva_subagent_wait", { task_ids, return_when: "first_error", timeout_ms: 300_000 }, /\[first_error · 5m\]/],
+    ["larva_subagent_status", { task_id: toolTask }, /status · …worke…ijklmnop/],
+    ["larva_subagent_status", { scope: "disk", limit: 3 }, /status · disk · limit 3/],
+    ["larva_subagent_activity", { task_id: toolTask, tool_name: "read" }, /activity · …worke…ijklmnop · read/],
+    ["larva_subagent_activity", { task_id: toolTask, tool_call_id: "call-1", segment_part: "args", offset: 50 }, /call-1 \(args\) · offset 50/],
+    ["larva_subagent_cancel", { task_ids, reason }, /cancel · 3 tasks: …worke…ijklmnop, …other, \+1 決定/],
+    ["larva_personas", { query: "review" }, /personas · "review"/],
+    ["larva_persona_switch", { persona_id: "bob", continue_task: true, reason }, /Switch persona: bob \[continue\] 決定/],
+  ] as const;
+  for (const [name, args, expected] of calls) {
+    const component = f.tools.get(name).renderCall(args, boxTheme);
+    assert.match(plain(boxed(component, 92).join("\n")), expected);
+    assert.match(plain(boxed(component, 12)[0]), /…/);
+  }
+  const resume = f.tools.get("larva_subagent").renderCall({ persona_id: "bob", task_id: toolTask }, boxTheme);
+  assert.match(plain(boxed(resume, 27)[1]), /task_id: …worke…ijklmnop/);
+  assert.match(plain(boxed(resume, 92)[1]), /task_id: \/tmp\/parent\/worker-abcdefghijklmnop\.jsonl/);
+  assert.equal(truncatePlain("\x1b[31m界👩🏽‍💻e\u0301A\x1b[m", 5), "界👩🏽‍💻…");
+  assert.equal(truncatePlain("界界", 1, ""), "");
+
+  const success: RunSnapshot = { ...toolRun, status: "success", phase: "success" };
+  const results = [
+    ["larva_subagent", { status: "accepted", task_id: toolTask }, /Accepted \(…worke…ijklmnop\) — result will arrive by callback/],
+    ["larva_subagent_status", { runs: [toolRun], startup_failures: [] }, /bob \(…worke…ijklmnop\) · running \(bash\)\/waiting_for_child · 2 calls/],
+    ["larva_subagent_status", { runs: [], disk_sessions: [{}], startup_failures: [] }, /1 session *$/],
+    ["larva_subagent_status", { runs: [{}, {}], startup_failures: [{}] }, /2 sessions · 1 startup failure/],
+    ["larva_subagent_activity", { status: "ambiguous", total_candidates_count: 7, candidates: [{}] }, /7 matching calls — select candidate/],
+    ["larva_subagent_activity", { items: [{}, {}], has_more: true }, /2 recorded calls · more available/],
+    ["larva_subagent_activity", { call: { tool_name: "read", segment: { part: "result" }, is_error: true, result_state: "present_omitted" } }, /read · result · error · present omitted/],
+  ] as const;
+  for (const [name, details, expected] of results) {
+    const component = f.tools.get(name).renderResult({ details }, { expanded: false }, boxTheme);
+    assert.match(plain(boxed(component, 92)[0]), expected);
+    boxed(component, 12);
+  }
+  const wait = f.tools.get("larva_subagent_wait");
+  const pendingRuns = [success, toolRun, { ...toolRun, status: "failed" }, { ...toolRun, phase: "stall_suspected" }, toolRun, toolRun];
+  for (const [partial, ready, timed_out, runs, label, color] of [
+    [true, false, false, pendingRuns, "Waiting… (2/6 ready)", "warning"],
+    [false, false, true, [toolRun, success], "Wait timed out (1/2 ready)", "warning"],
+    [false, true, false, [success], "Wait ready (1/1)", "accent"],
+    [false, false, false, [toolRun], "Wait not ready (0/1)", "accent"],
+  ] as const) {
+    const component = wait.renderResult({ details: { runs, ready, timed_out } }, { expanded: false, isPartial: partial }, boxTheme);
+    const rows = boxed(component, 100);
+    assert.ok(rows[0].includes(boxTheme.fg(color, label)));
+    assert.equal(rows.length, 1 + Math.min(5, runs.length) + Number(runs.length > 5));
+    if (runs.includes(success)) assert.match(plain(rows.join("\n")), /✓ bob \(…worke…ijklmnop\) · success · 2 calls · 5s/);
+    if (runs.includes(toolRun)) assert.match(plain(rows.join("\n")), /● bob.*running \(bash\).*2 calls/);
+    if (partial) assert.match(plain(rows.join("\n")), /✗ bob[\s\S]*⚠ bob[\s\S]*… \+1 more/);
+    boxed(component, 12);
+  }
+  for (const return_when of ["all", "any", "first_error"] as const) {
+    for (const [status, terminal, error] of [
+      ["success", 1, 0], ["failed", 1, 1], ["cancelled", 1, 1],
+      ["running", 0, 0], ["accepted", 0, 0], ["cancelling", 0, 0],
+    ] as const) {
+      const runs = [{ ...toolRun, status }, toolRun];
+      const component = wait.renderResult({ details: { runs, ready: false, timed_out: false } },
+        { expanded: false, isPartial: true }, boxTheme, { args: { return_when } });
+      assert.match(plain(boxed(component, 92)[0]), new RegExp(`\\(${return_when === "first_error" ? error : terminal}/2 ready\\)`),
+        `${return_when}: ${status}`);
+    }
+  }
+  const error = wait.renderResult({ isError: true, details: { error: { message: "Unknown wait target" } } }, { expanded: false }, boxTheme);
+  assert.ok(boxed(error, 40)[0].includes(boxTheme.fg("error", "Unknown wait target")));
+});
+
+test("selector styling and narrow modal border survive native truncation", async () => {
+  const f = tuiHost("/tmp");
+  f.setHeight(20);
+  const pending = selectOption(f.ctx, "Select a very long workflow label", [{ value: "long", label: "界".repeat(30),
+    current: true, preview: "Description " + "z".repeat(120) }]);
+  try {
+    const row = (f.render(70) as string[]).find(line => line.includes("→"));
+    assert.match(row ?? "", /\x1b\[96m\x1b\[1m→ 界+… \(current\) +Description z+\x1b\[0m/);
+    const [top] = modalFrame(20, 20).render("界".repeat(30), []);
+    assert.match(top, /\x1b\[38;5;116m╭─ 界+─╮\x1b\[39m/);
+    assert.equal(visibleWidth(top), 20);
+  } finally { f.dialog().handleInput("\x1b"); await pending; }
+});
+
+test("Pi wait projects, deduplicates and renders partial snapshots and historical results", { timeout: 2_000 }, async t => {
+  const observed = Date.parse(toolRun.started_at) + 10_000;
+  t.mock.timers.enable({ apis: ["Date"], now: observed });
+  const f = tuiHost("/tmp");
+  const events = new EventEmitter();
+  const calls: { input: SubagentWaitToolInput; surface: string; signal?: AbortSignal }[] = [];
+  const final = Promise.withResolvers<SubagentWaitOutput>();
+  const signal = new AbortController().signal;
+  let row = toolRun;
+  const sibling = { ...toolRun, task_id: "/tmp/parent/sibling.jsonl", run_epoch: "sibling", persona_id: "alice" };
+  let publish: ((runs: RunSnapshot[]) => void) | undefined;
+  const supervisor = {
+    wait: async (input: SubagentWaitToolInput, surface: string, signal: AbortSignal | undefined, onProgress: (runs: RunSnapshot[]) => void) => {
+      calls.push({ input, surface, signal });
+      publish = onProgress;
+      publish([row, sibling]);
+      return final.promise;
+    },
+  } as unknown as SubagentSupervisor;
+  registerPiTools(f.pi, { authorize: async () => {}, current: () => ({ supervisor } as ReturnType<Parameters<typeof registerPiTools>[1]["current"]>) });
+  const wait = f.tools.get("larva_subagent_wait");
+  const received: unknown[] = [];
+  const update = (result: unknown) => { received.push(result); events.emit("updated", result); };
+  const input = { task_ids: [toolTask, sibling.task_id], timeout_ms: 60_000 };
+  const first = once(events, "updated");
+  const pending = wait.execute("wait", input, signal, update, f.ctx);
+  const [initial] = await first;
+  assert.deepEqual({ ...initial.details, runs: initial.details.runs.length },
+    { runs: 2, ready: false, timed_out: false, observed_at: new Date(observed).toISOString() });
+  assert.deepEqual(initial.details.runs.map((run: RunSnapshot) => run.output_state), ["pending", "pending"]);
+  assert.deepEqual(initial.content, []);
+  const view = (result: unknown, isPartial = true) => wait.renderResult(result, { isPartial, expanded: false }, boxTheme, { args: input });
+  const render = (component: Component) => plain(boxed(component, 100).join("\n"));
+  assert.match(render(view(initial)), /Waiting… \(0\/2 ready\)[\s\S]*running \(bash\).*2 calls/);
+  assert.deepEqual(calls, [{ input, surface: "pi", signal }]);
+  const emitProgress = publish;
+  assert.ok(emitProgress);
+  const transition = async (next: RunSnapshot) => {
+    const updated = once(events, "updated");
+    row = next;
+    emitProgress([row, sibling]);
+    return (await updated)[0];
+  };
+  const changed = await transition({ ...row, tool_call_count: 3, active_tool: { tool_call_id: "second", name: "read", status: "running" } });
+  assert.match(render(view(changed)), /running \(read\).*3 calls/);
+  const done = await transition({ ...row, status: "success", phase: "success", active_tool: null });
+  assert.match(render(view(done)), /Waiting… \(1\/2 ready\)[\s\S]*✓ bob.*success[\s\S]*● alice.*running/);
+  assert.equal(done.details.runs[0].output_state, "pending", "execution can finish before output is delivered");
+  const published = await transition({ ...row, output_state: "inline", result_text: "full child output" });
+  assert.deepEqual(published, { content: [], details: { ...done.details, runs: [
+    { ...done.details.runs[0], output_state: "inline" }, done.details.runs[1],
+  ] } }, "output-state-only change emits, without full output or a telemetry timestamp change");
+  t.mock.timers.tick(1000);
+  emitProgress([row, sibling]);
+  assert.equal(received.length, 4, "clock changes alone do not emit");
+  const settled = { runs: [row, sibling], ready: false, timed_out: true };
+  final.resolve(settled);
+  const result = await pending;
+  assert.deepEqual(result.details, { ...settled, observed_at: new Date(observed + 1000).toISOString() });
+  assert.equal(result.content[0].text, JSON.stringify(settled));
+  const historical = view(result, false);
+  const atTimeout = render(historical);
+  assert.match(atTimeout, /Wait timed out \(1\/2 ready\)[\s\S]*✓ bob.*5s[\s\S]*● alice.*11s/);
+  t.mock.timers.tick(3_600_000);
+  assert.equal(render(historical), atTimeout);
+  assert.equal(render(view(result, false)), atTimeout, "reopening a historical timeout keeps the original elapsed time");
+});
+
+test("Pi all waits distinguish an unretained startup failure from actual outbox eviction", { timeout: 15_000 }, async t => {
+  const { workspace, home, agent, onCleanup } = await fixture(t);
+  await writeFile(join(home, "personas", "broken.json"), JSON.stringify(spec("broken")));
+  const cli = join(workspace, "cli.mjs"), preload = join(workspace, "preload.mjs");
+  await writeFile(join(workspace, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "cli.mjs" } }));
+  await writeFile(preload, `import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.LARVA_PI_CAPSULE_ROOT + '/child_self.json', JSON.stringify({ pid: process.pid }), { flag: 'wx' });`);
+  // The child process relays RPC to a controllable peer; the supervisor, outbox and Pi tool are real.
+  await writeFile(cli, `import { createConnection } from 'node:net';
+const peer = createConnection({ host: '127.0.0.1', port: Number(process.env.TEST_RPC_PORT) });
+const arg = name => process.argv[process.argv.indexOf(name) + 1];
+peer.write(JSON.stringify({ persona: arg('--larva-persona'), session: arg('--session') }) + '\\n');
+peer.pipe(process.stdout);
+process.stdin.pipe(peer);`);
+  type Reply = () => void;
+  const failing = Promise.withResolvers<{ taskId: string; rejectStartup: Reply }>();
+  const held = Promise.withResolvers<{ taskId: string; accept: Reply }>();
+  const finishHeld = Promise.withResolvers<Reply>();
+  const output = "Full child output, not a progress field";
+  const server = createRpcServer(socket => {
+    let identity: { persona: string; session: string } | undefined;
+    const send = (frame: object) => socket.write(JSON.stringify(frame) + "\n");
+    socket.on("error", () => {});
+    createInterface({ input: socket }).on("line", line => {
+      if (!identity) { identity = JSON.parse(line); return; }
+      const { persona, session } = identity;
+      const { type, id } = JSON.parse(line);
+      const reply = (data: object, success = true) => send({ type: "response", command: type, id, success, data });
+      const finish = () => send({ type: "agent_settled", aborted: false });
+      if (type === "get_state") {
+        const accept = () => reply({ persona_id: persona, sessionFile: session, thinkingLevel: "off",
+          model: { provider: "surface", id: persona }, larvaChildRpcFrame: { capability: "larva-child-rpc-frame-preload-v1",
+            terminal: "agent_settled", framing: "lf-only", max_record_bytes: 1_048_576 } });
+        if (persona === "broken") failing.resolve({ taskId: session, rejectStartup: () => reply({}, false) });
+        else if (persona === "alice") held.resolve({ taskId: session, accept });
+        else accept();
+      } else if (type === "prompt") {
+        reply({ disposition: "started" });
+        if (persona === "alice") finishHeld.resolve(finish); else finish();
+      } else if (type === "get_last_assistant_text") reply({ text: output });
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const supervisor = new SubagentSupervisor({ home, preload, env: { HOME: workspace, PI_CODING_AGENT_DIR: agent,
+    LARVA_PI_CLI_SCRIPT: cli, TEST_RPC_PORT: String(address.port) } });
+  const abort = new AbortController();
+  onCleanup(async () => {
+    abort.abort();
+    try { assert.deepEqual(await supervisor.shutdown(), { settled: true }); }
+    finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+  });
+  const f = tuiHost(workspace);
+  registerPiTools(f.pi, { authorize: async () => {}, current: () => ({ supervisor } as ReturnType<Parameters<typeof registerPiTools>[1]["current"]>) });
+  const wait = f.tools.get("larva_subagent_wait");
+  const spawnRun = (persona_id: string, wait_for_completion = false) => supervisor.spawn({ persona_id, cwd: workspace,
+    task: "Exercise wait progress", wait_for_completion }, { surface: "mcp" });
+  const failedSpawn = assert.rejects(spawnRun("broken"), { code: "LARVA_CHILD_PROTOCOL_FAILED" });
+  const heldSpawn = spawnRun("alice");
+  void heldSpawn.catch(() => {}); // Startup is deliberately held and may be aborted during cleanup.
+  const [broken, sibling] = await Promise.all([failing.promise, held.promise]);
+  const states = (runs: RunSnapshot[]) => runs.map(({ status, phase, output_state }) => [status, phase, output_state]);
+  const starting = ["running", "starting", "pending"];
+  const failed = ["failed", "failed", "inline"];
+  const allWait = (task_ids: string[]) => {
+    const frames: { content: unknown[]; details: SubagentWaitOutput }[] = [];
+    const events = new EventEmitter();
+    const peerAbort = new AbortController();
+    const result = wait.execute("all", { task_ids, return_when: "all", timeout_ms: 10_000 },
+      AbortSignal.any([abort.signal, peerAbort.signal]), (frame: typeof frames[number]) => {
+        frames.push(frame);
+        // Model a peer calling ctx.abort() from onUpdate upon seeing both children finish.
+        if (frame.details.runs.every(run => run.status === "success" || run.status === "failed")) peerAbort.abort();
+        events.emit("frame");
+      }, f.ctx);
+    const next = async (find: (runs: RunSnapshot[]) => boolean) => {
+      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(2_000)]);
+      for (;;) {
+        const hit = frames.find(({ details }) => find(details.runs));
+        if (hit) return hit;
+        await once(events, "frame", { signal });
+      }
+    };
+    return { result, frames, next };
+  };
+  const startupWait = allWait([broken.taskId, sibling.taskId]);
+  const initial = await startupWait.next(() => true);
+  assert.deepEqual(states(initial.details.runs), [starting, starting]);
+  broken.rejectStartup();
+  await failedSpawn;
+  const failure = await startupWait.next(([run]) => run.status === "failed" || run.output_state === "evicted");
+  assert.deepEqual(states(failure.details.runs), [failed, starting], "cleanup is not eviction while the sibling stays held");
+  assert.ok(startupWait.frames.every(({ details }) => details.runs[0].output_state !== "evicted"));
+
+  const unexpected: unknown[] = [];
+  const update = (frame: unknown) => unexpected.push(frame);
+  const snapshot = await wait.execute("snapshot", { task_ids: [sibling.taskId], timeout_ms: 0 }, abort.signal, update, f.ctx);
+  assert.deepEqual([snapshot.details.ready, snapshot.details.timed_out], [false, true]);
+  assert.deepEqual(states(snapshot.details.runs), [starting]);
+  const missing = await wait.execute("missing", { task_ids: [broken.taskId] }, abort.signal, update, f.ctx);
+  assert.equal(missing.details.error.code, "LARVA_BAD_INPUT", "startup failure is no longer discoverable by task ID");
+  assert.deepEqual(unexpected, [], "zero-time snapshots and admission errors never emit partials");
+
+  const oldest = await spawnRun("bob", true);
+  assert.equal(oldest.status, "success");
+  assert.equal(oldest.output_state, "inline");
+  const evictionWait = allWait([oldest.task_id, sibling.taskId]);
+  assert.deepEqual(states((await evictionWait.next(() => true)).details.runs), [["success", "success", "inline"], starting]);
+  for (let i = 0; i < 25; i++) assert.equal((await spawnRun("bob", true)).status, "success");
+  const evicted = await evictionWait.next(([run]) => run.output_state === "evicted");
+  assert.deepEqual(states(evicted.details.runs), [["success", "success", "evicted"], starting]);
+  const timedFrames: unknown[] = [];
+  const timed = await wait.execute("timeout", { task_ids: [sibling.taskId], timeout_ms: 25 }, abort.signal,
+    (frame: unknown) => timedFrames.push(frame), f.ctx);
+  assert.deepEqual([timed.details.ready, timed.details.timed_out], [false, true]);
+  assert.deepEqual(states(timed.details.runs), [starting]);
+  assert.equal(timedFrames.length, 1);
+  sibling.accept();
+  assert.equal((await heldSpawn).status, "accepted");
+  const finish = await finishHeld.promise;
+  finish();
+  for (const [pending, expected] of [[startupWait, failed], [evictionWait, ["success", "success", "evicted"]]] as const) {
+    const result = await pending.result;
+    assert.equal(result.isError, false, JSON.stringify(result.details));
+    const { observed_at, ...details } = result.details;
+    assert.ok(Number.isFinite(Date.parse(observed_at)));
+    assert.deepEqual(JSON.parse(result.content[0].text), details);
+    assert.deepEqual([details.ready, details.timed_out], [true, false]);
+    assert.deepEqual(states(details.runs)[0], expected);
+    assert.equal(details.runs[1].status, "success");
+    for (const frame of pending.frames) {
+      assert.deepEqual(frame.content, []);
+      assert.deepEqual([frame.details.ready, frame.details.timed_out], [false, false]);
+      assert.notEqual(frame.details.runs[1].status, "success", "the last child's completion must not emit a not-ready partial");
+      assert.ok(frame.details.runs.every(run => !("result_text" in run || "result_preview" in run || "full_output_artifact" in run)));
+    }
+  }
+  const counts = [startupWait.frames.length, evictionWait.frames.length];
+  assert.equal((await spawnRun("bob", true)).status, "success");
+  assert.deepEqual([startupWait.frames.length, evictionWait.frames.length], counts);
+  assert.equal(timedFrames.length, 1, "timeout detaches progress before the sibling settles");
+  const ready = await wait.execute("ready", { task_ids: [sibling.taskId] }, abort.signal, update, f.ctx);
+  assert.deepEqual([ready.details.ready, ready.details.timed_out], [true, false]);
+  assert.deepEqual(unexpected, [], "already-ready waits never emit partials");
 });
 
 test("stall alerts name the persona and distinguish a silence episode from a terminal outcome", () => {
@@ -1489,6 +1820,26 @@ export default function(pi) {
   for (const event of statusResults.slice(0, 2)) assert.match(event.result.content[0].text, /Invalid arguments for larva_subagent_status/);
   for (const event of statusResults.slice(2, 4)) assert.equal(event.result.details.runs[0].run_epoch, run_epoch);
   assert.match(statusResults[4].result.content[0].text, /Invalid arguments for larva_personas/);
+
+  // The real Pi RPC transport must receive onUpdate while the child is still held.
+  const waitName = "larva_subagent_wait";
+  statusChecks = [{ name: waitName, input: { task_ids: [task_id], timeout_ms: 200 } }];
+  const waitIndex = await command("check status selectors", "started");
+  const waitEnd = await waitFor(() => events.slice(waitIndex).find(event => event.type === "tool_execution_end" && event.toolName === waitName));
+  const partial = events.slice(waitIndex, events.indexOf(waitEnd))
+    .find(event => event.type === "tool_execution_update" && event.toolName === waitName)?.partialResult;
+  assert.equal(partial?.details?.runs[0].run_epoch, run_epoch);
+  assert.equal(partial.details.runs[0].status, "running");
+  assert.equal(partial.details.runs[0].output_state, "pending");
+  assert.ok(Number.isFinite(Date.parse(partial.details.observed_at)));
+  assert.deepEqual([partial.details.ready, partial.details.timed_out], [false, false]);
+  const waitView = tui.tools.get(waitName).renderResult(partial, { isPartial: true }, boxTheme);
+  assert.match(plain(boxed(waitView, 92).join("\n")), /Waiting… \(0\/1 ready\)[\s\S]*● bob.*running/);
+  const { observed_at, ...waitData } = waitEnd.result.details;
+  assert.equal(waitData.timed_out, true);
+  assert.ok(Date.parse(observed_at) >= Date.parse(partial.details.observed_at));
+  assert.deepEqual(JSON.parse(waitEnd.result.content[0].text), waitData);
+  await waitFor(() => events.slice(waitIndex).find(event => event.type === "agent_settled"));
 
   const escaped = await outcome(await command("/larva-model-map outside"), "larva-model-map");
   assert.equal(escaped.status, "failed");

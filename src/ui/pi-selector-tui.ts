@@ -1,10 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Input, SelectList, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Input, SelectList, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
 import type { PersonaSummary, SwitchConfirmationChoice } from "../core/types.ts";
 import type { PersonaSwitchContext } from "../runtime/persona-lease.ts";
-import { centeredOverlay, fieldLines, modalFrame, terminalLines, terminalText } from "./pi-tui-chrome.ts";
-
-export { terminalText } from "./pi-tui-chrome.ts"; // Also used by the Pi extension's status surface.
+import { centeredOverlay, fieldLines, modalFrame, terminalLines, terminalText, truncatePlain } from "./pi-tui-chrome.ts";
 
 type Option<T> = { value: T; label: string; preview?: string; current?: boolean; details?: readonly (readonly [string, string])[] };
 const CURRENT = " (current)";
@@ -18,8 +16,10 @@ export function selectOption<T>(ctx: ExtensionContext, title: string, options: r
     const dim = (line: string) => theme.fg("dim", line);
     const accent = (line: string) => theme.fg("accent", theme.bold(line));
     const listTheme = {
-      selectedPrefix: accent, selectedText: accent, description: (text: string) => theme.fg("muted", text),
-      scrollInfo: dim, noMatch: () => theme.fg("warning", "No matches"),
+      // Native description/scroll clipping appends a reset before styling.
+      selectedPrefix: accent, selectedText: (text: string) => accent(text.replace(/\x1b\[0?m$/, "")),
+      description: (text: string) => theme.fg("muted", terminalText(text)),
+      scrollInfo: (text: string) => dim(terminalText(text)), noMatch: () => theme.fg("warning", "No matches"),
     };
     let list: SelectList | undefined, maxVisible = 0;
     const filter = (value: string) => {
@@ -60,8 +60,8 @@ export function selectOption<T>(ctx: ExtensionContext, title: string, options: r
           })), capacity, listTheme, {
             minPrimaryColumnWidth: 18, maxPrimaryColumnWidth: 34,
             truncatePrimary: ({ item, text, maxWidth }) => rows[Number(item.value)]?.current && maxWidth > CURRENT.length && visibleWidth(text) > maxWidth
-              ? truncateToWidth(text.slice(0, -CURRENT.length), maxWidth - CURRENT.length, "…") + CURRENT
-              : truncateToWidth(text, maxWidth, "…"),
+              ? truncatePlain(text.slice(0, -CURRENT.length), maxWidth - CURRENT.length) + CURRENT
+              : truncatePlain(text, maxWidth),
           });
         }
         list.setSelectedIndex(index);

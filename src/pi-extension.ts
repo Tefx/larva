@@ -17,7 +17,7 @@ import { PersonaStore } from "./store/persona-store.ts";
 import { readConfigTextIfPresent } from "./surfaces/doctor.ts";
 import { registerPiCommands, reportPiOutcome } from "./surfaces/pi-commands.ts";
 import { registerPiTools } from "./surfaces/pi-tools.ts";
-import { terminalText } from "./ui/pi-selector-tui.ts";
+import { terminalText } from "./ui/pi-tui-chrome.ts";
 
 const childBridge = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 const handoverKey = Symbol.for("larva.0.9.pi-session-reload");

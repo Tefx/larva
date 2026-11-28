@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
-import type { OutputSnapshot, RunSnapshot, SubagentTerminalOutput, SubagentTerminalStatus } from "../core/types.ts";
+import type { OutputSnapshot, RunSnapshot, SubagentTerminalOutput, SubagentTerminalStatus, SubagentWaitCondition } from "../core/types.ts";
 
 export const mintRunEpoch = () => randomUUID();
 
-export function isTerminal(status: RunSnapshot["status"]): status is SubagentTerminalStatus {
+export function isTerminal(status: unknown): status is SubagentTerminalStatus {
   return status === "success" || status === "failed" || status === "cancelled";
+}
+
+export function waitStatusMatches(status: unknown, mode: SubagentWaitCondition): boolean {
+  return mode === "first_error" ? status === "failed" || status === "cancelled" : isTerminal(status);
 }
 
 /** A wait holds the snapshot object it observed at ingress, never a latest-by-task lookup. */

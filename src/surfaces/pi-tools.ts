@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { piActivityResult, inspectSubagentActivity } from "../activity/inspector.ts";
 import { toErrorEnvelope } from "../core/errors.ts";
 import { isRecord } from "../core/predicates.ts";
@@ -10,6 +10,19 @@ import type { PersonaStore } from "../store/persona-store.ts";
 import { confirmPersonaSwitch } from "../ui/pi-selector-tui.ts";
 import { piToolRenderers } from "../ui/pi-message-views.ts";
 import { admitToolInput, commonToolSchemas, personaSwitchSchema, type Schema } from "./tool-schemas.ts";
+
+function waitWithProgress(supervisor: SubagentSupervisor, input: SubagentWaitToolInput, signal?: AbortSignal, update?: AgentToolUpdateCallback) {
+  let previous = "";
+  return supervisor.wait(input, "pi", signal, update && (runs => {
+    const details = { runs: runs.map(({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, started_at, updated_at }) =>
+      ({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, started_at, updated_at })), ready: false, timed_out: false };
+    const signature = JSON.stringify(details);
+    if (signature === previous) return;
+    previous = signature;
+    try { update({ content: [], details: { ...details, observed_at: new Date().toISOString() } }); }
+    catch { /* UI observers do not own the wait. */ }
+  }));
+}
 
 export function registerPiTools(pi: ExtensionAPI, bindings: {
   current(): { session: SessionContext; supervisor: SubagentSupervisor; personas: PersonaStore; key: string };
@@ -28,7 +41,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
   type Invocation = ReturnType<typeof bindings.current>;
   type ToolName = keyof typeof commonToolSchemas | "larva_persona_switch";
   function register<Input>(name: ToolName, description: string, schema: Schema, run: (input: Input, state: Invocation,
-    ctx: ExtensionContext, toolCallId: string, signal?: AbortSignal) => unknown,
+    ctx: ExtensionContext, toolCallId: string, signal?: AbortSignal, update?: AgentToolUpdateCallback) => unknown,
     acceptedGuidance?: string) {
     const admit = (input: unknown) => admitToolInput<Input>(name, schema, input);
     pi.registerTool({ name, label: name, description, parameters: schema as ToolDefinition["parameters"],
@@ -36,17 +49,17 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       prepareArguments: admit,
       // The Pi views consume structured details; the content below remains model-facing.
       ...piToolRenderers(name, description),
-      async execute(toolCallId, params, signal, _update, ctx) {
+      async execute(toolCallId, params, signal, update, ctx) {
         try {
           await bindings.authorize(name);
-          const data = await run(admit(params), bindings.current(), ctx, toolCallId, signal);
+          const data = await run(admit(params), bindings.current(), ctx, toolCallId, signal, update);
           if (name === "larva_subagent_activity") return piActivityResult(data as Awaited<ReturnType<typeof inspectSubagentActivity>>);
           const flags = data as { terminate?: boolean; isError?: boolean; ok?: boolean; status?: string };
           const guidance = flags.status === "accepted" ? acceptedGuidance : undefined;
-          // Keep the model-facing receipt parseable as one JSON object and
-          // leave structured details unchanged for RPC and other consumers.
+          // Keep the observation time in display details, out of the model-facing JSON.
+          const details = name === "larva_subagent_wait" && isRecord(data) ? { ...data, observed_at: new Date().toISOString() } : data;
           const serialized = JSON.stringify(guidance && isRecord(data) ? { ...data, guidance } : data);
-          return { content: [{ type: "text", text: serialized }], details: data,
+          return { content: [{ type: "text", text: serialized }], details,
             isError: flags.isError || flags.ok === false || flags.status === "failed", ...(flags.terminate && { terminate: flags.terminate }) };
         } catch (error) {
           const data = toErrorEnvelope(error);
@@ -90,7 +103,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       surface: "pi", cwd: ctx.cwd, sessionKey: key, activePersona: session.activePersona, selfTaskId: ctx.sessionManager.getSessionFile(),
     }), "Accepted, not finished. Continue independent work; Pi will push a larva-subagent-result callback. Do not sleep-poll. Reuse the exact task_id with larva_subagent_wait for bounded readiness checks, larva_subagent_status for state, or larva_subagent_activity for recorded tool activity.");
   register<SubagentWaitToolInput>("larva_subagent_wait", "Observe readiness of exact task IDs without changing their watchdogs.",
-    commonToolSchemas.larva_subagent_wait, (input, { supervisor }, _ctx, _id, signal) => supervisor.wait(input, "pi", signal));
+    commonToolSchemas.larva_subagent_wait, (input, { supervisor }, _ctx, _id, signal, update) => waitWithProgress(supervisor, input, signal, update));
   register<SubagentStatusToolInput>("larva_subagent_status", "Inspect local runs or recorded disk sessions by exact task ID or scope.",
     commonToolSchemas.larva_subagent_status, (input, { supervisor }) => supervisor.status(input));
   register<ActivityQuery>("larva_subagent_activity", "Inspect bounded recorded tool activity for an exact child task ID.",

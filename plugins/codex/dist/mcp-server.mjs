@@ -9391,6 +9391,9 @@ var mintRunEpoch = () => randomUUID3();
 function isTerminal(status) {
   return status === "success" || status === "failed" || status === "cancelled";
 }
+function waitStatusMatches(status, mode) {
+  return mode === "first_error" ? status === "failed" || status === "cancelled" : isTerminal(status);
+}
 var RunOutbox = class {
   #completed = /* @__PURE__ */ new Map();
   retain(snapshot, prompt) {
@@ -10334,18 +10337,34 @@ var SubagentSupervisor = class {
     }
     return unavailable;
   };
-  async #observe(done, deadline, signal) {
+  async #observe(done, deadline, signal, onProgress) {
     if (signal?.aborted) throw cancelled("Subagent wait was aborted.");
     if (done() || deadline !== void 0 && deadline <= performance.now()) return;
     let timer;
+    let settled = false;
     const result2 = Promise.withResolvers();
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (error) result2.reject(error);
+      else result2.resolve();
+    };
     const notify = () => {
-      if (done()) result2.resolve();
+      if (settled) return;
+      if (done()) {
+        finish();
+        return;
+      }
+      try {
+        onProgress?.();
+      } catch {
+      }
     };
     const unsubscribe = this.subscribe(notify);
-    const abort = signal && addAbortListener(signal, () => result2.reject(cancelled("Subagent wait was aborted.")));
-    if (deadline !== void 0) timer = setTimeout(result2.resolve, Math.max(0, deadline - performance.now()));
+    const abort = signal && addAbortListener(signal, () => finish(cancelled("Subagent wait was aborted.")));
+    if (deadline !== void 0) timer = setTimeout(finish, Math.max(0, deadline - performance.now()));
     try {
+      if (onProgress) notify();
       await result2.promise;
     } finally {
       clearTimeout(timer);
@@ -10353,17 +10372,22 @@ var SubagentSupervisor = class {
       abort?.[Symbol.dispose]();
     }
   }
-  async wait(input, surface = "mcp", signal) {
+  async wait(input, surface = "mcp", signal, onProgress) {
     const start = performance.now();
     keys(input, ["task_ids", "return_when", "timeout_ms"]);
     this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 1e4 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 864e5) bad("Invalid wait condition or timeout.");
     const bound = input.task_ids.map((id) => this.#lookup(id) ?? bad("No observed run for requested task_id."));
-    const matches2 = (s) => mode === "first_error" ? s.status === "failed" || s.status === "cancelled" : isTerminal(s.status);
+    const matches2 = (s) => waitStatusMatches(s.status, mode);
     const satisfied = (predicate) => mode === "all" ? bound.every(predicate) : bound.some(predicate);
     const ready = () => satisfied(matches2);
-    await this.#observe(() => satisfied((s) => matches2(s) && (surface === "pi" || s.output_state !== "pending")), start + timeout, signal);
+    await this.#observe(
+      () => satisfied((s) => matches2(s) && (surface === "pi" || s.output_state !== "pending")),
+      start + timeout,
+      signal,
+      surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : void 0
+    );
     const runs = structuredClone(bound);
     const result2 = { runs, ready: ready(), timed_out: !ready() };
     return surface === "pi" ? result2 : { ...result2, terminal_outputs: Object.fromEntries(runs.filter((s) => isTerminal(s.status)).map((s) => [s.task_id, terminalOutput(s)])) };

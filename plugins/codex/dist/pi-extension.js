@@ -7368,7 +7368,7 @@ var require_dist = __commonJS({
 });
 
 // src/ui/pi-message-views.ts
-import { Text, truncateToWidth as truncateToWidth2 } from "@earendil-works/pi-tui";
+import { truncateToWidth as truncateToWidth2, visibleWidth as visibleWidth2 } from "@earendil-works/pi-tui";
 
 // src/core/predicates.ts
 var THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -7379,7 +7379,64 @@ function isValidPersonaId(value) {
   return typeof value === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
 }
 
+// src/runtime/outbox.ts
+import { randomUUID } from "node:crypto";
+var mintRunEpoch = () => randomUUID();
+function isTerminal(status) {
+  return status === "success" || status === "failed" || status === "cancelled";
+}
+function waitStatusMatches(status, mode) {
+  return mode === "first_error" ? status === "failed" || status === "cancelled" : isTerminal(status);
+}
+var RunOutbox = class {
+  #completed = /* @__PURE__ */ new Map();
+  retain(snapshot, prompt) {
+    this.#completed.set(snapshot.run_epoch, { snapshot, prompt });
+    if (this.#completed.size <= 25) return;
+    const { snapshot: oldest } = this.#completed.values().next().value;
+    this.#completed.delete(oldest.run_epoch);
+    delete oldest.result_text;
+    delete oldest.result_preview;
+    delete oldest.full_output_artifact;
+    delete oldest.output_diagnostic;
+    oldest.output_state = "evicted";
+  }
+  publish(snapshot, output) {
+    if (this.#completed.get(snapshot.run_epoch)?.snapshot === snapshot) Object.assign(snapshot, output);
+  }
+  prompt(epoch) {
+    return this.#completed.get(epoch)?.prompt;
+  }
+  recent() {
+    return [...this.#completed.values()].reverse().map((entry) => entry.snapshot);
+  }
+  lookup(taskId2, epoch) {
+    if (epoch === void 0) return this.recent().find((s2) => s2.task_id === taskId2);
+    const s = this.#completed.get(epoch)?.snapshot;
+    return s?.task_id === taskId2 ? s : void 0;
+  }
+};
+function terminalOutput(snapshot, output = snapshot) {
+  const { task_id, run_epoch, persona_id, phase, status, error } = snapshot;
+  const { output_state, result_text, result_preview, full_output_artifact, output_diagnostic } = output;
+  if (!isTerminal(status)) throw new Error("Expected terminal execution status.");
+  return structuredClone({
+    task_id,
+    run_epoch,
+    persona_id,
+    phase,
+    status,
+    output_state,
+    ...error && { error },
+    ...result_text !== void 0 && { result_text },
+    ...result_preview !== void 0 && { result_preview },
+    ...full_output_artifact && { full_output_artifact },
+    ...output_diagnostic && { output_diagnostic }
+  });
+}
+
 // src/ui/pi-tui-chrome.ts
+import { basename } from "node:path";
 import { Markdown, replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 var RESET = "\x1B[0m";
 var SURFACE_BG = "\x1B[48;5;235m";
@@ -7396,6 +7453,15 @@ function paintSurface(line, paint = (text2) => SURFACE_BG + text2) {
 function terminalText(value) {
   return replaceControlCharacters(stripTerminalSequences(value)).replace(/[\r\n\t]/g, " ");
 }
+function truncatePlain(text2, maxWidth, ellipsis = "\u2026") {
+  return stripTerminalSequences(truncateToWidth(terminalText(text2), maxWidth, terminalText(ellipsis)));
+}
+function shortTaskId(taskId2) {
+  const name = terminalText(basename(taskId2, ".jsonl"));
+  const segments = Array.from(taskIdSegmenter.segment(name), ({ segment }) => segment);
+  return segments.length <= 14 ? name : `${segments.slice(0, 5).join("")}\u2026${segments.slice(-8).join("")}`;
+}
+var taskIdSegmenter = new Intl.Segmenter();
 function safeSource(value) {
   return stripTerminalSequences(value).replace(/\r\n?/g, "\n").replaceAll("	", "   ").split("\n").map(replaceControlCharacters).join("\n");
 }
@@ -7415,7 +7481,7 @@ function modalFrame(width, rows, maxRows = Infinity) {
   const room = height - 2 * Number(bordered) - Number(shadow);
   const color = (text2) => `${BORDER_FG}${text2}\x1B[39m`;
   const edge = (left, middle, right) => {
-    const clipped = truncateToWidth(middle, box - 2, "");
+    const clipped = truncatePlain(middle, box - 2, "");
     return color(left + clipped + "\u2500".repeat(box - 2 - visibleWidth(clipped)) + right);
   };
   const shade = (text2) => SHADOW_FG + text2 + RESET;
@@ -7530,36 +7596,137 @@ function registerSubagentMessageRenderers(pi) {
     });
   }
 }
+var displayString = (value) => typeof value === "string" ? value : "";
+var countLabel = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+var compactId = (value) => `\u2026${shortTaskId(displayString(value))}`;
+var targetSummary = (value) => {
+  const ids = Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
+  const label = countLabel(ids.length, "task");
+  if (!ids.length) return label;
+  if (ids.length === 1) return `${label} (${compactId(ids[0])})`;
+  return `${label}: ${ids.slice(0, 2).map(compactId).join(", ")}${ids.length > 2 ? `, +${ids.length - 2}` : ""}`;
+};
+var duration = (ms) => ms > 6e4 && ms % 6e4 === 0 ? `${ms / 6e4}m` : ms >= 1e3 ? `${ms / 1e3}s` : `${ms}ms`;
+function callSummary(name, input) {
+  switch (name) {
+    case "larva_subagent": {
+      const handle = displayString(input.task_id);
+      return {
+        label: `larva_subagent -> ${displayString(input.persona_id)} [${handle ? "resume" : "spawn"}]`,
+        preview: terminalText(displayString(input.task)).replace(/\s+/g, " ").trim(),
+        handle
+      };
+    }
+    case "larva_subagent_wait": {
+      const timeout = typeof input.timeout_ms === "number" ? input.timeout_ms : 1e4;
+      return { label: `wait [${input.return_when ?? "all"} \xB7 ${timeout === 0 ? "0ms snapshot" : duration(timeout)}] \xB7 ${targetSummary(input.task_ids)}` };
+    }
+    case "larva_subagent_status":
+      return { label: input.task_id ? `status \xB7 ${compactId(input.task_id)}` : `status \xB7 ${input.scope ?? "recent"}${input.limit !== void 0 && input.limit !== 10 ? ` \xB7 limit ${input.limit}` : ""}` };
+    case "larva_subagent_activity":
+      return { label: [
+        "activity",
+        input.task_id && compactId(input.task_id),
+        input.tool_name,
+        input.tool_call_id && `${input.tool_call_id} (${input.segment_part ?? "result"})`,
+        input.offset && `offset ${input.offset}`
+      ].filter(Boolean).join(" \xB7 ") };
+    case "larva_subagent_cancel":
+      return { label: `cancel \xB7 ${targetSummary(input.task_ids)}`, preview: displayString(input.reason) };
+    case "larva_personas":
+      return { label: input.query === void 0 ? "personas" : `personas \xB7 "${displayString(input.query)}"` };
+    case "larva_persona_switch":
+      return {
+        label: `Switch persona: ${displayString(input.persona_id)}${input.continue_task === true ? " [continue]" : ""}`,
+        preview: displayString(input.reason)
+      };
+    default:
+      return { label: name };
+  }
+}
+function runSummary(run) {
+  const { status, phase, active_tool } = run;
+  const tool = status === "running" && isRecord(active_tool) ? displayString(active_tool.name) : "";
+  return `${displayString(run.persona_id)} (${compactId(run.task_id)}) \xB7 ${status}${tool ? ` (${tool})` : ""}${phase && phase !== status ? `/${phase}` : ""} \xB7 ${countLabel(Number(run.tool_call_count ?? 0), "call")}`;
+}
+function waitRunLine(run, observedAt) {
+  const marker2 = run.status === "success" ? "\u2713" : run.status === "failed" ? "\u2717" : run.status === "cancelled" || run.status === "cancelling" || run.phase === "stall_suspected" ? "\u26A0" : "\u25CF";
+  const end = isTerminal(run.status) || !Number.isFinite(observedAt) ? Date.parse(displayString(run.updated_at)) : observedAt;
+  const elapsed = end - Date.parse(displayString(run.started_at));
+  return `${marker2} ${runSummary(run)}${elapsed >= 0 ? ` \xB7 ${duration(Math.floor(elapsed / 1e3) * 1e3)}` : ""}`;
+}
+function resultSummary(d, details, runs, exactStatus, description) {
+  if (d.status === "accepted") return `Accepted${d.task_id ? ` (${compactId(d.task_id)})` : ""} \u2014 result will arrive by callback`;
+  if (Array.isArray(details)) return countLabel(details.length, "matching persona");
+  if (Array.isArray(d.results)) return d.results.flatMap((row) => isRecord(row) && typeof row.outcome === "string" ? [row.outcome.replaceAll("_", " ")] : []).join(", ") || "No cancellation outcomes";
+  if (Array.isArray(d.runs)) {
+    const failures = Array.isArray(d.startup_failures) ? d.startup_failures.length : 0;
+    const disk = Array.isArray(d.disk_sessions) ? d.disk_sessions : void 0;
+    if (exactStatus && runs.length === 1 && !disk && !failures) return runSummary(runs[0]);
+    return countLabel(disk?.length ?? runs.length, "session") + (failures ? ` \xB7 ${countLabel(failures, "startup failure")}` : "");
+  }
+  if (d.status === "ambiguous") return `${d.total_candidates_count} matching calls \u2014 select candidate`;
+  if (Array.isArray(d.items)) return countLabel(d.items.length, "recorded call") + (d.has_more ? " \xB7 more available" : "");
+  if (isRecord(d.call)) {
+    const call = d.call;
+    return [
+      call.action ?? call.tool_name ?? "Recorded call details",
+      isRecord(call.segment) && call.segment.part,
+      call.is_error && "error",
+      displayString(call.result_state).replaceAll("_", " ")
+    ].filter(Boolean).join(" \xB7 ");
+  }
+  if (d.ok === true) return `${d.persistent ? "Switched" : "Borrowed"}: ${d.persona_id}`;
+  return typeof d.status === "string" ? d.status.replaceAll("_", " ") : description;
+}
 function piToolRenderers(name, description) {
   return {
     renderCall(args, theme) {
-      const input = isRecord(args) ? args : {};
-      const persona = typeof input.persona_id === "string" ? terminalText(input.persona_id) : "";
-      if (name === "larva_subagent") {
-        const resume = typeof input.task_id === "string";
-        const header = `larva_subagent -> ${persona} [${resume ? "resume" : "spawn"}]`;
-        const task = typeof input.task === "string" ? terminalText(input.task).replace(/\s+/g, " ").trim() : "";
-        const preview = truncateToWidth2(task, Math.max(1, 119 - header.length), "\u2026");
-        const handle = resume ? terminalText(String(input.task_id)) : "";
-        const idLine = handle ? `
-${theme.fg("dim", `task_id: ${handle.length > 80 ? `\u2026${handle.slice(-79)}` : handle}`)}` : "";
-        return new Text(`${theme.fg("accent", header)}${preview ? ` ${preview}` : ""}${idLine}`, 0, 0);
-      }
-      const label = name === "larva_persona_switch" ? `Switch persona${persona ? `: ${persona}` : ""}` : `${name.replace(/^larva_/, "").replaceAll("_", " ")}${typeof input.scope === "string" ? ` \xB7 ${input.scope}` : ""}`;
-      return new Text(theme.fg("accent", terminalText(label)), 0, 0);
+      const { label, preview, handle } = callSummary(name, isRecord(args) ? args : {});
+      return {
+        invalidate() {
+        },
+        render(width) {
+          const header = truncatePlain(label, width);
+          const tail = preview && truncatePlain(preview, width - visibleWidth2(header) - 1);
+          const lines = [theme.fg("accent", header) + (tail ? ` ${tail}` : "")];
+          if (handle) {
+            const full = `task_id: ${terminalText(handle)}`;
+            lines.push(theme.fg("dim", truncatePlain(visibleWidth2(full) <= width ? full : `task_id: ${compactId(handle)}`, width)));
+          }
+          return lines;
+        }
+      };
     },
     renderResult({ details, isError }, { expanded, isPartial }, theme, context) {
       const d = isRecord(details) ? details : {};
-      const error = isRecord(d.error) ? d.error.message : void 0;
-      const summary = typeof error === "string" ? error : isPartial ? "Working\u2026" : d.status === "accepted" ? "Accepted \u2014 result will arrive by callback" : Array.isArray(details) ? `${details.length} matching personas` : Array.isArray(d.results) ? d.results.flatMap((row) => isRecord(row) && typeof row.outcome === "string" ? [row.outcome.replaceAll("_", " ")] : []).join(", ") || "No cancellation outcomes" : typeof d.ready === "boolean" ? d.ready ? "Wait ready" : d.timed_out ? "Wait timed out" : "Wait not ready" : Array.isArray(d.runs) ? `${Array.isArray(d.disk_sessions) ? d.disk_sessions.length : d.runs.length} sessions \xB7 ${Array.isArray(d.startup_failures) ? d.startup_failures.length : 0} startup failures` : Array.isArray(d.items) ? `${d.items.length} recorded calls` : isRecord(d.call) ? "Recorded call details" : d.ok === true ? `${d.persistent ? "Switched" : "Borrowed"}: ${d.persona_id}` : typeof d.status === "string" ? d.status.replaceAll("_", " ") : description;
-      const header = theme.fg(context?.isError || isError || error ? "error" : isPartial || d.status === "accepted" ? "warning" : "accent", terminalText(summary));
-      if (!expanded || details === void 0 || isPartial) return new Text(header, 0, 0);
+      const error = isRecord(d.error) ? displayString(d.error.message) : "";
+      const failed = context?.isError || isError || !!error;
+      const runs = Array.isArray(d.runs) ? d.runs.filter(isRecord) : [];
+      const args = isRecord(context?.args) ? context.args : void 0;
+      const wait = name === "larva_subagent_wait" && (isPartial || typeof d.ready === "boolean");
+      const requestedMode = args?.return_when;
+      const mode = requestedMode === "any" || requestedMode === "first_error" ? requestedMode : "all";
+      const ratio = `${runs.filter((run) => waitStatusMatches(run.status, mode)).length}/${runs.length}`;
+      const observedAt = Date.parse(displayString(d.observed_at));
+      const summary = error || (wait ? isPartial ? `Waiting\u2026 (${ratio} ready)` : d.timed_out ? `Wait timed out (${ratio} ready)` : d.ready ? `Wait ready (${ratio})` : `Wait not ready (${ratio})` : isPartial ? "Working\u2026" : resultSummary(d, details, runs, args === void 0 || typeof args.task_id === "string", description));
+      const color = failed ? "error" : isPartial || d.timed_out || d.status === "accepted" ? "warning" : "accent";
       const { task_id, ...receipt } = d;
       const accepted = d.status === "accepted" && typeof task_id === "string";
-      const body = presentSubagentResult(JSON.stringify(accepted ? receipt : details, null, 2));
+      const body = expanded && details !== void 0 && !isPartial ? presentSubagentResult(JSON.stringify(accepted ? receipt : details, null, 2)) : void 0;
       return {
-        invalidate: () => body.invalidate(),
-        render: (width) => [...new Text(header, 0, 0).render(width), ...accepted ? terminalLines(task_id, width) : [], ...body.render(width)]
+        invalidate() {
+          body?.invalidate();
+        },
+        render(width) {
+          const lines = [theme.fg(color, truncatePlain(summary, width))];
+          if (body) return [...lines, ...accepted ? terminalLines(task_id, width) : [], ...body.render(width)];
+          if (wait && !failed) {
+            lines.push(...runs.slice(0, 5).map((run) => truncatePlain(waitRunLine(run, observedAt), width)));
+            if (runs.length > 5) lines.push(truncatePlain(`\u2026 +${runs.length - 5} more`, width));
+          }
+          return lines;
+        }
       };
     }
   };
@@ -7881,7 +8048,7 @@ function evaluateToolInvocation(tool, baseline, context) {
 }
 
 // src/core/model-map.ts
-import { basename, join as join3 } from "node:path";
+import { basename as basename2, join as join3 } from "node:path";
 function invalid2(field2) {
   throw new LarvaError("LARVA_MODEL_MAP_INVALID", `Invalid ${field2} in the model map.`);
 }
@@ -7932,7 +8099,7 @@ function parseModelMapDoc(value) {
   return result;
 }
 async function loadModelMap(home, path, reader) {
-  const filename = basename(path);
+  const filename = basename2(path);
   const isDefault = filename === "model-map.json";
   const profile = /^model-map\.(.+)\.json$/.exec(filename)?.[1];
   if (path !== join3(home, filename) || !isDefault && !isValidProfileName(profile)) return invalid2("file path");
@@ -7968,7 +8135,7 @@ function resolveModelRoute(specModel, modelMap) {
 }
 
 // src/core/persona.ts
-import { basename as basename2, extname } from "node:path";
+import { basename as basename3, extname } from "node:path";
 
 // src/core/digest.ts
 import { createHash } from "node:crypto";
@@ -8106,7 +8273,7 @@ function parse(text2, format, stem) {
 function parsePersonaFile(text2, filePath) {
   const extension = extname(filePath);
   if (extension !== ".md" && extension !== ".json") invalid4("Expected a .md or .json persona filename.");
-  const stem = basename2(filePath, extension);
+  const stem = basename3(filePath, extension);
   if (!isValidPersonaId(stem)) invalid4("Persona filename stem must be a lowercase kebab-case identifier.");
   return parse(text2, extension === ".md" ? "md" : "json", stem);
 }
@@ -8897,11 +9064,11 @@ import { addAbortListener } from "node:events";
 import { constants as constants8 } from "node:fs";
 import { lstat as lstat5, open as open6, realpath as realpath6, rm as rm4, stat as stat5 } from "node:fs/promises";
 import { setTimeout as delay2 } from "node:timers/promises";
-import { basename as basename9, dirname as dirname9, isAbsolute as isAbsolute4, join as join11, resolve as resolve6 } from "node:path";
+import { basename as basename10, dirname as dirname9, isAbsolute as isAbsolute4, join as join11, resolve as resolve6 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/store/artifacts.ts
-import { createHash as createHash2, randomUUID } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
 import { chmod, open as open2, rename, unlink } from "node:fs/promises";
 import { dirname as dirname2, join as join5, resolve as resolve2 } from "node:path";
@@ -8909,7 +9076,7 @@ import { dirname as dirname2, join as join5, resolve as resolve2 } from "node:pa
 // src/store/bounded-read.ts
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
-import { basename as basename3, dirname, join as join4 } from "node:path";
+import { basename as basename4, dirname, join as join4 } from "node:path";
 function isErrno(error, code) {
   return error instanceof Error && "code" in error && error.code === code;
 }
@@ -8926,7 +9093,7 @@ async function canonicalPath(path) {
   if (await entryExists(path)) return realpath(path);
   const parent = dirname(path);
   if (parent === path) return realpath(path);
-  return join4(await canonicalPath(parent), basename3(path));
+  return join4(await canonicalPath(parent), basename4(path));
 }
 async function requireRealDirectory(path, create = false) {
   if (create) {
@@ -9057,7 +9224,7 @@ async function writeOutputSnapshot(home, text2) {
     const directory2 = getLarvaHomePaths(await canonicalPath(home)).artifacts;
     const metadata = await requireStateDirectory(directory2, true);
     if ((metadata.mode & 4095) !== 448) await chmod(directory2, 448);
-    const name = randomUUID();
+    const name = randomUUID2();
     const path = join5(directory2, `${name}.txt`);
     const temporary = join5(directory2, `.artifact.tmp.${process.pid}.${name}`);
     const file = await open2(temporary, "wx", 384);
@@ -9102,7 +9269,7 @@ import { randomBytes } from "node:crypto";
 import { constants as constants3 } from "node:fs";
 import { access, lstat as lstat2, mkdir as mkdir2, open as open3, opendir, realpath as realpath2, rename as rename2, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename4, dirname as dirname3, join as join6 } from "node:path";
+import { basename as basename5, dirname as dirname3, join as join6 } from "node:path";
 var { O_NOFOLLOW, R_OK, X_OK } = constants3;
 var CAPSULE_NAME = /^child-([1-9][0-9]*)-[a-f0-9]+$/;
 var MAX_TREE_DEPTH = 100;
@@ -9203,7 +9370,7 @@ async function createCapsule(options) {
   const agent_dir = join6(root, "agent");
   const settings_path = join6(agent_dir, "settings.json");
   const models_path = models === void 0 ? void 0 : join6(agent_dir, "models.json");
-  const staged = join6(capsules, `.${basename4(root)}.tmp`);
+  const staged = join6(capsules, `.${basename5(root)}.tmp`);
   const stagedAgent = join6(staged, "agent");
   await mkdir2(staged, { mode: 448 });
   try {
@@ -9223,7 +9390,7 @@ async function createCapsule(options) {
 }
 function capsuleParentPid(home, root) {
   if (dirname3(root) !== getLarvaHomePaths(home).capsules) return void 0;
-  const match = CAPSULE_NAME.exec(basename4(root));
+  const match = CAPSULE_NAME.exec(basename5(root));
   if (!match || join6(dirname3(root), match[0]) !== root) return void 0;
   const pid = Number(match[1]);
   return isPid(pid) ? pid : void 0;
@@ -9410,21 +9577,21 @@ function loadDiskModelMap(home, path) {
 }
 
 // src/store/persona-store.ts
-import { createHash as createHash4, randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
 import { mkdir as mkdir4, open as open5, readdir as readdir2, rename as rename4, rm as rm3, stat as stat3, unlink as unlink2 } from "node:fs/promises";
-import { basename as basename7, dirname as dirname6, extname as extname2, join as join9 } from "node:path";
+import { basename as basename8, dirname as dirname6, extname as extname2, join as join9 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 // src/store/session-lease.ts
 import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 import { link, lstat as lstat4, mkdir as mkdir3, rename as rename3, rm as rm2 } from "node:fs/promises";
-import { basename as basename6, dirname as dirname5, join as join8, resolve as resolve4 } from "node:path";
+import { basename as basename7, dirname as dirname5, join as join8, resolve as resolve4 } from "node:path";
 
 // src/store/session-index.ts
 import { constants as constants5 } from "node:fs";
 import { lstat as lstat3, open as open4, readdir, realpath as realpath4, stat as stat2 } from "node:fs/promises";
-import { basename as basename5, dirname as dirname4, isAbsolute as isAbsolute2, join as join7, resolve as resolve3 } from "node:path";
+import { basename as basename6, dirname as dirname4, isAbsolute as isAbsolute2, join as join7, resolve as resolve3 } from "node:path";
 var MAX_SESSION_NAME_BYTES = 255 - ".lock.retired.".length - 10 - 1 - 32;
 var HEADER_LIMIT = 1048576;
 function invalid5() {
@@ -9454,7 +9621,7 @@ async function resolveCanonicalSessionPath(home, taskId2) {
   if (taskId2.includes("\0") || !isAbsolute2(taskId2) || resolve3(taskId2) !== taskId2 || !taskId2.endsWith(".jsonl")) throw invalid5();
   try {
     const root = getLarvaHomePaths(await canonicalPath(home)).sessions;
-    if (!isLexicallyContained(root, taskId2) || dirname4(taskId2) !== root || Buffer.byteLength(basename5(taskId2)) > MAX_SESSION_NAME_BYTES) throw invalid5();
+    if (!isLexicallyContained(root, taskId2) || dirname4(taskId2) !== root || Buffer.byteLength(basename6(taskId2)) > MAX_SESSION_NAME_BYTES) throw invalid5();
     await requireStateDirectory(root).catch((error) => {
       throw sessionReadError(error);
     });
@@ -9568,7 +9735,7 @@ function createSessionLeaseStore(home, io) {
     if (!taskId2.endsWith(".jsonl") || taskId2.includes("\0") || resolve4(taskId2) !== taskId2 || dirname5(taskId2) !== sessions && dirname5(taskId2) !== configuredSessions) {
       throw new LarvaError("LARVA_SESSION_INVALID", "Expected a contained .jsonl task_id.");
     }
-    return { path: join8(sessions, `${basename6(taskId2)}.lock`), canonicalHome };
+    return { path: join8(sessions, `${basename7(taskId2)}.lock`), canonicalHome };
   }
   function parseRecord(value, canonicalHome) {
     if (!isRecord(value) || Object.keys(value).some((key2) => !LEASE_KEYS.includes(key2))) return void 0;
@@ -9606,7 +9773,7 @@ function createSessionLeaseStore(home, io) {
   }
   async function inspect(taskId2) {
     const { path, canonicalHome } = await lockPath(taskId2);
-    if (Buffer.byteLength(basename6(taskId2)) > MAX_SESSION_NAME_BYTES) return { disposition: "invalid" };
+    if (Buffer.byteLength(basename7(taskId2)) > MAX_SESSION_NAME_BYTES) return { disposition: "invalid" };
     const record2 = await read(path, canonicalHome);
     if (typeof record2 === "string") return { disposition: record2 };
     return { disposition: await assess(record2, canonicalHome), record: record2 };
@@ -9643,7 +9810,7 @@ function createSessionLeaseStore(home, io) {
   }
   async function acquire(taskId2, state = "reserving") {
     const target = await lockPath(taskId2);
-    if (Buffer.byteLength(basename6(taskId2)) > MAX_SESSION_NAME_BYTES) {
+    if (Buffer.byteLength(basename7(taskId2)) > MAX_SESSION_NAME_BYTES) {
       throw new LarvaError("LARVA_SESSION_INVALID", `Session filename exceeds ${MAX_SESSION_NAME_BYTES} UTF-8 bytes.`);
     }
     const { path, canonicalHome } = target;
@@ -9712,7 +9879,7 @@ function createSessionLeaseStore(home, io) {
     diskLockState,
     async reclaim(taskId2, observedId) {
       const target = await lockPath(taskId2);
-      return Buffer.byteLength(basename6(taskId2)) <= MAX_SESSION_NAME_BYTES && reclaimLock(target, observedId);
+      return Buffer.byteLength(basename7(taskId2)) <= MAX_SESSION_NAME_BYTES && reclaimLock(target, observedId);
     }
   };
 }
@@ -9743,7 +9910,7 @@ async function lockOwner(path) {
 }
 async function withPersonaLock(directory2, operation) {
   const path = join9(directory2, ".write.lock");
-  const id = randomUUID2();
+  const id = randomUUID3();
   const stage = join9(directory2, `.write.${process.pid}.${id}.tmp`);
   const retired = join9(directory2, `.write.${process.pid}.${id}.retired`);
   async function detach() {
@@ -9801,7 +9968,7 @@ function candidates(directory2, names) {
     if (name.startsWith(".")) continue;
     const format = fileFormat(name);
     if (!format) continue;
-    files.push({ path: join9(directory2, name), id: basename7(name, `.${format}`), format });
+    files.push({ path: join9(directory2, name), id: basename8(name, `.${format}`), format });
   }
   return files.sort((a, b) => compareIds(a.id, b.id) || compareIds(a.format, b.format));
 }
@@ -9859,8 +10026,8 @@ async function loadInput(target, { prune, stdinText }) {
         if (batch[i - 1].id === batch[i].id && isValidPersonaId(batch[i].id)) throw conflict(batch[i].id);
       }
       files = batch.map((file) => file.path);
-    } else if (!(await readdir2(dirname6(target))).includes(basename7(target))) {
-      throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${basename7(target)} exactly.`);
+    } else if (!(await readdir2(dirname6(target))).includes(basename8(target))) {
+      throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${basename8(target)} exactly.`);
     }
   } catch (error) {
     if (error instanceof LarvaError) throw error;
@@ -9885,7 +10052,7 @@ async function unlinkIfPresent(path) {
   }
 }
 async function stageAndRename(directory2, { spec, format, bytes }) {
-  const temporary = join9(directory2, `.${randomUUID2()}.tmp`);
+  const temporary = join9(directory2, `.${randomUUID3()}.tmp`);
   const file = await open5(temporary, "wx", 384);
   try {
     try {
@@ -10372,64 +10539,11 @@ var ChildRpcClient = class {
   }
 };
 
-// src/runtime/outbox.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-var mintRunEpoch = () => randomUUID3();
-function isTerminal(status) {
-  return status === "success" || status === "failed" || status === "cancelled";
-}
-var RunOutbox = class {
-  #completed = /* @__PURE__ */ new Map();
-  retain(snapshot, prompt) {
-    this.#completed.set(snapshot.run_epoch, { snapshot, prompt });
-    if (this.#completed.size <= 25) return;
-    const { snapshot: oldest } = this.#completed.values().next().value;
-    this.#completed.delete(oldest.run_epoch);
-    delete oldest.result_text;
-    delete oldest.result_preview;
-    delete oldest.full_output_artifact;
-    delete oldest.output_diagnostic;
-    oldest.output_state = "evicted";
-  }
-  publish(snapshot, output) {
-    if (this.#completed.get(snapshot.run_epoch)?.snapshot === snapshot) Object.assign(snapshot, output);
-  }
-  prompt(epoch) {
-    return this.#completed.get(epoch)?.prompt;
-  }
-  recent() {
-    return [...this.#completed.values()].reverse().map((entry) => entry.snapshot);
-  }
-  lookup(taskId2, epoch) {
-    if (epoch === void 0) return this.recent().find((s2) => s2.task_id === taskId2);
-    const s = this.#completed.get(epoch)?.snapshot;
-    return s?.task_id === taskId2 ? s : void 0;
-  }
-};
-function terminalOutput(snapshot, output = snapshot) {
-  const { task_id, run_epoch, persona_id, phase, status, error } = snapshot;
-  const { output_state, result_text, result_preview, full_output_artifact, output_diagnostic } = output;
-  if (!isTerminal(status)) throw new Error("Expected terminal execution status.");
-  return structuredClone({
-    task_id,
-    run_epoch,
-    persona_id,
-    phase,
-    status,
-    output_state,
-    ...error && { error },
-    ...result_text !== void 0 && { result_text },
-    ...result_preview !== void 0 && { result_preview },
-    ...full_output_artifact && { full_output_artifact },
-    ...output_diagnostic && { output_diagnostic }
-  });
-}
-
 // src/runtime/pi-binary.ts
 import { constants as constants7 } from "node:fs";
 import { access as access2, realpath as realpath5, stat as stat4 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename8, delimiter, dirname as dirname8, isAbsolute as isAbsolute3, join as join10, relative as relative2, resolve as resolve5, sep as sep2 } from "node:path";
+import { basename as basename9, delimiter, dirname as dirname8, isAbsolute as isAbsolute3, join as join10, relative as relative2, resolve as resolve5, sep as sep2 } from "node:path";
 import { pathToFileURL as pathToFileURL2 } from "node:url";
 var PI_PACKAGE = "@earendil-works/pi-coding-agent";
 var MAX_MANIFEST_BYTES = 1048576;
@@ -10479,7 +10593,7 @@ async function inspectPiScript(candidate) {
 async function inspectManagedLauncher(candidate) {
   try {
     const launcher = await realpath5(candidate);
-    if (basename8(launcher) !== "pi" || basename8(dirname8(launcher)) !== "bin" || !(await stat4(launcher)).isFile()) return void 0;
+    if (basename9(launcher) !== "pi" || basename9(dirname8(launcher)) !== "bin" || !(await stat4(launcher)).isFile()) return void 0;
     const install = await realpath5(join10(dirname8(dirname8(launcher)), "install"));
     const release = (await readBoundedRegularText(join10(install, "current-version"), { maxBytes: 256 })).trim();
     if (!/^[0-9A-Za-z._+-]+$/.test(release) || release === "." || release === "..") return void 0;
@@ -10680,7 +10794,7 @@ async function lineage(env, root, self) {
   for (const id of [...ids, ...self !== void 0 && (depth > 0 || isLexicallyContained(root, self)) ? [self] : []]) {
     if (typeof id !== "string" || !isLexicallyContained(root, id) || resolve6(id) !== id || !id.endsWith(".jsonl")) return invalid6();
     try {
-      if (join11(await realpath6(dirname9(id)), basename9(id)) !== id || await entryExists(id) && (!(await lstat5(id)).isFile() || await realpath6(id) !== id)) return invalid6();
+      if (join11(await realpath6(dirname9(id)), basename10(id)) !== id || await entryExists(id) && (!(await lstat5(id)).isFile() || await realpath6(id) !== id)) return invalid6();
     } catch {
       return invalid6();
     }
@@ -11119,7 +11233,7 @@ var SubagentSupervisor = class {
       const parent = this.#env.LARVA_PI_CAPSULE_ROOT;
       if (parent !== void 0) {
         if (!capsuleParentPid(home, parent)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Invalid parent capsule.");
-        manifest = join11(parent, "descendants", `${basename9(box.root)}.json`);
+        manifest = join11(parent, "descendants", `${basename10(box.root)}.json`);
         await writeMetadata(manifest, { capsule_root: box.root });
       }
       await lease.markSpawning(box.root);
@@ -11321,18 +11435,34 @@ var SubagentSupervisor = class {
     }
     return unavailable;
   };
-  async #observe(done, deadline, signal) {
+  async #observe(done, deadline, signal, onProgress) {
     if (signal?.aborted) throw cancelled("Subagent wait was aborted.");
     if (done() || deadline !== void 0 && deadline <= performance.now()) return;
     let timer;
+    let settled = false;
     const result = Promise.withResolvers();
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (error) result.reject(error);
+      else result.resolve();
+    };
     const notify = () => {
-      if (done()) result.resolve();
+      if (settled) return;
+      if (done()) {
+        finish();
+        return;
+      }
+      try {
+        onProgress?.();
+      } catch {
+      }
     };
     const unsubscribe = this.subscribe(notify);
-    const abort = signal && addAbortListener(signal, () => result.reject(cancelled("Subagent wait was aborted.")));
-    if (deadline !== void 0) timer = setTimeout(result.resolve, Math.max(0, deadline - performance.now()));
+    const abort = signal && addAbortListener(signal, () => finish(cancelled("Subagent wait was aborted.")));
+    if (deadline !== void 0) timer = setTimeout(finish, Math.max(0, deadline - performance.now()));
     try {
+      if (onProgress) notify();
       await result.promise;
     } finally {
       clearTimeout(timer);
@@ -11340,17 +11470,22 @@ var SubagentSupervisor = class {
       abort?.[Symbol.dispose]();
     }
   }
-  async wait(input, surface = "mcp", signal) {
+  async wait(input, surface = "mcp", signal, onProgress) {
     const start = performance.now();
     keys(input, ["task_ids", "return_when", "timeout_ms"]);
     this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 1e4 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 864e5) bad("Invalid wait condition or timeout.");
     const bound = input.task_ids.map((id) => this.#lookup(id) ?? bad("No observed run for requested task_id."));
-    const matches3 = (s) => mode === "first_error" ? s.status === "failed" || s.status === "cancelled" : isTerminal(s.status);
+    const matches3 = (s) => waitStatusMatches(s.status, mode);
     const satisfied = (predicate) => mode === "all" ? bound.every(predicate) : bound.some(predicate);
     const ready = () => satisfied(matches3);
-    await this.#observe(() => satisfied((s) => matches3(s) && (surface === "pi" || s.output_state !== "pending")), start + timeout, signal);
+    await this.#observe(
+      () => satisfied((s) => matches3(s) && (surface === "pi" || s.output_state !== "pending")),
+      start + timeout,
+      signal,
+      surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : void 0
+    );
     const runs = structuredClone(bound);
     const result = { runs, ready: ready(), timed_out: !ready() };
     return surface === "pi" ? result : { ...result, terminal_outputs: Object.fromEntries(runs.filter((s) => isTerminal(s.status)).map((s) => [s.task_id, terminalOutput(s)])) };
@@ -11453,7 +11588,7 @@ import { readdir as readdir4 } from "node:fs/promises";
 import { isAbsolute as isAbsolute6, resolve as resolve7 } from "node:path";
 
 // src/ui/pi-selector-tui.ts
-import { Input, SelectList, matchesKey, truncateToWidth as truncateToWidth3, visibleWidth as visibleWidth2 } from "@earendil-works/pi-tui";
+import { Input, SelectList, matchesKey, visibleWidth as visibleWidth3 } from "@earendil-works/pi-tui";
 var CURRENT = " (current)";
 function selectOption(ctx, title, options, search = false) {
   return ctx.ui.custom((tui, theme, _keys, done) => {
@@ -11469,10 +11604,11 @@ function selectOption(ctx, title, options, search = false) {
     const dim = (line) => theme.fg("dim", line);
     const accent = (line) => theme.fg("accent", theme.bold(line));
     const listTheme = {
+      // Native description/scroll clipping appends a reset before styling.
       selectedPrefix: accent,
-      selectedText: accent,
-      description: (text2) => theme.fg("muted", text2),
-      scrollInfo: dim,
+      selectedText: (text2) => accent(text2.replace(/\x1b\[0?m$/, "")),
+      description: (text2) => theme.fg("muted", terminalText(text2)),
+      scrollInfo: (text2) => dim(terminalText(text2)),
       noMatch: () => theme.fg("warning", "No matches")
     };
     let list, maxVisible = 0;
@@ -11522,7 +11658,7 @@ function selectOption(ctx, title, options, search = false) {
           })), capacity, listTheme, {
             minPrimaryColumnWidth: 18,
             maxPrimaryColumnWidth: 34,
-            truncatePrimary: ({ item, text: text2, maxWidth }) => rows[Number(item.value)]?.current && maxWidth > CURRENT.length && visibleWidth2(text2) > maxWidth ? truncateToWidth3(text2.slice(0, -CURRENT.length), maxWidth - CURRENT.length, "\u2026") + CURRENT : truncateToWidth3(text2, maxWidth, "\u2026")
+            truncatePrimary: ({ item, text: text2, maxWidth }) => rows[Number(item.value)]?.current && maxWidth > CURRENT.length && visibleWidth3(text2) > maxWidth ? truncatePlain(text2.slice(0, -CURRENT.length), maxWidth - CURRENT.length) + CURRENT : truncatePlain(text2, maxWidth)
           });
         }
         list.setSelectedIndex(index);
@@ -11644,8 +11780,7 @@ function confirmPersonaSwitch(ctx, from) {
 }
 
 // src/ui/pi-subagent-console-tui.ts
-import { basename as basename10 } from "node:path";
-import { matchesKey as matchesKey2, visibleWidth as visibleWidth3, wrapTextWithAnsi as wrapTextWithAnsi2 } from "@earendil-works/pi-tui";
+import { matchesKey as matchesKey2, visibleWidth as visibleWidth4, wrapTextWithAnsi as wrapTextWithAnsi2 } from "@earendil-works/pi-tui";
 
 // src/activity/inspector.ts
 import { createHash as createHash5 } from "node:crypto";
@@ -12322,10 +12457,6 @@ var tabs = ["Summary", "Prompt", "Output", "Timeline", "Metadata"];
 var terminalMarker = { success: "\u2713", failed: "\u2717", cancelled: "\u26A0" };
 var key = (row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
 var actionFor = (row) => row && "run_epoch" in row ? row.cleanup_unconfirmed ? "Retry cleanup" : !isTerminal(row.status) && row.status !== "cancelling" ? "Cancel" : void 0 : void 0;
-var short = (row) => {
-  const name = basename10(row.task_id, ".jsonl");
-  return name.length <= 14 ? name : `${name.slice(0, 5)}\u2026${name.slice(-8)}`;
-};
 var time = (value) => /^\d{4}-\d\d-\d\dT/.test(value) ? `${value.slice(5, 10)} ${value.slice(11, 19)}` : value;
 var diskStatus = (row) => row.lock_state === "unlocked" ? "Recorded session" : `Busy (${row.lock_state})`;
 async function listScope(supervisor, scope) {
@@ -12540,7 +12671,7 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
       };
       const unavailable = () => loadError ?? (!snapshot ? "Loading\u2026" : selected ? "Selected run no longer in this scope. Press s to select another." : "No subagent sessions in this scope.");
       const detailLines = (current, inner, compact) => {
-        const rule = (title) => compact ? [] : [accent(`\u2500 ${title} ${"\u2500".repeat(Math.max(0, inner - visibleWidth3(title) - 3))}`)];
+        const rule = (title) => compact ? [] : [accent(`\u2500 ${title} ${"\u2500".repeat(Math.max(0, inner - visibleWidth4(title) - 3))}`)];
         const fields = (...pairs) => pairs.flatMap(([label, value]) => fieldLines(label, value ?? "\u2014", inner, accent, 16));
         const run = "run_epoch" in current ? current : void 0;
         const location = () => fields(["Task ID", current.task_id], ["Workspace", current.cwd]);
@@ -12660,15 +12791,15 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
             const first = Math.max(0, Math.min(index - Math.floor(viewport / 2), list.length - viewport));
             for (const item of list.slice(first, first + viewport)) {
               const button = actionFor(item);
-              const text2 = "run_epoch" in item ? `${time(item.started_at)} ${short(item)} ${item.persona_id} \xB7 ${item.task_preview || item.phase}` : `${short(item)} ${item.lock_state} \xB7 ${item.cwd}`;
+              const text2 = "run_epoch" in item ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${item.persona_id} \xB7 ${item.task_preview || item.phase}` : `${shortTaskId(item.task_id)} ${item.lock_state} \xB7 ${item.cwd}`;
               const prefix = item === active ? "\u203A " : "  ";
               const actionText = button ? `[${button}] ` : "";
               const label = terminalText(prefix + actionText + text2);
               hitRows.set(frame.top + lines.length, {
                 row: item,
                 start: frame.inset,
-                end: frame.inset + Math.min(visibleWidth3(label), inner),
-                actionEnd: button && visibleWidth3(prefix + actionText) <= inner ? frame.inset + 2 + actionText.length - 1 : 0
+                end: frame.inset + Math.min(visibleWidth4(label), inner),
+                actionEnd: button && visibleWidth4(prefix + actionText) <= inner ? frame.inset + 2 + actionText.length - 1 : 0
               });
               lines.push(item === active ? accent(label) : label);
             }
@@ -13087,6 +13218,19 @@ var subagentPanelSchema = {
 };
 
 // src/surfaces/pi-tools.ts
+function waitWithProgress(supervisor, input, signal, update) {
+  let previous = "";
+  return supervisor.wait(input, "pi", signal, update && ((runs) => {
+    const details = { runs: runs.map(({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, started_at, updated_at }) => ({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, started_at, updated_at })), ready: false, timed_out: false };
+    const signature = JSON.stringify(details);
+    if (signature === previous) return;
+    previous = signature;
+    try {
+      update({ content: [], details: { ...details, observed_at: (/* @__PURE__ */ new Date()).toISOString() } });
+    } catch {
+    }
+  }));
+}
 function registerPiTools(pi, bindings) {
   const active = /* @__PURE__ */ new Set();
   const observed = /* @__PURE__ */ new Set();
@@ -13117,17 +13261,18 @@ function registerPiTools(pi, bindings) {
       prepareArguments: admit,
       // The Pi views consume structured details; the content below remains model-facing.
       ...piToolRenderers(name, description),
-      async execute(toolCallId, params, signal, _update, ctx) {
+      async execute(toolCallId, params, signal, update, ctx) {
         try {
           await bindings.authorize(name);
-          const data = await run(admit(params), bindings.current(), ctx, toolCallId, signal);
+          const data = await run(admit(params), bindings.current(), ctx, toolCallId, signal, update);
           if (name === "larva_subagent_activity") return piActivityResult(data);
           const flags = data;
           const guidance = flags.status === "accepted" ? acceptedGuidance : void 0;
+          const details = name === "larva_subagent_wait" && isRecord(data) ? { ...data, observed_at: (/* @__PURE__ */ new Date()).toISOString() } : data;
           const serialized = JSON.stringify(guidance && isRecord(data) ? { ...data, guidance } : data);
           return {
             content: [{ type: "text", text: serialized }],
-            details: data,
+            details,
             isError: flags.isError || flags.ok === false || flags.status === "failed",
             ...flags.terminate && { terminate: flags.terminate }
           };
@@ -13192,7 +13337,7 @@ function registerPiTools(pi, bindings) {
     "larva_subagent_wait",
     "Observe readiness of exact task IDs without changing their watchdogs.",
     commonToolSchemas.larva_subagent_wait,
-    (input, { supervisor }, _ctx, _id, signal) => supervisor.wait(input, "pi", signal)
+    (input, { supervisor }, _ctx, _id, signal, update) => waitWithProgress(supervisor, input, signal, update)
   );
   register(
     "larva_subagent_status",
