@@ -295,7 +295,7 @@ test("disk model-map loading bounds bytes and rejects malformed UTF-8 and non-re
 });
 
 test("native tool visibility and stale invocations share the ordered policy", () => {
-  const subagents = ["larva_subagent", "larva_subagent_wait", "larva_subagent_status", "larva_subagent_activity", "larva_subagent_cancel"];
+  const subagents = ["larva_subagent", "larva_subagent_send", "larva_subagent_wait", "larva_subagent_status", "larva_subagent_activity", "larva_subagent_cancel"];
   assert.deepEqual(SPAWN_TOOLS, new Set(subagents));
   const switchTool = "larva_persona_switch";
   const peer = "larva_subagent_peer_grammar";
@@ -303,7 +303,7 @@ test("native tool visibility and stale invocations share the ordered policy", ()
   const filtered = { tools: { allow: ["read", "larva_*"], deny: ["larva_subagent_s*", "larva_personas"] } };
   const unrestricted = { tools: { allow: [], deny: [] } };
   const base = { activePersona: filtered, isLaunchedChild: false, switchMode: "confirm", effectiveCanSpawn: true } as const;
-  const expected = ["read", switchTool, ...subagents.filter(tool => tool !== "larva_subagent_status"), peer];
+  const expected = ["read", switchTool, ...subagents.filter(tool => tool !== "larva_subagent_status" && tool !== "larva_subagent_send"), peer];
   assert.deepEqual(composeToolPolicy(baseline, base), expected);
   assert.deepEqual(composeToolPolicy(baseline, { ...base, isLaunchedChild: true }), expected.filter(tool => tool !== switchTool));
   assert.deepEqual(composeToolPolicy(baseline, { ...base, switchMode: "manual" }), expected.filter(tool => tool !== switchTool));
@@ -330,6 +330,32 @@ test("native tool visibility and stale invocations share the ordered policy", ()
   expectDenial("larva_subagent_status", { ...base, effectiveCanSpawn: false }, "LARVA_TOOL_DENIED");
   assert.deepEqual(evaluateToolInvocation(switchTool, baseline, { ...base, activePersona: null, effectiveCanSpawn: false }),
     { action: "allow" });
+});
+
+test("parent uplink is child-only, bypasses allow but not deny, and needs no spawn authority", () => {
+  const uplink = "larva_parent";
+  const baseline = [uplink, "read", "write", "larva_subagent_send"];
+  const context: Parameters<typeof evaluateToolInvocation>[2] = {
+    activePersona: { tools: { allow: ["read", "larva_subagent_send"], deny: [] } },
+    isLaunchedChild: true, switchMode: "manual", effectiveCanSpawn: false,
+  };
+  assert.deepEqual(composeToolPolicy(baseline, context), [uplink, "read"]);
+  assert.deepEqual(evaluateToolInvocation(uplink, baseline, context), { action: "allow" });
+
+  const denied = [
+    { ...context, isLaunchedChild: false, activePersona: { tools: { allow: [uplink, "read"], deny: [] } } },
+    { ...context, activePersona: { tools: { allow: ["read"], deny: [uplink] } } },
+    { ...context, activePersona: { tools: { allow: [uplink, "read"], deny: ["larva_par*"] } } },
+  ];
+  for (const candidate of denied) {
+    assert.deepEqual(composeToolPolicy(baseline, candidate), ["read"]);
+    const result = evaluateToolInvocation(uplink, baseline, candidate);
+    assert.equal(result.action, "deny");
+    assert.equal(result.error.code, "LARVA_TOOL_DENIED");
+  }
+  const absent = evaluateToolInvocation(uplink, ["read"], context);
+  assert.equal(absent.action, "deny");
+  assert.equal(absent.error.code, "LARVA_TOOL_DENIED");
 });
 
 test("spawn authority truth table covers native root, external MCP root, and both descendant surfaces", () => {

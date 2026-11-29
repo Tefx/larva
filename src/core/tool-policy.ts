@@ -3,6 +3,7 @@ import type { EffectiveCanSpawn, PersonaSpec, SwitchMode, ToolPolicyDecision } f
 
 export const SPAWN_TOOLS: ReadonlySet<string> = new Set([
   "larva_subagent",
+  "larva_subagent_send",
   "larva_subagent_wait",
   "larva_subagent_status",
   "larva_subagent_activity",
@@ -22,9 +23,13 @@ function matches(tool: string, pattern: string): boolean {
 
 function denial(tool: string, context: NativeToolPolicy): LarvaError | undefined {
   const policy = context.activePersona?.tools;
-  if (policy && ((policy.allow.length > 0 && !policy.allow.some(pattern => matches(tool, pattern)))
+  const childUplink = tool === "larva_parent" && context.isLaunchedChild;
+  if (policy && ((!childUplink && policy.allow.length > 0 && !policy.allow.some(pattern => matches(tool, pattern)))
       || policy.deny.some(pattern => matches(tool, pattern)))) {
     return new LarvaError("LARVA_TOOL_DENIED", "The active persona's policy does not allow this tool.");
+  }
+  if (tool === "larva_parent" && !context.isLaunchedChild) {
+    return new LarvaError("LARVA_TOOL_DENIED", "The parent tool is available only in Larva-launched child sessions.");
   }
   if (tool === "larva_persona_switch" && (context.isLaunchedChild || context.switchMode === "manual")) {
     return new LarvaError("LARVA_TOOL_DENIED", "Autonomous persona switching is disabled in this session.");

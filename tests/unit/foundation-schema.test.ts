@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { transformSync } from "esbuild";
 import { ACTIVITY_WIRE_MAX_BYTES, utf8ByteLength } from "../../src/core/activity-wire.ts";
-import { exitCodeForError, LarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
-import type { PersonaSpec, RunTextSliceQuery, SubagentPanelToolInput, ThinkingLevel } from "../../src/core/types.ts";
-import { admitToolInput, commonToolSchemas, personaSwitchSchema, searchMentionsSchema, subagentPanelSchema } from "../../src/surfaces/tool-schemas.ts";
+import { ALL_LARVA_ERROR_CODES, exitCodeForError, isLarvaError, LarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
+import type { ParentToolInput, PersonaSpec, RunTextSliceQuery, SubagentPanelToolInput, SubagentSendToolInput, ThinkingLevel } from "../../src/core/types.ts";
+import { admitToolInput, commonToolSchemas, parentToolSchema, personaSwitchSchema, searchMentionsSchema, subagentPanelSchema } from "../../src/surfaces/tool-schemas.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const schema: object = JSON.parse(readFileSync(join(root, "contracts/persona_spec.schema.json"), "utf8"));
@@ -96,8 +99,43 @@ test("CLI envelopes preserve typed details and map success, domain failure and u
   assert.equal(exitCodeForError(new LarvaError("LARVA_MODEL_UNAVAILABLE", "Startup model unavailable.", undefined, 2)), 2);
 });
 
+test("issued Larva errors retain their code and exit status across module realms", () => {
+  const filename = join(root, "src/core/errors.ts");
+  const { code } = transformSync(readFileSync(filename, "utf8"), { loader: "ts", format: "cjs", sourcefile: filename });
+  const module: { exports: Partial<typeof import("../../src/core/errors.ts")> } = { exports: {} };
+  runInNewContext(code, { module, require: createRequire(filename) }, { filename });
+  const ReloadedError = module.exports.LarvaError;
+  assert.ok(ReloadedError);
+  assert.notEqual(ReloadedError, LarvaError);
+  const foreign: unknown = new ReloadedError("LARVA_SESSION_NOT_ACTIVE", "Run stopped.", { status: "cancelled" }, 2);
+  assert.ok(!(foreign instanceof Error));
+  assert.ok(isLarvaError(foreign));
+  assert.ok(foreign instanceof LarvaError);
+  assert.ok(new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Run stopped.") instanceof ReloadedError);
+  assert.ok(ALL_LARVA_ERROR_CODES.includes("LARVA_SESSION_NOT_ACTIVE"));
+  assert.deepEqual(toErrorEnvelope(foreign), {
+    ok: false, error: { code: "LARVA_SESSION_NOT_ACTIVE", message: "Run stopped.", details: { status: "cancelled" } },
+  });
+  assert.equal(exitCodeForError(foreign), 2);
+
+  const lookalike = { name: foreign.name, message: foreign.message, code: foreign.code, exitCode: foreign.exitCode };
+  const copied = Object.defineProperties(new Error(), Object.getOwnPropertyDescriptors(foreign));
+  const badMessage = new ReloadedError("LARVA_SESSION_NOT_ACTIVE", "Run stopped.");
+  Object.defineProperty(badMessage, "message", { value: null });
+  for (const invalid of [lookalike, copied, Object.create(LarvaError.prototype, Object.getOwnPropertyDescriptors(foreign)),
+    Reflect.construct(ReloadedError, ["LARVA_UNKNOWN_CODE", "Unknown.", undefined, 2]),
+    Reflect.construct(ReloadedError, ["LARVA_SESSION_NOT_ACTIVE", "Run stopped.", undefined, 0]), badMessage]) {
+    assert.equal(isLarvaError(invalid), false);
+    assert.ok(!(invalid instanceof LarvaError));
+    assert.deepEqual(toErrorEnvelope(invalid), {
+      ok: false, error: { code: "LARVA_INTERNAL_ERROR", message: "An internal error occurred." },
+    });
+    assert.equal(exitCodeForError(invalid), 1);
+  }
+});
+
 test("shared tool schemas describe parameters and reject invalid switch, mention and slice inputs", () => {
-  for (const schema of [...Object.values(commonToolSchemas), personaSwitchSchema, searchMentionsSchema, subagentPanelSchema]) {
+  for (const schema of [...Object.values(commonToolSchemas), parentToolSchema, personaSwitchSchema, searchMentionsSchema, subagentPanelSchema]) {
     assert.equal(schema.additionalProperties, false);
     for (const field of Object.values(schema.properties)) assert.ok(field.description);
   }
@@ -115,6 +153,39 @@ test("shared tool schemas describe parameters and reject invalid switch, mention
   for (const changes of [{ offset: -1 }, { length: 0 }, { length: 4001 }, { length: 1.5 }, { source: "timeline" }, { extra: true }]) {
     assert.throws(() => admitToolInput("larva_subagent_panel", subagentPanelSchema, { slice: { ...slice, ...changes } }),
       { code: "LARVA_BAD_INPUT" });
+  }
+});
+
+test("subagent send admits both delivery modes and rejects missing or transport-only fields", () => {
+  const schema = commonToolSchemas.larva_subagent_send;
+  const minimal = { task_id: "/tmp/child.jsonl", message: "Proceed." } satisfies SubagentSendToolInput;
+  const admit = (input: unknown) => admitToolInput<SubagentSendToolInput>("larva_subagent_send", schema, input);
+  assert.deepEqual(admit(minimal), minimal);
+  for (const delivery of ["steer", "follow_up"] as const) {
+    const guarded = { ...minimal, delivery, expected_run_epoch: "epoch" };
+    assert.deepEqual(admit(guarded), guarded);
+  }
+  for (const invalid of [{ task_id: minimal.task_id }, { message: minimal.message }, { ...minimal, message: "" },
+    { ...minimal, delivery: "report" }, { ...minimal, expected_run_epoch: "" },
+    { ...minimal, wait_for_completion: true }, { ...minimal, parent_persona_id: "alice" }]) {
+    assert.throws(() => admit(invalid), { code: "LARVA_BAD_INPUT" });
+  }
+});
+
+test("parent uplink admission matches its advertised schema at Unicode message boundaries", () => {
+  const validate = new Ajv2020({ strict: true }).compile(parentToolSchema);
+  const admit = (input: unknown) => admitToolInput<ParentToolInput>("larva_parent", parentToolSchema, input);
+  const max = "🔎".repeat(16_000);
+  for (const valid of [{ mode: "report", message: "🔎" }, { mode: "ask", message: max }]) {
+    assert.equal(validate(valid), true, JSON.stringify(validate.errors));
+    assert.deepEqual(admit(valid), valid);
+  }
+  for (const invalid of [{ mode: "ask" }, { message: "Hello." }, { mode: "steer", message: "Hello." },
+    { mode: "ask", message: "" }, { mode: "report", message: `${max}x` },
+    { mode: "report", message: "\uD800" }, { mode: "ask", message: "\uDC00\n" },
+    { mode: "ask", message: "Continue?", task_id: "/tmp/other.jsonl" }]) {
+    assert.equal(validate(invalid), false);
+    assert.throws(() => admit(invalid), { code: "LARVA_BAD_INPUT" });
   }
 });
 

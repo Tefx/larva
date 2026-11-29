@@ -3,6 +3,7 @@ import { closeSync, linkSync, lstatSync, openSync, realpathSync, unlinkSync, wri
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isRecord } from "./core/predicates.ts";
+import { childSettlementBarrier } from "./runtime/settlement-barrier.ts";
 
 const BRIDGE = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 const MAX_RECORD_BYTES = 1_048_576;
@@ -118,7 +119,7 @@ function install(): void {
   recordChildPid();
   const nativeWrite = process.stdout.write.bind(process.stdout);
   const pending: Buffer[] = [];
-  let transform: ((frame: Frame) => readonly Frame[]) | undefined;
+  let transform!: (frame: Frame) => readonly Frame[];
   let promptAccepted = false;
   let currentAssistant = false;
   let orphan: NodeJS.Timeout | undefined;
@@ -131,15 +132,21 @@ function install(): void {
     return nativeWrite(`${Buffer.byteLength(record) > MAX_RECORD_BYTES ? OVERSIZED : record}\n`, "utf8");
   }
 
+  childSettlementBarrier().bind({
+    configure(next) { transform = next; },
+    emit(frames) { for (const frame of frames) writeRecord(frame); },
+  }, () => []);
+
   function writeFrame(frame: Frame, oversized: boolean): boolean {
     // Pi's native reply owns last-assistant selection. Admit it only if this
     // prompt produced an eligible reply, rather than leaking resumed history.
     if (frame.type === "response" && frame.success === true) {
       if (frame.command === "get_state" && isRecord(frame.data)) {
         frame = { ...frame, data: { ...frame.data, larvaChildRpcFrame: CAPABILITY } };
-      } else if (frame.command === "prompt" && (!isRecord(frame.data) || frame.data.disposition !== "handled")) {
-        promptAccepted = true;
-        currentAssistant = false;
+      } else if (frame.command === "prompt" || frame.command === "steer" || frame.command === "follow_up") {
+        const disposition = isRecord(frame.data) ? frame.data.disposition : undefined;
+        if (disposition !== "handled") promptAccepted = true;
+        if (disposition === "started") currentAssistant = false;
       } else if (frame.command === "get_last_assistant_text" && isRecord(frame.data)) {
         if (!currentAssistant) frame = { ...frame, data: {} };
         else if (oversized && typeof frame.id === "string" && typeof frame.data.text === "string") {
@@ -172,7 +179,7 @@ function install(): void {
       }
     }
     let ready = true;
-    for (const output of transform?.(frame) ?? [frame]) ready = writeRecord(output) && ready;
+    for (const output of transform(frame)) ready = writeRecord(output) && ready;
     return ready;
   }
 

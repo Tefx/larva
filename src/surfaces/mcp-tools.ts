@@ -2,7 +2,7 @@ import { mcpActivityResult, inspectSubagentActivity } from "../activity/inspecto
 import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { isRecord } from "../core/predicates.ts";
 import type {
-  ActivityQuery, McpSubagentToolInput, PersonasToolInput, RunSnapshot, SearchMentionsToolInput,
+  ActivityQuery, McpSubagentSendToolInput, McpSubagentToolInput, PersonasToolInput, RunSnapshot, SearchMentionsToolInput,
   SubagentCancelToolInput, SubagentPanelToolInput, SubagentPanelOutput, SubagentStatusToolInput, SubagentWaitToolInput,
 } from "../core/types.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
@@ -14,7 +14,7 @@ import { admitToolInput, boolean, commonToolSchemas, searchMentionsSchema, subag
 
 const bad = (message: string): never => { throw new LarvaError("LARVA_BAD_INPUT", message); };
 
-const { larva_subagent: spawnSchema, larva_subagent_status: statusSchema } = commonToolSchemas;
+const { larva_subagent: spawnSchema, larva_subagent_send: sendSchema, larva_subagent_status: statusSchema } = commonToolSchemas;
 const modelUi = { ui: { visibility: ["model", "app"] } };
 const widgetUi = {
   ui: { ...modelUi.ui, resourceUri: CODEX_WIDGET_URI },
@@ -68,6 +68,12 @@ export function createMcpTools(supervisor: SubagentSupervisor, personas: Persona
       const context = { surface: "mcp" as const, listRoots, signal };
       const data = await supervisor.spawn(args, context);
       return result(data, `${args.persona_id}: ${data.status}.`, data.status === "failed" || data.status === "cancelled");
+    }),
+    tool<McpSubagentSendToolInput>("larva_subagent_send", "Steer an active child, queue a follow-up, or reply to its pending question.", {
+      ...sendSchema, properties: { ...sendSchema.properties, wait_for_completion: boolean },
+    }, { ui: { visibility: ["model"] } }, async (args, _, signal) => {
+      const data = await supervisor.send(args, "mcp", signal);
+      return result(data, `Child send: ${data.status}.`, data.status === "failed" || data.status === "cancelled");
     }),
     tool<SubagentWaitToolInput>("larva_subagent_wait", "Observe exact run instances without consuming their outputs.",
       commonToolSchemas.larva_subagent_wait, widgetUi, async (args, _, signal) => {

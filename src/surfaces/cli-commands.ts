@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { loadLarvaConfig } from "../core/config.ts";
-import { LarvaError, exitCodeForError, toErrorEnvelope, toSuccessEnvelope, type CliErrorEnvelope } from "../core/errors.ts";
+import { LarvaError, exitCodeForError, isLarvaError, toErrorEnvelope, toSuccessEnvelope, type CliErrorEnvelope } from "../core/errors.ts";
 import { resolveLarvaHome } from "../core/paths.ts";
 import type { DoctorReport, GcConfig, PersonaSpec, PersonaSummary } from "../core/types.ts";
 import * as capsules from "../store/capsule.ts";
@@ -77,7 +77,7 @@ async function readStdin(stdin: NonNullable<CliDeps["stdin"]>): Promise<string> 
     }
     return text + decoder.decode();
   } catch (error) {
-    if (error instanceof LarvaError) throw error;
+    if (isLarvaError(error)) throw error;
     throw new LarvaError("LARVA_PERSONA_INVALID", "Cannot read Persona stdin as UTF-8.");
   }
 }

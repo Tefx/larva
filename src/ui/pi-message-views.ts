@@ -7,25 +7,27 @@ import { paintSurface, presentSubagentResult, shortTaskId, terminalLines, termin
 const PREVIEW_LINES = 8;
 
 export function registerSubagentMessageRenderers(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
-  for (const type of ["larva-subagent-result", "larva-subagent-alert"]) {
+  for (const type of ["larva-subagent-result", "larva-subagent-alert", "larva-subagent-uplink"]) {
     pi.registerMessageRenderer(type, (message, { expanded, outputPad }, theme) => {
       const details = isRecord(message.details) ? message.details : {};
       const alert = type === "larva-subagent-alert";
-      const status = alert ? "stall suspected" : String(details.status ?? "result");
-      const output = details.result_text ?? details.result_preview;
+      const uplink = type === "larva-subagent-uplink";
+      const report = uplink && details.mode === "report";
+      const status = uplink ? report ? "report" : "needs input" : alert ? "stall suspected" : String(details.status ?? "result");
+      const output = uplink ? details.message : details.result_text ?? details.result_preview;
       const error = isRecord(details.error) ? details.error.message : undefined;
       const diagnostic = isRecord(details.output_diagnostic) ? details.output_diagnostic.message : undefined;
       const artifact = isRecord(details.full_output_artifact) ? details.full_output_artifact.path : undefined;
       const metadata = expanded ? [details.task_id, artifact] : [];
       const notes = [...metadata, error, diagnostic].filter((value): value is string => typeof value === "string" && !!value);
       const title = terminalText(`Larva subagent ${status}: ${details.persona_id ?? "unknown"}`);
-      const failed = status === "failed" || !!diagnostic;
-      const pending = !failed && status !== "success";
+      const failed = !uplink && (status === "failed" || !!diagnostic);
+      const pending = !failed && !report && status !== "success";
       const bg = failed ? "toolErrorBg" : pending ? "toolPendingBg" : "toolSuccessBg";
-      const fg = failed ? "error" : pending ? "warning" : "success";
+      const fg = failed ? "error" : pending ? "warning" : report ? "accent" : "success";
       // Only structured display data belongs in the card, not message.content's model preamble.
       const presentation = presentSubagentResult(typeof output === "string" && output ? output : alert
-        ? "No recognized progress. The run can still recover." : notes.length ? "" : "No final subagent output is available.");
+        ? "No recognized progress. The run can still recover." : uplink || notes.length ? "" : "No final subagent output is available.");
       return {
         invalidate: () => presentation.invalidate(),
         render(width) {
@@ -63,6 +65,9 @@ function callSummary(name: string, input: Record<string, unknown>): { label: str
       return { label: `larva_subagent -> ${displayString(input.persona_id)} [${handle ? "resume" : "spawn"}]`,
         preview: terminalText(displayString(input.task)).replace(/\s+/g, " ").trim(), handle };
     }
+    case "larva_subagent_send": return { label: `send [${input.delivery === "follow_up" ? "follow up" : "steer"}] · ${compactId(input.task_id)}`,
+      preview: displayString(input.message) };
+    case "larva_parent": return { label: `parent [${displayString(input.mode)}]`, preview: displayString(input.message) };
     case "larva_subagent_wait": {
       const timeout = typeof input.timeout_ms === "number" ? input.timeout_ms : 10_000;
       return { label: `wait [${input.return_when ?? "all"} · ${timeout === 0 ? "0ms snapshot" : duration(timeout)}] · ${targetSummary(input.task_ids)}` };
@@ -82,12 +87,13 @@ function callSummary(name: string, input: Record<string, unknown>): { label: str
 function runSummary(run: Record<string, unknown>): string {
   const { status, phase, active_tool } = run;
   const tool = status === "running" && isRecord(active_tool) ? displayString(active_tool.name) : "";
-  return `${displayString(run.persona_id)} (${compactId(run.task_id)}) · ${status}${tool ? ` (${tool})` : ""}`
+  const state = status === "awaiting_input" ? "awaiting input" : status;
+  return `${displayString(run.persona_id)} (${compactId(run.task_id)}) · ${state}${tool ? ` (${tool})` : ""}`
     + `${phase && phase !== status ? `/${phase}` : ""} · ${countLabel(Number(run.tool_call_count ?? 0), "call")}`;
 }
 
 function waitRunLine(run: Record<string, unknown>, observedAt: number): string {
-  const marker = run.status === "success" ? "✓" : run.status === "failed" ? "✗"
+  const marker = run.status === "awaiting_input" ? "?" : run.status === "success" ? "✓" : run.status === "failed" ? "✗"
     : run.status === "cancelled" || run.status === "cancelling" || run.phase === "stall_suspected" ? "⚠" : "●";
   // Older receipts have no observation time; show only elapsed time known from their snapshot.
   const end = isTerminal(run.status) || !Number.isFinite(observedAt) ? Date.parse(displayString(run.updated_at)) : observedAt;
@@ -95,7 +101,15 @@ function waitRunLine(run: Record<string, unknown>, observedAt: number): string {
   return `${marker} ${runSummary(run)}${elapsed >= 0 ? ` · ${duration(Math.floor(elapsed / 1000) * 1000)}` : ""}`;
 }
 
-function resultSummary(d: Record<string, unknown>, details: unknown, runs: Record<string, unknown>[], exactStatus: boolean, description: string): string {
+function resultSummary(name: string, d: Record<string, unknown>, details: unknown, runs: Record<string, unknown>[], exactStatus: boolean, description: string): string {
+  if (name === "larva_subagent_send" && (d.status === "queued" || d.status === "started")) {
+    const delivery = d.delivery === "follow_up" ? "Follow-up" : "Steer";
+    return `${delivery} ${d.status}${d.task_id ? ` · ${compactId(d.task_id)}` : ""}`;
+  }
+  if (name === "larva_parent") {
+    if (d.status === "emitted") return "Report sent to parent";
+    if (d.status === "awaiting_parent") return "Awaiting parent reply";
+  }
   if (d.status === "accepted") return `Accepted${d.task_id ? ` (${compactId(d.task_id)})` : ""} — result will arrive by callback`;
   if (Array.isArray(details)) return countLabel(details.length, "matching persona");
   if (Array.isArray(d.results)) return d.results.flatMap(row => isRecord(row) && typeof row.outcome === "string"
@@ -142,27 +156,48 @@ export function piToolRenderers(name: string, description: string): Pick<ToolDef
       const runs = Array.isArray(d.runs) ? d.runs.filter(isRecord) : [];
       const args = isRecord(context?.args) ? context.args : undefined;
       const wait = name === "larva_subagent_wait" && (isPartial || typeof d.ready === "boolean");
+      const statusCard = name === "larva_subagent_status";
+      const paused = wait || statusCard ? runs.filter(run => run.status === "awaiting_input") : [];
+      const awaitingInput = paused.length > 0 || (wait && d.awaiting_input === true);
       const requestedMode = args?.return_when;
       const mode = requestedMode === "any" || requestedMode === "first_error" ? requestedMode : "all";
       const ratio = `${runs.filter(run => waitStatusMatches(run.status, mode)).length}/${runs.length}`;
       const observedAt = Date.parse(displayString(d.observed_at));
-      const summary = error || (wait ? isPartial ? `Waiting… (${ratio} ready)`
-        : d.timed_out ? `Wait timed out (${ratio} ready)` : d.ready ? `Wait ready (${ratio})` : `Wait not ready (${ratio})`
-        : isPartial ? "Working…" : resultSummary(d, details, runs, args === undefined || typeof args.task_id === "string", description));
-      const color = failed ? "error" : isPartial || d.timed_out || d.status === "accepted" ? "warning" : "accent";
+      const exactStatus = args === undefined || typeof args.task_id === "string";
+      const result = resultSummary(name, d, details, runs, exactStatus, description);
+      const pauseNote = awaitingInput ? " · awaiting input" : "";
+      const summary = error || (wait ? isPartial ? `${awaitingInput ? "Awaiting input" : "Waiting…"} (${ratio} ready)`
+        : d.timed_out ? `Wait timed out (${ratio} ready)${pauseNote}` : d.ready ? `Wait ready (${ratio})${pauseNote}`
+        : awaitingInput ? `Awaiting input (${ratio} ready)` : `Wait not ready (${ratio})`
+        : isPartial ? "Working…" : statusCard && awaitingInput ? exactStatus && runs.length === 1 ? "Awaiting input"
+          : `Awaiting input · ${result}` : result);
+      const color = failed ? "error" : isPartial || d.timed_out || awaitingInput
+        || d.status === "accepted" || d.status === "awaiting_parent" ? "warning" : "accent";
       const { task_id, ...receipt } = d;
       const accepted = d.status === "accepted" && typeof task_id === "string";
-      const body = expanded && details !== undefined && !isPartial
-        ? presentSubagentResult(JSON.stringify(accepted ? receipt : details, null, 2)) : undefined;
+      const json = expanded && details !== undefined && !isPartial ? JSON.stringify(accepted ? receipt : details, null, 2) : undefined;
+      // Keep coordination receipts plain so expansion also preserves the native tool background.
+      const coordination = name === "larva_subagent_send" || name === "larva_parent";
+      const body = json !== undefined && !coordination ? presentSubagentResult(json) : undefined;
+      // Put actionable pauses inside the compact card's five-run window.
+      const compactRuns = wait && !body ? [...paused, ...runs.filter(run => run.status !== "awaiting_input")] : paused;
       return {
         invalidate() { body?.invalidate(); },
         render(width) {
           const lines = [theme.fg(color, truncatePlain(summary, width))];
-          if (body) return [...lines, ...(accepted ? terminalLines(task_id, width) : []), ...body.render(width)];
-          if (wait && !failed) {
-            lines.push(...runs.slice(0, 5).map(run => truncatePlain(waitRunLine(run, observedAt), width)));
-            if (runs.length > 5) lines.push(truncatePlain(`… +${runs.length - 5} more`, width));
+          if (!failed) {
+            for (const run of compactRuns.slice(0, 5)) {
+              const line = truncatePlain(waitRunLine(run, observedAt), width);
+              if (run.status === "awaiting_input") {
+                lines.push(theme.fg("warning", line));
+                const question = isRecord(run.pending_input) ? displayString(run.pending_input.message) : "";
+                if (question) lines.push(truncatePlain(`  Pending input: ${question}`, width));
+              } else lines.push(line);
+            }
+            if (compactRuns.length > 5) lines.push(truncatePlain(`… +${compactRuns.length - 5} more`, width));
           }
+          if (body) return [...lines, ...(accepted ? terminalLines(task_id, width) : []), ...body.render(width)];
+          if (json !== undefined && coordination) lines.push(...terminalLines(json, width).map(line => truncatePlain(line, width)));
           return lines;
         },
       };

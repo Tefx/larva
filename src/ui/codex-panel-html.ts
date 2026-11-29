@@ -71,7 +71,10 @@ button[aria-pressed=true] { background: var(--accent); border-color: var(--prima
 @media (prefers-reduced-motion: reduce) { .status[data-status=running] { animation: none } }
 .status[data-status=success] { color: var(--success) }
 .status[data-status=failed], .error, .cancel { color: var(--danger) }
-.status[data-status=cancelled], .status[data-status=stall_suspected], .warning { color: var(--warning) }
+.status[data-status=cancelled], .status[data-status=stall_suspected], .status[data-status=awaiting_input], .warning { color: var(--warning) }
+.badge.warning, .pending-input { background: var(--warning-bg) }
+.pending-input pre { max-height: 160px; margin-bottom: 0 }
+[data-mode=inline] .pending-input pre { max-height: 4.8em }
 .workbench { display: grid; grid-template-columns: minmax(220px, 30%) minmax(0, 1fr); flex: 1; min-height: 280px; border-top: 1px solid var(--border) }
 .run-list { min-width: 0; overflow: auto; padding: 12px 12px 12px 0; border-inline-end: 1px solid var(--border) }
 .run-card { display: block; width: 100%; text-align: start; padding: 10px; margin-bottom: 6px; background: var(--tertiary); border-radius: var(--radius-md); overflow: hidden }
@@ -96,6 +99,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; margin: 6p
 [data-mode=inline] .result { max-height: 220px }
 .telemetry { list-style: none; padding: 0; margin: 0 }
 .telemetry li { border: 1px solid var(--border); border-radius: var(--radius-md); margin: 6px 0 }
+.interactions li { padding: 8px }
+.interactions time { margin-inline-start: 8px }
+.interactions pre { margin-bottom: 0 }
 .tool-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: start; border: 0 }
 .tool-row .preview { flex: 1; color: var(--muted-foreground) }
 .tool-content { padding: 0 12px 12px }
@@ -135,13 +141,13 @@ const app = String.raw`function (surface, modes, version) {
   const panel = surface === 'panel';
   const root = document.getElementById('app');
   const terminal = new Set(['success', 'failed', 'cancelled']);
-  const active = run => run.status === 'accepted' || run.status === 'running';
+  const active = run => run.status === 'accepted' || run.status === 'running' || run.status === 'awaiting_input';
   const scopes = ['active', 'recent', 'disk'];
   const pair = row => typeof row?.task_id === 'string' && row.task_id.length > 0 &&
     typeof row.run_epoch === 'string' && row.run_epoch.length > 0;
   const key = row => JSON.stringify([row.task_id, row.run_epoch]);
   const phase = run => ({ starting: 'Starting', waiting_for_child: 'Working', stall_suspected: 'Stall suspected',
-    cancelling: 'Cancelling', success: 'Completed', failed: 'Failed', cancelled: 'Cancelled' })[run.phase] ?? run.status;
+    awaiting_input: 'Awaiting input', cancelling: 'Cancelling', success: 'Completed', failed: 'Failed', cancelled: 'Cancelled' })[run.phase] ?? run.status;
   const same = (a, b) => pair(a) && pair(b) && a.task_id === b.task_id && a.run_epoch === b.run_epoch;
   const captured = new Map();
   const cancelling = new Set();
@@ -238,6 +244,7 @@ const app = String.raw`function (surface, modes, version) {
   }
 
   function invocationFor(args) {
+    if ('message' in args) return; // Model-only send is not a widget invocation.
     if ('task_ids' in args) return { kind: 'wait', taskIds: Array.isArray(args.task_ids) ? args.task_ids.slice(0, 25) : [] };
     if ('task' in args || 'persona_id' in args) return { kind: 'spawn', personaId: typeof args.persona_id === 'string' ? args.persona_id : undefined };
     return { kind: 'status', query: queryFor(args) };
@@ -308,10 +315,11 @@ const app = String.raw`function (surface, modes, version) {
     // alone, as the authority for binding an epoch.
     const waitResult = toolInput.kind === 'wait' && !initialResult.isError &&
       typeof data?.ready === 'boolean' && typeof data.timed_out === 'boolean';
-    if (waitResult) waitOutcome = [data.ready ? 'Wait ready' : 'Wait not ready', data.timed_out && 'Timed out'].filter(Boolean).join(' · ');
+    if (waitResult) waitOutcome = [data.ready ? 'Wait ready' : data.awaiting_input ? 'Wait returned for pending input' : 'Wait not ready',
+      data.timed_out && 'Timed out'].filter(Boolean).join(' · ');
     let snapshots = [];
     if (toolInput.kind === 'spawn' && pair(data) &&
-        (terminal.has(data.status) || (!initialResult.isError && data.status === 'accepted'))) {
+        (terminal.has(data.status) || (!initialResult.isError && ['accepted', 'awaiting_input'].includes(data.status)))) {
       snapshots = [{ persona_id: toolInput.personaId, phase: data.status === 'accepted' ? 'starting' : data.status,
         output_state: 'pending', ...data }];
     } else if (waitResult) {
@@ -659,6 +667,23 @@ const app = String.raw`function (surface, modes, version) {
     render(true);
   }
 
+  function recentInteractions(run, parent) {
+    if (!run.interactions?.length) return;
+    element('h3', 'Interactions', parent);
+    const list = element('ol', undefined, parent);
+    list.className = 'telemetry interactions';
+    const labels = { report: 'Report', ask: 'Question', steer: 'Steer', follow_up: 'Follow-up' };
+    for (const interaction of run.interactions) {
+      const item = element('li', undefined, list);
+      const direction = interaction.direction === 'child_to_parent' ? 'Child → Parent' : 'Parent → Child';
+      element('strong', direction + ' · ' + labels[interaction.kind], item);
+      const time = element('time', interaction.created_at, item);
+      time.setAttribute('datetime', interaction.created_at);
+      time.className = 'muted';
+      element('pre', interaction.message, item).dir = 'auto';
+    }
+  }
+
   function recentTools(run, parent) {
     if (!run.tool_snapshots?.length) return;
     element('h3', 'Recent tool calls', parent);
@@ -750,7 +775,8 @@ const app = String.raw`function (surface, modes, version) {
     for (const [name, value] of Object.entries({ width: '14', height: '14', viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5' })) svg.setAttribute(name, value);
     const path = document.createElementNS(svg.namespaceURI, 'path');
     path.setAttribute('d', ({ success: 'M3 8l3 3 7-7', failed: 'M4 4l8 8M12 4l-8 8',
-      cancelled: 'M5 5h6v6H5z', stall_suspected: 'M8 2l6 11H2zM8 6v3m0 1v1' })[status] ?? 'M8 2a6 6 0 1 0 6 6');
+      cancelled: 'M5 5h6v6H5z', stall_suspected: 'M8 2l6 11H2zM8 6v3m0 1v1',
+      awaiting_input: 'M14 3H2v8h3v3l4-3h5zM6 6c0-2 4-2 4 0 0 1-2 1-2 2m0 1v1' })[status] ?? 'M8 2a6 6 0 1 0 6 6');
     svg.append(path); node.append(svg);
   }
 
@@ -903,7 +929,7 @@ const app = String.raw`function (surface, modes, version) {
     heading.dir = 'auto';
     const status = ({ accepted: 'Accepted', running: 'Running' })[run.status];
     element('span', [status, phase(run) ?? 'Pending'].filter(Boolean).join(' · '), bar)
-      .className = run.phase === 'stall_suspected' ? 'badge warning' : 'badge';
+      .className = run.phase === 'stall_suspected' || run.status === 'awaiting_input' ? 'badge warning' : 'badge';
     elapsed(run, bar);
     if (Number.isSafeInteger(run.tool_call_count)) element('span', run.tool_call_count + ' tool calls', bar).className = 'badge';
     for (const [state, label] of [['delivery_failed', 'Delivery failed'], ['evicted', 'Output evicted']]) {
@@ -921,6 +947,13 @@ const app = String.raw`function (surface, modes, version) {
     }
     const cancelNotice = cancelNotices.get(id);
     if (cancelNotice) notice(cancelNotice.text, cancelNotice.style, detail);
+    if (run.status === 'awaiting_input' && run.pending_input) {
+      const { card } = section('Pending input', detail);
+      card.className += ' pending-input';
+      const question = element('pre', run.pending_input.message, card);
+      question.dir = 'auto';
+      question.dataset.scrollKey = 'pending:' + id + ':' + run.pending_input.uplink_id;
+    }
     if (!fullscreen) {
       button(open ? 'Hide details' : 'Details', () => {
         if (open) detailsOpen.delete(id);
@@ -952,6 +985,7 @@ const app = String.raw`function (surface, modes, version) {
         const preview = element('pre', run.live_assistant_preview, card);
         preview.className = 'stream'; preview.dataset.scrollKey = 'stream:' + id;
       }
+      recentInteractions(run, card);
       if (run.tool_snapshots?.length) recentTools(run, card);
       else element('p', 'No tool calls yet.', card).className = 'muted';
     }

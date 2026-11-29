@@ -34,7 +34,7 @@ const settled = () => {
   send({type:'message_end', message:{role:'assistant', stopReason:'stop', content:[]}});
   send({type:'agent_settled', aborted:false});
 };
-let task, outputRequest, outputReleased = false;
+let task, outputRequest, outputReleased = false, steeringMode = 'one-at-a-time';
 const reply = (q, data) => send({type:'response', id:q.id, command:q.type, success:true, data});
 const output = q => reply(q, {text:task === 'complete-path' ? process.env.PATH : 'result: '+task});
 process.on('SIGUSR2', settled);
@@ -42,9 +42,12 @@ process.on('SIGWINCH', () => { outputReleased = true; if (outputRequest) output(
 createInterface({input:process.stdin}).on('line', line => {
   const q = JSON.parse(line);
   switch (q.type) {
-    case 'get_state': return reply(q, {model:{provider,id:model}, sessionFile:id, persona_id, thinkingLevel:arg('--thinking')});
+    case 'set_steering_mode': steeringMode = q.mode; return reply(q);
+    case 'get_state': return reply(q, {model:{provider,id:model}, sessionFile:id, persona_id, thinkingLevel:arg('--thinking'), steeringMode});
     case 'switch_session': return reply(q, {cancelled:false});
-    case 'prompt': task = q.message; reply(q, {disposition:'started'});
+    case 'prompt':
+      if (q.streamingBehavior) return reply(q, {disposition:'queued'});
+      task = q.message; reply(q, {disposition:'started'});
       if (task.startsWith('complete')) settled();
       if (task === 'abort-task') send({type:'agent_settled', aborted:true});
       return;
@@ -186,7 +189,7 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
     }
     assert.deepEqual(initialized.capabilities, { tools: {}, resources: {} });
     const { result: { tools } } = await c.request("tools/list");
-    const model = ["larva_personas", "larva_subagent", "larva_subagent_wait", "larva_subagent_status", "larva_subagent_activity", "larva_subagent_cancel"];
+    const model = ["larva_personas", "larva_subagent", "larva_subagent_send", "larva_subagent_wait", "larva_subagent_status", "larva_subagent_activity", "larva_subagent_cancel"];
     assert.deepEqual(tools.map((tool: { name: string }) => tool.name), [...model, "search_mentions", "larva_subagent_panel"]);
     function assertClosedObjects(schema: unknown, path: string): void {
       if (schema === null || typeof schema !== "object") return;
@@ -196,11 +199,12 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
       for (const [key, child] of Object.entries(schema)) assertClosedObjects(child, `${path}/${key}`);
     }
     for (const tool of tools) {
-      assert.deepEqual(tool._meta.ui.visibility, model.includes(tool.name) ? ["model", "app"] : ["app"]);
+      assert.deepEqual(tool._meta.ui.visibility, tool.name === "larva_subagent_send" ? ["model"]
+        : model.includes(tool.name) ? ["model", "app"] : ["app"]);
       assert.equal(tool.inputSchema.type, "object");
       assertClosedObjects(tool.inputSchema, `MCP/${tool.name}`);
     }
-    for (const tool of tools.slice(1, 4)) {
+    for (const tool of [tools[1], tools[3], tools[4]]) {
       assert.equal(tool._meta.ui.resourceUri, widgetUri);
       assert.deepEqual(tool._meta["openai/ui"], { preferredModelDisplayMode: "inline", availableDisplayModes: ["inline", "fullscreen"] });
     }
@@ -208,8 +212,10 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
     assert.equal(tools[1].inputSchema.properties.wait_for_completion.type, "boolean");
     assert.equal(tools[1].inputSchema.properties.parent_persona_id.type, "string");
     assert.equal(tools[1].inputSchema.properties.stall_alert_ms.anyOf[1].minimum, 60000);
-    assert.equal(tools[2].inputSchema.properties.task_ids.maxItems, 25);
-    assert.equal(tools[2].inputSchema.properties.timeout_ms.maximum, 86400000);
+    assert.equal(tools[2].inputSchema.properties.wait_for_completion.type, "boolean");
+    assert.deepEqual(tools[2]._meta, { ui: { visibility: ["model"] } });
+    assert.equal(tools[3].inputSchema.properties.task_ids.maxItems, 25);
+    assert.equal(tools[3].inputSchema.properties.timeout_ms.maximum, 86400000);
     const piSchemas = new Map<string, ToolDefinition["parameters"]>();
     registerPiTools({ on() {}, registerTool: ({ name, parameters }: ToolDefinition) => piSchemas.set(name, parameters) } as unknown as ExtensionAPI, {
       current: () => assert.fail("registration must not need a live Pi session"), async authorize() {},
@@ -217,22 +223,20 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
     for (const [name, schema] of piSchemas) assertClosedObjects(schema, `Pi/${name}`);
     for (const tool of tools.slice(0, model.length)) {
       const schema = structuredClone(tool.inputSchema);
-      if (tool.name === "larva_subagent") {
-        delete schema.properties.wait_for_completion;
-        delete schema.properties.parent_persona_id;
-      }
+      if (tool.name === "larva_subagent" || tool.name === "larva_subagent_send") delete schema.properties.wait_for_completion;
+      if (tool.name === "larva_subagent") delete schema.properties.parent_persona_id;
       assert.deepEqual(schema, piSchemas.get(tool.name), tool.name);
     }
-    assert.deepEqual(tools[4].inputSchema.required, ["task_id"]);
-    assert.equal(tools[4].inputSchema.properties.session_path, undefined);
-    const cancelGuards = tools[5].inputSchema.properties.expected_run_epochs;
+    assert.deepEqual(tools[5].inputSchema.required, ["task_id"]);
+    assert.equal(tools[5].inputSchema.properties.session_path, undefined);
+    const cancelGuards = tools[6].inputSchema.properties.expected_run_epochs;
     assert.equal(cancelGuards.type, "array");
     assert.equal(cancelGuards.maxItems, 25);
     assert.deepEqual(cancelGuards.items.required, ["task_id", "run_epoch"]);
-    assert.deepEqual(tools[6]._meta["openai/extensions"], { "mentions/search": { preload: true } });
-    assert.equal(tools[7]._meta.ui.resourceUri, panelUri);
-    assert.deepEqual(tools[7]._meta["openai/ui"], { entrypoints: [{ type: "thread" }], availableDisplayModes: ["fullscreen"] });
-    const pins = tools[7].inputSchema.properties.run_epochs;
+    assert.deepEqual(tools[7]._meta["openai/extensions"], { "mentions/search": { preload: true } });
+    assert.equal(tools[8]._meta.ui.resourceUri, panelUri);
+    assert.deepEqual(tools[8]._meta["openai/ui"], { entrypoints: [{ type: "thread" }], availableDisplayModes: ["fullscreen"] });
+    const pins = tools[8].inputSchema.properties.run_epochs;
     assert.deepEqual(pins.items, cancelGuards.items);
     assert.equal(pins.minItems, 1);
     assert.equal(pins.maxItems, cancelGuards.maxItems);
@@ -261,6 +265,8 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
     const p = (await c.call("larva_personas", { query: "local/one" })).structuredContent.personas;
     assert.equal(p[0].id, "worker"); assert.equal(p[0].prompt, undefined);
     for (const [name, args] of [
+      ["larva_subagent_send", { task_id: "/unused.jsonl", message: "reply", parent_persona_id: "worker" }],
+      ["larva_subagent_send", { task_id: "/unused.jsonl", message: "reply", wait_for_completion: "true" }],
       ["larva_subagent_activity", { session_path: "/unused.jsonl" }],
       ["larva_subagent_cancel", { task_ids: ["/unused.jsonl"], reason: 1 }],
     ] as const) {
@@ -648,6 +654,30 @@ for (const how of ["EOF", "SIGTERM"] as const) {
     });
   }));
 }
+
+test("MCP EOF detaches a send already queued on an owned child and reaps the child", () => fixture(async f => {
+  await withServer(f, await f.bundle(), async c => {
+    const { structuredContent: { task_id, run_epoch } } = await c.call("larva_subagent", { ...input, cwd: f.work });
+    const { child_pid } = JSON.parse(await readFile(`${task_id}.lock/lease.json`, "utf8"));
+    const sendId = c.nextRequestId;
+    const pending = c.call("larva_subagent_send", { task_id, expected_run_epoch: run_epoch, delivery: "follow_up",
+      message: "Finish after release", wait_for_completion: true });
+    const disconnected = assert.rejects(pending, /MCP exited \(0\/null\)/);
+    const deadline = performance.now() + 3_000;
+    for (;;) {
+      const { structuredContent: { runs: [run] } } = await c.call("larva_subagent_status", { task_id });
+      if (run.interactions?.some((item: { kind: string }) => item.kind === "follow_up")) break;
+      assert.ok(performance.now() < deadline, "child did not acknowledge the send");
+      await delay(10);
+    }
+    c.child.stdin.end();
+    assert.deepEqual(await c.exit, { code: 0, signal: null, stderr: "" });
+    await disconnected;
+    assert.ok(!c.replies.some(reply => reply.message.id === sendId), "EOF must not return a terminal result for the detached send");
+    assert.throws(() => process.kill(child_pid, 0), { code: "ESRCH" });
+    await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+  });
+}));
 
 test("root CLI executes commands and reserves MCP stdout for JSON-RPC", () => fixture(async f => {
   const run = (...args: string[]) => exec(process.execPath, [cli, ...args], { cwd: f.host, env: f.env, timeout: 4000 });

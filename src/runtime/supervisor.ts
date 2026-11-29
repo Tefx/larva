@@ -6,14 +6,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadLarvaConfig, resolveWatchdogTimeouts } from "../core/config.ts";
-import { LarvaError, toErrorEnvelope, type LarvaErrorCode } from "../core/errors.ts";
+import { isLarvaError, LarvaError, toErrorEnvelope, type LarvaErrorCode } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
 import { getLarvaHomePaths, isLexicallyContained, modelMapProfilePath, resolveBasePiAgentDir, resolveLarvaHome } from "../core/paths.ts";
 import { isRecord, isValidPersonaId } from "../core/predicates.ts";
+import { redactCredentials } from "../core/redact.ts";
 import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../core/spawn-policy.ts";
-import type { LarvaConfig, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, PersonaSpec, RunSnapshot, StartupFailureRecord,
-  SubagentAcceptedReceipt, SubagentCancelOutput, SubagentCancelToolInput, SubagentStatusOutput, SubagentStatusToolInput, SubagentTerminalOutput,
-  SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunTextSliceQuery, RunTextSliceReader, ToolSnapshot } from "../core/types.ts";
+import type { LarvaConfig, McpSubagentSendToolInput, McpSubagentSendToolOutput, McpSubagentToolOutput,
+  SubagentInteraction, SubagentSendReceipt, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, PersonaSpec, RunSnapshot, StartupFailureRecord,
+  SubagentAcceptedReceipt, SubagentCancelOutput, SubagentCancelToolInput, SubagentStatusOutput, SubagentStatusToolInput,
+  SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceReader, ToolSnapshot } from "../core/types.ts";
 import { readArtifactSlice, readRunTextSlice, writeOutputSnapshot } from "../store/artifacts.ts";
 import * as capsule from "../store/capsule.ts";
 import { entryExists, loadDiskModelMap, readBoundedRegularText } from "../store/model-map.ts";
@@ -21,7 +23,7 @@ import { PersonaStore } from "../store/persona-store.ts";
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, type ChildRpcClient } from "./child-rpc-client.ts";
-import { isTerminal, mintRunEpoch, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
+import { completionOutput, isTerminal, mintRunEpoch, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
 import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
 
@@ -35,7 +37,11 @@ export type NativeBinding = {
   /** Launched Pi supplies its preload bridge and actual current session/persona. */
   childSession?: { bridge: FrameBridge; branch(): readonly unknown[]; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
-  steer(message: { customType: "larva-subagent-alert" | "larva-subagent-result"; details: Record<string, unknown> }): void | Promise<void>;
+  steer(message: { customType: "larva-subagent-alert" | "larva-subagent-result" | "larva-subagent-uplink"; details: Record<string, unknown> }): void | Promise<void>;
+};
+export type LegacySupervisor = Pick<SubagentSupervisor, "beginReload" | "rebind" | "subscribe" | "captureFleet" |
+  "shutdown" | "status" | "cancel" | "wait" | "pinned" | "readRunTextSlice" | "commitProfile"> & {
+  liveCounts(): { running: number; cancelling: number; awaiting_input?: number };
 };
 type Options = {
   home?: string; env?: NodeJS.ProcessEnv; piAgentDir?: string; extension?: string; preload?: string;
@@ -49,6 +55,7 @@ type Run = {
   accepted: PromiseWithResolvers<SubagentAcceptedReceipt>; cleaned: PromiseWithResolvers<boolean>;
   stall?: NodeJS.Timeout; watchdog?: NodeJS.Timeout;
   reconcile?: () => Promise<boolean>;
+  sendTail?: Promise<void>; inFlight?: { pause?: () => void }; progress?: () => void;
 };
 type FleetOutcome = "fenced_for_startup" | "in_flight_until_run_settles" | "ended_during_switch" | "failed";
 const bad = (message: string): never => { throw new LarvaError("LARVA_BAD_INPUT", message); };
@@ -238,29 +245,59 @@ function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
   }
 }
 
+async function retainedPrompt(source: LegacySupervisor, { task_id, run_epoch }: RunSnapshot) {
+  let offset = 0;
+  const parts: string[] = [];
+  for (;;) {
+    const page = await source.readRunTextSlice({ task_id, run_epoch, source: "prompt", offset });
+    if (page.state !== "ok") return undefined;
+    parts.push(page.text);
+    if (page.continuation_offset === undefined) return parts.join("");
+    offset = page.continuation_offset;
+  }
+}
+
+// Transfer the fleet itself, never a chain of supervisor delegates. Old drivers
+// retain their owners only while their asynchronous work or cleanup is live.
+const reloadFleet = Symbol.for("pi-larva.reload-fleet.v1");
+class Fleet {
+  active = new Map<string, Run>();
+  outbox = new RunOutbox();
+  failures: StartupFailureRecord[] = [];
+  observers = new Set<() => void>();
+  callbacks = new Map<string, { key: string; message: Parameters<NativeBinding["steer"]>[0] }>();
+  activity = new WeakMap<RunSnapshot, number>();
+  sequence = 0;
+  binding?: NativeBinding;
+  sessionKey?: string;
+  sessionEpoch = 0;
+  reloading = false;
+  closing = false;
+  profile: string;
+  generation = 0;
+  telemetryTimer?: NodeJS.Timeout;
+  legacy?: { source: LegacySupervisor; unsubscribe?: () => void };
+  barrier = childSettlementBarrier();
+  constructor(profile: string) { this.profile = profile; }
+}
+
 export class SubagentSupervisor {
   readonly home: string;
-  readonly barrier = childSettlementBarrier();
+  #fleet: Fleet;
+  get barrier() { return this.#fleet.barrier; }
+  [reloadFleet]() { return this.#fleet; }
+  adoptReloadSource(source: SubagentSupervisor) {
+    const fleet = source[reloadFleet](); // Use the source's method across module/private-field epochs.
+    const outbox = new RunOutbox();
+    for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
+    fleet.outbox = outbox;
+    this.#fleet = fleet;
+  }
   readonly #opts: Options;
   readonly #env: NodeJS.ProcessEnv;
   readonly #baseCwd = process.cwd();
   readonly #personas: PersonaStore;
   readonly #leases: ReturnType<typeof createSessionLeaseStore>;
-  readonly #active = new Map<string, Run>(); // Includes startup and unconfirmed ownership.
-  readonly #outbox = new RunOutbox();
-  readonly #failures: StartupFailureRecord[] = [];
-  readonly #observers = new Set<() => void>();
-  readonly #callbacks = new Map<string, { key: string; details: ReturnType<typeof terminalOutput> }>();
-  readonly #activity = new WeakMap<RunSnapshot, number>();
-  #activitySequence = 0;
-  #binding?: NativeBinding;
-  #sessionKey?: string;
-  #sessionEpoch = 0;
-  #reloading = false;
-  #closing = false;
-  #profile: string;
-  #generation = 0;
-  #telemetryTimer?: NodeJS.Timeout;
 
   constructor(options: Options = {}) {
     this.#opts = options;
@@ -268,48 +305,135 @@ export class SubagentSupervisor {
     this.home = options.home ?? resolveLarvaHome(this.#env);
     this.#leases = createSessionLeaseStore(this.home, capsule);
     this.#personas = new PersonaStore(this.home);
-    this.#profile = this.#env.LARVA_PI_MODEL_MAP_PROFILE ?? "default";
+    this.#fleet = new Fleet(this.#env.LARVA_PI_MODEL_MAP_PROFILE ?? "default");
   }
 
-  beginReload() { this.#reloading = true; this.#binding = undefined; this.barrier.unbind(); }
+  drainReloadSource(source: LegacySupervisor) { this.#fleet.legacy = { source }; }
+
+  beginReload() {
+    const fleet = this.#fleet;
+    fleet.reloading = true; fleet.binding = undefined;
+    this.barrier.unbind();
+    fleet.legacy?.unsubscribe?.();
+    fleet.legacy?.source.beginReload();
+  }
+
+  #bindLegacy(legacy: NonNullable<Fleet["legacy"]>, binding: NativeBinding) {
+    const fleet = this.#fleet, { source } = legacy;
+    // The legacy driver notifies observers before its publication continuation
+    // enqueues the terminal callback. Let that continuation finish first.
+    let check: NodeJS.Immediate | undefined;
+    let delivering = 0;
+    const current = () => fleet.legacy === legacy && fleet.binding === binding;
+    const busy = () => delivering > 0 || source.captureFleet().length > 0;
+    const schedule = () => {
+      if (!current() || check || busy()) return;
+      check = setImmediate(async () => {
+        check = undefined;
+        if (!current()) return;
+        const { runs, startup_failures } = await source.status({ scope: "recent", limit: 25 });
+        if (!current() || busy() || runs.some(run => run.output_state === "pending")) return;
+        // Keep bounded terminal history, not a chain of legacy supervisors.
+        const prompts = new Map<string, string | undefined>();
+        for (const run of runs) {
+          prompts.set(run.run_epoch, await retainedPrompt(source, run));
+          if (!current()) return; // The next binding now owns the drain.
+        }
+        const retained = new RunOutbox();
+        const runsByAge = [...runs.reverse(), ...fleet.outbox.recent().reverse()]
+          .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+        for (const run of runsByAge) retained.retain(run, prompts.get(run.run_epoch) ?? fleet.outbox.prompt(run.run_epoch));
+        fleet.outbox = retained;
+        fleet.failures = [...startup_failures, ...fleet.failures].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 25);
+        legacy.unsubscribe?.();
+        fleet.legacy = undefined;
+        source.beginReload();
+        await source.shutdown();
+        this.#notify();
+      });
+    };
+    const off = source.subscribe(() => { schedule(); this.#notify(); });
+    legacy.unsubscribe = () => { off(); clearImmediate(check); };
+    const session = binding.childSession;
+    const previous: NativeBinding = { ...binding, steer: async message => {
+      delivering++;
+      const id = session && message.customType === "larva-subagent-result" && message.details.callback_id;
+      if (typeof id === "string") this.barrier.register("larva-subagent-result", id);
+      try {
+        await binding.steer(message);
+        if (typeof id === "string") this.barrier.delivery(id, "delivered");
+      } catch (error) {
+        if (typeof id === "string") this.barrier.delivery(id, "failed");
+        throw error;
+      } finally { delivering--; schedule(); }
+    } };
+    if (!session) source.rebind(previous);
+    else {
+      // New uplinks must reach the candidate before the legacy settlement
+      // filter. A parked legacy settlement can still be released by its driver.
+      type Transform = Parameters<FrameBridge["configure"]>[0];
+      let older: Transform = frame => [frame];
+      source.rebind({ ...previous, childSession: { ...session, bridge: {
+        configure: transform => { older = transform; }, emit: frames => session.bridge.emit(frames),
+      } } });
+      this.barrier.bind({
+        configure: transform => {
+          session.bridge.configure(frame => {
+            const frames = transform(frame).flatMap(older);
+            if (!fleet.legacy && frames.some(record => record.type === "agent_settled")) older = next => [next];
+            return frames;
+          });
+        },
+        emit: frames => session.bridge.emit(frames.flatMap(older)),
+      }, () => session.branch(), () => session.activePersona(), session);
+    }
+    schedule();
+  }
   rebind(binding: NativeBinding) {
-    if (this.#sessionKey !== undefined && this.#sessionKey !== binding.sessionKey) {
-      this.#profile = "default"; ++this.#generation; ++this.#sessionEpoch;
+    const fleet = this.#fleet;
+    if (fleet.sessionKey !== undefined && fleet.sessionKey !== binding.sessionKey) {
+      fleet.profile = "default"; ++fleet.generation; ++fleet.sessionEpoch;
       this.barrier.retire();
-      for (const run of this.#active.values()) if (run.parent === this.#sessionKey) {
+      for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
         run.parent = undefined;
         this.#abort(run, "Parent session changed.");
       }
     }
-    this.#sessionKey = binding.sessionKey;
-    this.#binding = binding; this.#reloading = false;
+    fleet.sessionKey = binding.sessionKey;
+    fleet.binding = binding; fleet.reloading = false;
     const session = binding.childSession;
-    if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
+    if (fleet.legacy) this.#bindLegacy(fleet.legacy, binding);
+    else if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
     this.#deliver();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
   subscribe(onChange: () => void) {
-    this.#observers.add(onChange);
-    return () => this.#observers.delete(onChange);
+    const { observers } = this.#fleet;
+    observers.add(onChange);
+    return () => observers.delete(onChange);
   }
   #notify() {
-    clearTimeout(this.#telemetryTimer);
-    this.#telemetryTimer = undefined;
-    for (const f of [...this.#observers]) { try { f(); } catch { /* observers do not own the transition */ } }
+    clearTimeout(this.#fleet.telemetryTimer);
+    this.#fleet.telemetryTimer = undefined;
+    for (const f of [...this.#fleet.observers]) { try { f(); } catch { /* observers do not own the transition */ } }
   }
   #touch(s: RunSnapshot) {
     s.updated_at = now();
-    this.#activity.set(s, ++this.#activitySequence);
+    this.#fleet.activity.set(s, ++this.#fleet.sequence);
   }
   #deliver() {
-    for (const [id, { key, details }] of this.#callbacks) {
-      if (this.#reloading) return;
-      this.#callbacks.delete(id); // Commit to this binding before invoking external code.
-      if (!this.#binding || this.#binding.sessionKey !== key) { this.barrier.delivery(id, "stale"); continue; }
-      try {
-        void Promise.resolve(this.#binding.steer({ customType: "larva-subagent-result", details: { ...details, callback_id: id } }))
-          .then(() => this.barrier.delivery(id, "delivered"), () => this.barrier.delivery(id, "failed"));
-      } catch { this.barrier.delivery(id, "failed"); }
+    const fleet = this.#fleet;
+    for (const [id, { key, message }] of fleet.callbacks) {
+      if (fleet.reloading) return;
+      fleet.callbacks.delete(id); // Commit to this binding before invoking external code.
+      const epoch = fleet.sessionEpoch;
+      const settle = (state: "delivered" | "failed" | "stale") => {
+        this.barrier.delivery(id, epoch === fleet.sessionEpoch ? state : "stale", message.customType);
+      };
+      if (!fleet.binding || fleet.binding.sessionKey !== key) { settle("stale"); continue; }
+      try { void Promise.resolve(fleet.binding.steer({ ...message, details: { ...message.details, callback_id: id } }))
+        .then(() => settle("delivered"), () => settle("failed")); }
+      catch { settle("failed"); }
     }
   }
   #taskSyntax(id: unknown) {
@@ -324,17 +448,17 @@ export class SubagentSupervisor {
   }
 
   #recordStartupFailure(epoch: string, personaId: string, failure: unknown): LarvaError {
-    const error = failure instanceof LarvaError ? failure : new LarvaError("LARVA_CHILD_START_FAILED", "Could not start the Pi child.");
-    this.#failures.unshift({ startup_id: epoch, persona_id: personaId, status: "failed",
+    const error = isLarvaError(failure) ? failure : new LarvaError("LARVA_CHILD_START_FAILED", "Could not start the Pi child.");
+    this.#fleet.failures.unshift({ startup_id: epoch, persona_id: personaId, status: "failed",
       phase: "startup_failed", updated_at: now(), error: toErrorEnvelope(error).error });
-    this.#failures.length = Math.min(25, this.#failures.length);
+    this.#fleet.failures.length = Math.min(25, this.#fleet.failures.length);
     return error;
   }
 
-  async spawn(input: McpSubagentToolInput, ctx: AdmissionContext, signal = ctx.signal): Promise<SubagentAcceptedReceipt | SubagentTerminalOutput> {
+  async spawn(input: McpSubagentToolInput, ctx: AdmissionContext, signal = ctx.signal): Promise<McpSubagentToolOutput> {
     // Capture callback scope at ingress, not after asynchronous admission.
     const epoch = mintRunEpoch(), parentSession = ctx.surface === "pi" ? ctx.sessionKey : undefined;
-    const sessionEpoch = this.#sessionEpoch;
+    const fleet = this.#fleet, sessionEpoch = fleet.sessionEpoch;
     const interrupted = Promise.withResolvers<never>();
     interrupted.promise.catch(() => {});
     let owned: Run | undefined;
@@ -342,12 +466,12 @@ export class SubagentSupervisor {
     const reason = "Subagent request was aborted.";
     const abort = signal && addAbortListener(signal, () => {
       interrupted.reject(cancelled(reason));
-      if (owned && this.#active.get(owned.s.task_id) === owned) this.#abort(owned, reason);
+      if (owned && fleet.active.get(owned.s.task_id) === owned) this.#abort(owned, reason);
     });
     const checkAdmission = () => {
       if (signal?.aborted) throw cancelled(reason);
-      if (parentSession !== undefined && (this.#sessionEpoch !== sessionEpoch
-        || (this.#sessionKey !== undefined && this.#sessionKey !== parentSession))) throw cancelled("Parent session changed.");
+      if (parentSession !== undefined && (fleet.sessionEpoch !== sessionEpoch
+        || (fleet.sessionKey !== undefined && fleet.sessionKey !== parentSession))) throw cancelled("Parent session changed.");
     };
     if (ctx.surface === "pi" && this.#env.LARVA_PI_LAUNCHED === "1") this.barrier.register("larva-subagent-result", epoch);
     try {
@@ -378,8 +502,11 @@ export class SubagentSupervisor {
       const spec = await this.#personas.get(input.persona_id);
       checkAdmission();
       const id = taskId ?? join(root, `${randomUUID()}.jsonl`);
-      if (chain.ancestors.includes(id) || this.#active.has(id)) throw new LarvaError("LARVA_SESSION_BUSY", "Session is already owned.");
-      if (this.#closing || this.#active.size >= (config.subagent.max_active_runs ?? Infinity)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Supervisor cannot admit another child.");
+      const legacyRuns = fleet.legacy?.source.captureFleet() ?? [];
+      if (chain.ancestors.includes(id) || fleet.active.has(id) || legacyRuns.some(run => run.task_id === id)) {
+        throw new LarvaError("LARVA_SESSION_BUSY", "Session is already owned.");
+      }
+      if (fleet.closing || fleet.active.size + legacyRuns.length >= (config.subagent.max_active_runs ?? Infinity)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Supervisor cannot admit another child.");
       const started_at = now();
       const run: Run = { s: { task_id: id, run_epoch: epoch, cwd, started_at, updated_at: started_at, persona_id: spec.id,
         phase: "starting", status: "running", output_state: "pending", thinking: spec.thinking,
@@ -389,14 +516,16 @@ export class SubagentSupervisor {
         prompted: false, prompt: input.task, parent: parentSession, sessionEpoch };
       owned = run;
       this.#touch(run.s);
-      this.#active.set(id, run); // No await between capacity check and reservation.
+      fleet.active.set(id, run); // No await between capacity check and reservation.
+      // A pause and a descendant-triggered restart can share the initial prompt
+      // acknowledgement's stdout chunk. Capture the first actionable state now.
+      const completion = input.wait_for_completion ? this.#completion(run, undefined, signal) : undefined;
+      void completion?.catch(() => {});
       void this.#drive(run, spec, input, chain, config, home);
       this.#notify();
       const receipt = await run.accepted.promise;
       accepted = true;
-      if (!input.wait_for_completion) return receipt;
-      await this.#observe(() => isTerminal(run.s.status) && run.s.output_state !== "pending", undefined, signal);
-      return terminalOutput(run.s);
+      return completion ? await completion : receipt;
     } catch (e) {
       if (accepted) throw e;
       this.barrier.delivery(epoch, "suppressed");
@@ -407,32 +536,144 @@ export class SubagentSupervisor {
     } finally { abort?.[Symbol.dispose](); }
   }
 
+  #interaction(s: RunSnapshot, direction: SubagentInteraction["direction"], kind: SubagentInteraction["kind"],
+      redacted: string, created_at: string, uplink_id?: string) {
+    const entries = s.interactions ?? [];
+    s.interactions = [...entries.slice(-24), { id: randomUUID(), direction, kind,
+      message: Array.from(redacted.slice(0, 1200)).slice(0, 600).join(""), created_at, ...(uplink_id && { uplink_id }) }];
+  }
+
+  #uplink(run: Run, mode: "ask" | "report", uplink_id: string, raw: string) {
+    const { s } = run, message = redactCredentials(raw), created_at = now();
+    this.#interaction(s, "child_to_parent", mode, message, created_at, uplink_id);
+    if (mode === "ask") {
+      clearTimers(run); clearLive(run);
+      s.status = s.phase = "awaiting_input";
+      s.pending_input = { uplink_id, message, created_at };
+    }
+    if (run.parent !== undefined) {
+      const id = randomUUID();
+      this.#fleet.callbacks.set(id, { key: run.parent, message: { customType: "larva-subagent-uplink",
+        details: { task_id: s.task_id, run_epoch: s.run_epoch, persona_id: s.persona_id, mode, uplink_id, message, created_at } } });
+      this.#deliver();
+    }
+    this.#touch(s); this.#notify();
+  }
+
+  #resume(run: Run) {
+    if (run.s.status !== "awaiting_input") return;
+    run.s.pending_input = null;
+    run.s.status = "running";
+    run.progress?.();
+  }
+
+  async #completion(run: Run, previous?: string, signal?: AbortSignal) {
+    let result: ReturnType<typeof completionOutput>;
+    await this.#observe(() => (result = completionOutput(run.s, previous)) !== undefined, undefined, signal);
+    return result!;
+  }
+
+  async send(input: McpSubagentSendToolInput, surface: "pi" | "mcp" = "mcp", signal?: AbortSignal): Promise<McpSubagentSendToolOutput> {
+    keys(input, ["task_id", "message", "expected_run_epoch", "delivery", ...(surface === "mcp" ? ["wait_for_completion"] : [])]);
+    const { task_id, message, expected_run_epoch, delivery = "steer", wait_for_completion } = input;
+    this.#taskSyntax(task_id);
+    if (typeof message !== "string" || !message.trim() || !message.isWellFormed() || !["steer", "follow_up"].includes(delivery)
+        || (expected_run_epoch !== undefined && (typeof expected_run_epoch !== "string" || !expected_run_epoch))
+        || (wait_for_completion !== undefined && typeof wait_for_completion !== "boolean")) bad("Invalid send input.");
+    // Bind identity and FIFO position at ingress, not after a filesystem lookup.
+    const run = this.#fleet.active.get(task_id);
+    if (!run) {
+      const known = this.#fleet.outbox.lookup(task_id);
+      if (!known && this.#fleet.legacy) {
+        const s = (await this.status({ task_id })).runs[0];
+        if (s && !isTerminal(s.status)) {
+          throw new LarvaError("LARVA_TOOL_DENIED", "Legacy pre-reload runs do not support larva_subagent_send.");
+        }
+        throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
+      }
+      if (!await this.#admitExactHandle(task_id) && !known) throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Unknown child session.");
+      throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
+    }
+    const check = () => {
+      if (signal?.aborted) throw cancelled("Subagent send was aborted.");
+      if (run.s.status !== "running" && run.s.status !== "awaiting_input") throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
+      if (run.s.phase === "starting" || (expected_run_epoch !== undefined && expected_run_epoch !== run.s.run_epoch)) {
+        throw new LarvaError("LARVA_SESSION_BUSY", "Child is starting or its run epoch has changed.");
+      }
+    };
+    check();
+    const submit = async () => {
+      check();
+      const previous = run.s.pending_input?.uplink_id;
+      const inFlight: NonNullable<Run["inFlight"]> = run.inFlight = {};
+      let receipt!: SubagentSendReceipt;
+      let completion: Promise<NonNullable<ReturnType<typeof completionOutput>>> | undefined;
+      try {
+        await run.rpc!.prompt(`[Parent directive]\n${message}`, delivery, status => {
+          // Commit at the RPC acknowledgement, before parsing the next frame in
+          // the same stdout chunk (which may already be the next cycle's ask).
+          run.inFlight = undefined; inFlight.pause = undefined;
+          receipt = { status, task_id, run_epoch: run.s.run_epoch, delivery };
+          this.#interaction(run.s, "parent_to_child", delivery, redactCredentials(message), now());
+          this.#resume(run);
+          if (wait_for_completion) {
+            completion = this.#completion(run, previous, signal);
+            void completion.catch(() => {});
+          }
+          this.#touch(run.s); this.#notify();
+        });
+        return { receipt, completion };
+      } finally {
+        run.inFlight = undefined;
+        if (run.s.status === "running") inFlight.pause?.(); // A rejection did not answer the ask.
+      }
+    };
+    const submitted = (run.sendTail ?? Promise.resolve()).then(submit);
+    const tail = run.sendTail = submitted.then(() => {}, () => {});
+    try {
+      const { receipt, completion } = await submitted;
+      return completion ?? receipt;
+    } finally { if (run.sendTail === tail) run.sendTail = undefined; }
+  }
+
   async #drive(run: Run, spec: PersonaSpec, input: McpSubagentToolInput, chain: Awaited<ReturnType<typeof lineage>>, config: LarvaConfig, home: string) {
-    const s = run.s, id = s.task_id;
+    const s = run.s, id = s.task_id, fleet = this.#fleet;
     let lease: Lease | undefined, box: Awaited<ReturnType<typeof capsule.createCapsule>> | undefined, manifest: string | undefined;
     let accepted = false, failure: unknown;
     const check = () => { if (run.abort) throw run.abort; };
     const times = resolveWatchdogTimeouts(input, config.subagent);
     const telemetry = (frame: Record<string, unknown>) => {
-      if (s.status !== "running" || !applyTelemetry(run, frame)) return;
+      if (frame.type === "agent_start") {
+        if (run.inFlight) run.inFlight.pause = undefined;
+        this.#resume(run);
+      }
+      if (s.status !== "running") return;
+      if (frame.type === "larva_child_paused" || frame.type === "larva_child_uplink") {
+        const { uplink_id, message } = frame;
+        if ((frame.type === "larva_child_uplink" && frame.mode !== "report") || typeof uplink_id !== "string" || !uplink_id || typeof message !== "string" || !message.isWellFormed()
+          || !message.length || [...message].length > 16_000) throw new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", "Invalid child uplink.");
+        if (frame.type === "larva_child_paused" && run.inFlight) run.inFlight.pause = () => this.#uplink(run, "ask", uplink_id, message);
+        else this.#uplink(run, frame.type === "larva_child_paused" ? "ask" : "report", uplink_id, message);
+        return;
+      }
+      if (!applyTelemetry(run, frame)) return;
       this.#touch(s);
-      this.#telemetryTimer ??= setTimeout(() => this.#notify(), 50);
+      fleet.telemetryTimer ??= setTimeout(() => this.#notify(), 50);
     };
-    const progress = () => {
+    const progress = run.progress = () => {
       if (!accepted || s.status !== "running") return;
       const phaseChanged = s.phase !== "waiting_for_child";
       clearTimers(run); s.phase = "waiting_for_child"; this.#touch(s);
-      if (run.parent !== undefined && run.parent === this.#sessionKey) {
+      if (run.parent !== undefined && run.parent === fleet.sessionKey) {
         try { this.barrier.relayProgress(); } catch { /* transport is an observer */ }
       }
       if (times.stall_alert_ms) run.stall = setTimeout(() => {
         s.phase = "stall_suspected"; this.#touch(s);
-        if (run.parent !== undefined && this.#binding?.sessionKey === run.parent && !this.#reloading) {
+        if (run.parent !== undefined && fleet.binding?.sessionKey === run.parent && !fleet.reloading) {
           const { task_id, run_epoch, persona_id, phase, status, updated_at } = s;
-          try {
-            void Promise.resolve(this.#binding.steer({ customType: "larva-subagent-alert",
-              details: { task_id, run_epoch, persona_id, phase, status, updated_at } })).catch(() => {});
-          } catch { /* observer only */ }
+          fleet.callbacks.set(randomUUID(), { key: run.parent, message: { customType: "larva-subagent-alert",
+            details: { task_id, run_epoch, persona_id, phase, status, updated_at } } });
+          this.#deliver();
         }
         this.#notify();
       }, times.stall_alert_ms);
@@ -447,8 +688,8 @@ export class SubagentSupervisor {
       }
       check();
       const installation = await discoverPiInstallation(this.#env);
-      let generation = this.#generation;
-      let route = resolveModelRoute(spec.model, await this.#map(this.#profile));
+      let generation = fleet.generation;
+      let route = resolveModelRoute(spec.model, await this.#map(fleet.profile));
       s.model = `${route.provider}/${route.model_id}`;
       this.#notify();
       const basePiAgentDir = this.#opts.piAgentDir === undefined
@@ -467,7 +708,7 @@ export class SubagentSupervisor {
       const rpc = run.rpc = launchChild({ piScript: installation.path,
         extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
         preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)), extensionSources: box.extension_sources,
-        env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: this.#profile }, home, basePiAgentDir,
+        env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: fleet.profile }, home, basePiAgentDir,
         capsule: box.root, agentDir: box.agent_dir, cwd: s.cwd,
         taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking }, progress, telemetry);
       if (rpc.pid === undefined) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
@@ -475,21 +716,22 @@ export class SubagentSupervisor {
       if (manifest) await capsule.writeMetadata(manifest, { capsule_root: box.root, pid: rpc.pid });
       check();
       if (input.task_id !== undefined) await rpc.resume(id);
+      await rpc.configureSteering();
       for (;;) {
         check();
-        if (generation !== this.#generation) {
-          generation = this.#generation;
-          route = resolveModelRoute(spec.model, await this.#map(this.#profile));
+        if (generation !== fleet.generation) {
+          generation = fleet.generation;
+          route = resolveModelRoute(spec.model, await this.#map(fleet.profile));
           await rpc.setRoute(route, spec.thinking);
         }
         s.thinking = await rpc.verify(route, spec.thinking, id, spec.id);
         check();
-        if (generation === this.#generation) break;
+        if (generation === fleet.generation) break;
       }
       s.model = `${route.provider}/${route.model_id}`;
       run.prompted = true; // Fence linearization point: prompt write precedes the next await.
       await rpc.prompt(run.prompt); check();
-      accepted = true; s.status = "running"; progress();
+      accepted = true; progress();
       run.accepted.resolve({ status: "accepted", task_id: id, run_epoch: s.run_epoch, cwd: s.cwd });
       await rpc.settled; check();
       this.#finalize(run, "success");
@@ -498,7 +740,7 @@ export class SubagentSupervisor {
     } catch (e) {
       failure = run.abort ?? e;
       if (accepted && !isTerminal(s.status)) {
-        this.#finalize(run, failure instanceof LarvaError && failure.code === "LARVA_CHILD_CANCELLED" ? "cancelled" : "failed", failure);
+        this.#finalize(run, isLarvaError(failure) && failure.code === "LARVA_CHILD_CANCELLED" ? "cancelled" : "failed", failure);
         void this.#publish(run, "");
       } else if (accepted) void this.#publish(run, undefined);
     } finally {
@@ -516,7 +758,7 @@ export class SubagentSupervisor {
           if (box) await rm(box.root, { recursive: true, force: true }).catch(() => {});
           if (manifest) await rm(manifest, { force: true }).catch(() => {});
           if (run.s.cleanup_unconfirmed) run.s.cleanup_unconfirmed = false;
-          this.#active.delete(id);
+          fleet.active.delete(id);
           return true;
         } catch { await lease?.markUnreconciled().catch(() => {}); return false; }
       };
@@ -542,7 +784,7 @@ export class SubagentSupervisor {
         s.error = toErrorEnvelope(failure).error;
         Object.assign(s, { output_state: "inline", result_text: "" });
         this.#touch(s);
-        if (!confirmed) this.#outbox.retain(s, run.prompt);
+        if (!confirmed) fleet.outbox.retain(s, run.prompt);
         run.accepted.reject(this.#recordStartupFailure(s.run_epoch, s.persona_id,
           failure ?? new LarvaError("LARVA_CHILD_START_FAILED", "Pi startup failed.")));
       }
@@ -555,7 +797,8 @@ export class SubagentSupervisor {
     clearLive(run);
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
-    this.#outbox.retain(run.s, run.prompt); this.#notify();
+    run.s.pending_input = null;
+    this.#fleet.outbox.retain(run.s, run.prompt); this.#notify();
   }
   async #publish(run: Run, text: string | undefined) {
     let output: OutputSnapshot;
@@ -563,13 +806,14 @@ export class SubagentSupervisor {
       if (text === undefined) throw new Error();
       output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text);
     } catch { output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } }; }
-    this.#outbox.publish(run.s, output); this.#notify();
+    this.#fleet.outbox.publish(run.s, output); this.#notify();
     if (run.parent !== undefined) {
       await run.cleaned.promise;
-      if (this.#closing || run.parent === undefined || run.sessionEpoch !== this.#sessionEpoch) {
+      if (this.#fleet.closing || run.parent === undefined || run.sessionEpoch !== this.#fleet.sessionEpoch) {
         this.barrier.delivery(run.s.run_epoch, "stale"); return;
       }
-      this.#callbacks.set(run.s.run_epoch, { key: run.parent, details: terminalOutput(run.s, output) });
+      this.#fleet.callbacks.set(run.s.run_epoch, { key: run.parent, message: { customType: "larva-subagent-result",
+        details: terminalOutput(run.s, output) } });
       this.#deliver();
     }
   }
@@ -578,35 +822,41 @@ export class SubagentSupervisor {
     run.abort = cancelled(reason);
     void run.rpc?.stop(true);
     if (isTerminal(run.s.status)) return; // Execution settled; only interrupt output/ownership cleanup.
-    clearTimers(run); run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
+    clearTimers(run); run.s.pending_input = null; run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
     this.#notify();
   }
-  #lookup(id: string) { return this.#active.get(id)?.s ?? this.#outbox.lookup(id); }
+  #lookup(id: string) { return this.#fleet.active.get(id)?.s ?? this.#fleet.outbox.lookup(id); }
   async #admitExactHandle(id: string): Promise<boolean> {
     this.#taskSyntax(id);
     try {
       await resolveCanonicalSessionPath(this.home, id);
       return true;
     } catch (error) {
-      if (error instanceof LarvaError && error.code === "LARVA_SESSION_NOT_FOUND") return false;
+      if (isLarvaError(error) && error.code === "LARVA_SESSION_NOT_FOUND") return false;
       throw error;
     }
   }
   async pinned(taskId: string, epoch: string): Promise<RunSnapshot | { task_id: string; run_epoch: string; output_state: "evicted" }> {
     await this.#admitExactHandle(taskId);
-    const s = this.#active.get(taskId)?.s;
-    return structuredClone((s?.run_epoch === epoch ? s : this.#outbox.lookup(taskId, epoch)) ?? { task_id: taskId, run_epoch: epoch, output_state: "evicted" });
+    const s = this.#fleet.active.get(taskId)?.s;
+    const local = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId, epoch);
+    const row = local ?? await this.#fleet.legacy?.source.pinned(taskId, epoch);
+    return row && "status" in row ? structuredClone(row) : row ?? { task_id: taskId, run_epoch: epoch, output_state: "evicted" };
   }
   readRunTextSlice: RunTextSliceReader = async (query: RunTextSliceQuery) => {
     const unavailable = { state: "unavailable" } as const;
     try {
       const { task_id, run_epoch, source } = query;
       const exists = await this.#admitExactHandle(task_id);
-      const active = this.#active.get(task_id);
+      const active = this.#fleet.active.get(task_id);
       const local = active && (run_epoch === undefined || active.s.run_epoch === run_epoch) ? active : undefined;
-      const snapshot = local?.s ?? this.#outbox.lookup(task_id, run_epoch);
+      const snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
+      if (!snapshot && this.#fleet.legacy) {
+        const page = await this.#fleet.legacy.source.readRunTextSlice(query);
+        if (page.state === "ok") return page;
+      }
       if (source === "prompt") {
-        const text = snapshot ? local?.prompt ?? this.#outbox.prompt(snapshot.run_epoch)
+        const text = snapshot ? local?.prompt ?? this.#fleet.outbox.prompt(snapshot.run_epoch)
           : run_epoch === undefined && exists && await this.#leases.diskLockState(task_id) === "unlocked"
             ? await diskPrompt(this.home, task_id) : undefined;
         return text === undefined ? unavailable : readRunTextSlice(text, query);
@@ -651,14 +901,53 @@ export class SubagentSupervisor {
     keys(input, ["task_ids", "return_when", "timeout_ms"]); this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 10000 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 86400000) bad("Invalid wait condition or timeout.");
-    const bound = input.task_ids.map(id => this.#lookup(id) ?? bad("No observed run for requested task_id."));
+    const local = input.task_ids.map(id => this.#lookup(id));
+    const legacyIds = input.task_ids.filter((_, index) => !local[index]);
+    const legacy = this.#fleet.legacy?.source;
+    if (legacyIds.length && !legacy) return bad("No observed run for requested task_id.");
+    const waitLegacy = legacy && (async (query: SubagentWaitToolInput, stop?: AbortSignal, update?: (rows: RunSnapshot[]) => void) => {
+      try {
+        const result = surface === "pi" ? await legacy.wait(query, "pi", stop, update && (rows => update(structuredClone(rows))))
+          : await legacy.wait(query, "mcp", stop);
+        return { ...result, runs: structuredClone(result.runs) };
+      }
+      catch (error) {
+        // The baseline predates cross-epoch LarvaError branding. These are
+        // the wait errors issued by the known, same-process legacy driver.
+        if (isRecord(error) && error.code === "LARVA_BAD_INPUT") bad("No observed run for requested task_id.");
+        if (stop?.aborted) throw cancelled("Subagent wait was aborted.");
+        throw error;
+      }
+    });
+    if (waitLegacy && legacyIds.length === input.task_ids.length) return waitLegacy(input, signal, onProgress);
+    const legacyRows = new Map<string, RunSnapshot>();
+    const updateLegacy = (rows: RunSnapshot[]) => { for (const row of rows) legacyRows.set(row.task_id, row); };
+    const mixed = waitLegacy && legacyIds.length ? waitLegacy : undefined;
+    if (mixed) updateLegacy((await mixed({ task_ids: legacyIds, timeout_ms: 0 }, signal)).runs);
+    const bound = () => input.task_ids.map((id, index) => local[index] ?? legacyRows.get(id)!);
     const matches = (s: RunSnapshot) => waitStatusMatches(s.status, mode);
-    const satisfied = (predicate: (s: RunSnapshot) => boolean) => mode === "all" ? bound.every(predicate) : bound.some(predicate);
-    const ready = () => satisfied(matches);
-    await this.#observe(() => satisfied(s => matches(s) && (surface === "pi" || s.output_state !== "pending")), start + timeout, signal,
-      surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : undefined);
-    const runs = structuredClone(bound);
-    const result = { runs, ready: ready(), timed_out: !ready() };
+    let captured: RunSnapshot[] | undefined;
+    const deadline = start + timeout;
+    const controller = mixed && new AbortController();
+    const stop = controller ? signal ? AbortSignal.any([signal, controller.signal]) : controller.signal : signal;
+    const observe = this.#observe(() => {
+      const runs = bound(), done = (s: RunSnapshot) => matches(s) && (surface === "pi" || s.output_state !== "pending");
+      if (!runs.some(s => s.status === "awaiting_input") && !(mode === "all" ? runs.every(done) : runs.some(done))) return false;
+      captured = structuredClone(runs); return true;
+    }, deadline, stop, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound())) : undefined);
+    try {
+      const remaining = Math.floor(deadline - performance.now());
+      if (mixed && !captured && remaining > 0) {
+        const refreshed = (rows: RunSnapshot[]) => { updateLegacy(rows); this.#notify(); };
+        const watcher = mixed({ task_ids: legacyIds, return_when: mode, timeout_ms: remaining }, stop, refreshed)
+          .then(({ runs }) => { refreshed(runs); return observe; });
+        await Promise.race([observe, watcher]);
+      } else await observe;
+    } finally { controller?.abort(); }
+    const runs = captured ?? structuredClone(bound());
+    const ready = mode === "all" ? runs.every(matches) : runs.some(matches);
+    const paused = runs.some(s => s.status === "awaiting_input");
+    const result = { runs, ready, timed_out: !ready && !paused, ...(paused && { awaiting_input: true }) };
     return surface === "pi" ? result : { ...result, terminal_outputs: Object.fromEntries(runs.filter(s => isTerminal(s.status)).map(s => [s.task_id, terminalOutput(s)])) } satisfies McpSubagentWaitOutput;
   }
   async cancel(input: SubagentCancelToolInput): Promise<SubagentCancelOutput> {
@@ -678,9 +967,15 @@ export class SubagentSupervisor {
       }
     }
     const results = await Promise.all(input.task_ids.map(async task_id => {
-      const run = this.#active.get(task_id), s = this.#lookup(task_id);
-      if (!s) return { task_id, outcome: "not_found" as const };
+      const run = this.#fleet.active.get(task_id), s = this.#lookup(task_id);
       const epoch = guards.get(task_id);
+      if (!s) {
+        const legacy = this.#fleet.legacy?.source;
+        if (!legacy) return { task_id, outcome: "not_found" as const };
+        const { results } = await legacy.cancel({ task_ids: [task_id], reason: input.reason,
+          ...(epoch !== undefined && { expected_run_epochs: [{ task_id, run_epoch: epoch }] }) });
+        return results[0];
+      }
       if (!run || (epoch !== undefined && epoch !== s.run_epoch)) return { task_id, outcome: "already_terminal" as const };
       const terminal = isTerminal(s.status);
       this.#abort(run, input.reason.trim());
@@ -695,33 +990,57 @@ export class SubagentSupervisor {
       const exists = await this.#admitExactHandle(input.task_id);
       const s = this.#lookup(input.task_id);
       if (s) return { runs: [structuredClone(s)], startup_failures: [] };
+      if (this.#fleet.legacy) {
+        try {
+          const result = await this.#fleet.legacy.source.status(input);
+          return { ...result, runs: structuredClone(result.runs) };
+        }
+        catch (error) {
+          if (!isRecord(error) || error.code !== "LARVA_SESSION_NOT_FOUND") throw error;
+          throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
+        }
+      }
       if (!exists) throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
       return { runs: [], startup_failures: [], disk_sessions: [await readDiskSession(this.home, input.task_id, this.#leases)] };
     }
     const { scope = "recent", limit = 10 } = input;
     if (!["recent", "active", "disk"].includes(scope) || !Number.isInteger(limit) || limit < 1 || limit > 25) bad("Invalid status scope or limit.");
     if (scope === "disk") return { runs: [], startup_failures: [], disk_sessions: (await scanDiskSessions(this.home, this.#leases)).slice(0, limit) };
-    const active = [...this.#active.values()].map(r => r.s);
-    const runs = scope === "active" ? active : [...new Set([...active, ...this.#outbox.recent()])];
-    return structuredClone({ runs: runs.sort((a, b) => (this.#activity.get(b) ?? 0) - (this.#activity.get(a) ?? 0)).slice(0, limit), startup_failures: this.#failures.slice(0, limit) });
+    const { active: owned, activity, outbox, failures } = this.#fleet;
+    const active = [...owned.values()].map(r => r.s);
+    const runs = scope === "active" ? active : [...new Set([...active, ...outbox.recent()])];
+    const legacy = this.#fleet.legacy?.source;
+    const previous = legacy && await legacy.status(input);
+    const sorted = previous ? [...runs, ...previous.runs].sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+      : runs.sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0));
+    const startup = previous ? [...failures, ...previous.startup_failures].sort((a, b) => b.updated_at.localeCompare(a.updated_at)) : failures;
+    return { runs: structuredClone(sorted.slice(0, limit)), startup_failures: structuredClone(startup.slice(0, limit)) };
   }
 
-  liveCounts(): { running: number; cancelling: number } {
-    const counts = { running: 0, cancelling: 0 };
-    for (const { s } of this.#active.values()) {
+  liveCounts() {
+    const legacy = this.#fleet.legacy?.source.liveCounts();
+    const counts = { running: legacy?.running ?? 0, awaiting_input: legacy?.awaiting_input ?? 0, cancelling: legacy?.cancelling ?? 0 };
+    for (const { s } of this.#fleet.active.values()) {
       if (s.status === "running" || s.status === "accepted") counts.running++;
-      else if (s.status === "cancelling") counts.cancelling++;
+      else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
     }
     return counts;
   }
 
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
-  captureFleet() { return [...this.#active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch })); }
-  async commitProfile(profile: string, fleet = this.captureFleet()) {
+  captureFleet(): RunEpochGuard[] {
+    return [...[...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch })),
+      ...(this.#fleet.legacy?.source.captureFleet() ?? [])];
+  }
+  async commitProfile(profile: string, fleet = this.captureFleet()): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
     if (profile !== "default" && !isValidProfileName(profile)) bad("Invalid profile name.");
-    this.#profile = profile; ++this.#generation;
+    this.#fleet.profile = profile; ++this.#fleet.generation;
+    const legacy = this.#fleet.legacy?.source;
+    const priorEpochs = new Set(legacy?.captureFleet().map(run => run.run_epoch));
+    const previous = legacy?.commitProfile(profile, fleet.filter(run => priorEpochs.has(run.run_epoch)));
     return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
-      const run = this.#active.get(task_id);
+      if (previous && priorEpochs.has(run_epoch)) return (await previous).find(run => run.run_epoch === run_epoch)!;
+      const run = this.#fleet.active.get(task_id);
       let state: FleetOutcome;
       if (!run || run.s.run_epoch !== run_epoch || isTerminal(run.s.status)) state = "ended_during_switch";
       else {
@@ -734,10 +1053,13 @@ export class SubagentSupervisor {
   }
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown(): Promise<{ settled: boolean }> {
-    this.#closing = true;
-    const owned = [...this.#active.values()];
+    this.#fleet.closing = true;
+    const owned = [...this.#fleet.active.values()];
     for (const run of owned) this.#abort(run, "Supervisor shutdown.");
-    const settled = (await Promise.all(owned.map(r => r.reconcile?.() ?? r.cleaned.promise))).every(Boolean);
+    const legacy = this.#fleet.legacy;
+    legacy?.unsubscribe?.();
+    const settled = (await Promise.all([...owned.map(r => r.reconcile?.() ?? r.cleaned.promise),
+      legacy?.source.shutdown().then(result => result.settled) ?? true])).every(Boolean);
     return { settled };
   }
 }

@@ -95,8 +95,8 @@ export type DiskSessionSummary = {
 };
 
 export type SubagentTerminalStatus = "success" | "failed" | "cancelled";
-export type SubagentStatus = "accepted" | "running" | "cancelling" | SubagentTerminalStatus;
-export type SubagentPhase = "starting" | "waiting_for_child" | "stall_suspected" | "cancelling" | SubagentTerminalStatus;
+export type SubagentStatus = "accepted" | "running" | "awaiting_input" | "cancelling" | SubagentTerminalStatus;
+export type SubagentPhase = "starting" | "waiting_for_child" | "stall_suspected" | "awaiting_input" | "cancelling" | SubagentTerminalStatus;
 export type OutputState = "pending" | "inline" | "artifactized" | "delivery_failed" | "evicted";
 export type CancelOutcome = "cancelled" | "already_terminal" | "not_found" | "cleanup_unconfirmed";
 export type ArtifactRef = { path: string; bytes: number; sha256?: string; lines?: number };
@@ -115,6 +115,16 @@ export type ToolSnapshot = {
   args_preview?: string;
   output_preview?: string;
   error_preview?: string;
+};
+export type PendingInputRequest = { uplink_id: string; message: string; created_at: string };
+export type SubagentInteraction = {
+  id: string;
+  direction: "child_to_parent" | "parent_to_child";
+  kind: "report" | "ask" | "steer" | "follow_up";
+  /** Redacted, at most 600 code points. */
+  message: string;
+  created_at: string;
+  uplink_id?: string;
 };
 export type RunSnapshot = OutputSnapshot & {
   task_id: string;
@@ -138,6 +148,9 @@ export type RunSnapshot = OutputSnapshot & {
   cleanup_unconfirmed?: boolean;
   /** At most the 25 most recent tools. */
   tool_snapshots?: ReadonlyArray<ToolSnapshot>;
+  pending_input?: PendingInputRequest | null;
+  /** At most the 25 most recent interactions, in append order (oldest first). */
+  interactions?: ReadonlyArray<SubagentInteraction>;
 };
 export type StartupFailureRecord = {
   startup_id: string;
@@ -269,12 +282,39 @@ export type SubagentTerminalOutput = OutputSnapshot & {
   error?: ErrorInfo;
 };
 export type SubagentToolOutput = SubagentAcceptedReceipt;
-export type McpSubagentToolOutput = SubagentToolOutput | SubagentTerminalOutput;
+export type SubagentAwaitingInputReceipt = {
+  status: "awaiting_input";
+  phase: "awaiting_input";
+  task_id: string;
+  run_epoch: string;
+  cwd: string;
+  pending_input: PendingInputRequest;
+};
+export type McpSubagentToolOutput = SubagentToolOutput | SubagentTerminalOutput | SubagentAwaitingInputReceipt;
+export type SubagentDeliveryMode = "steer" | "follow_up";
+export type SubagentSendToolInput = {
+  task_id: string;
+  message: string;
+  expected_run_epoch?: string;
+  delivery?: SubagentDeliveryMode;
+};
+export type McpSubagentSendToolInput = SubagentSendToolInput & { wait_for_completion?: boolean };
+export type SubagentSendReceipt = {
+  status: "started" | "queued";
+  task_id: string;
+  run_epoch: string;
+  delivery: SubagentDeliveryMode;
+};
+export type McpSubagentSendToolOutput = SubagentSendReceipt | SubagentTerminalOutput | SubagentAwaitingInputReceipt;
+export type ParentUplinkMode = "report" | "ask";
+export type ParentToolInput = { mode: ParentUplinkMode; message: string };
+export type ParentToolOutput = { status: "emitted" | "awaiting_parent"; uplink_id: string };
 export type SubagentWaitCondition = "all" | "any" | "first_error";
 export type SubagentWaitToolInput = { task_ids: string[]; return_when?: SubagentWaitCondition; timeout_ms?: number };
 export type SubagentWaitOutput = {
   ready: boolean;
   timed_out: boolean;
+  awaiting_input?: boolean;
   runs: RunSnapshot[];
 };
 export type McpSubagentWaitOutput = SubagentWaitOutput & { terminal_outputs: Record<string, SubagentTerminalOutput> };

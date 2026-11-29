@@ -7,7 +7,7 @@ type ObjectSchema = {
   additionalProperties: false; not?: Schema;
 };
 export type Schema = (
-  | { type: "string"; minLength?: 1; maxLength?: number; enum?: readonly string[] }
+  | { type: "string"; minLength?: 1; maxLength?: number; enum?: readonly string[]; pattern?: string }
   | { type: "integer"; minimum: number; maximum: number }
   | { type: "boolean" }
   | { type: "array"; items: Schema; minItems?: number; maxItems?: number; uniqueItems?: boolean }
@@ -29,11 +29,12 @@ function matches(schema: Schema, value: unknown): boolean {
   switch (schema.type) {
     case "string": {
       if (typeof value !== "string" || (schema.minLength && !value.length) || (schema.enum && !schema.enum.includes(value))) return false;
-      if (schema.maxLength === undefined) return true;
-      // Count code points without making an unbounded copy of an external string.
-      let length = 0;
-      for (const _ of value) if (++length > schema.maxLength) return false;
-      return true;
+      if (schema.maxLength !== undefined) {
+        // Count code points without making an unbounded copy of an external string.
+        let length = 0;
+        for (const _ of value) if (++length > schema.maxLength) return false;
+      }
+      return schema.pattern === undefined || new RegExp(schema.pattern, "u").test(value);
     }
     case "boolean": return typeof value === "boolean";
     case "integer": return typeof value === "number" && Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum;
@@ -84,6 +85,12 @@ export const commonToolSchemas = {
     stall_alert_ms: described({ anyOf: [integer(0, 0), integer(60_000, maxMs)] },
       "Consecutive silence in milliseconds before a stall alert, or 0 to disable it."),
   }, "persona_id", "task"),
+  larva_subagent_send: object({
+    task_id: taskId,
+    message: described(text, "Directive or reply to send to the active child."),
+    expected_run_epoch: runEpoch,
+    delivery: described(choice("steer", "follow_up"), "Delivery mode (default steer)."),
+  }, "task_id", "message"),
   larva_subagent_wait: object({
     task_ids: taskIds,
     return_when: described(choice("all", "any", "first_error"), "Readiness condition (default all)."),
@@ -119,6 +126,12 @@ export const commonToolSchemas = {
     expected_run_epochs: described(epochs, "Optional epoch guards to avoid cancelling newer runs after a resume."),
   }, "task_ids", "reason"),
 } satisfies Record<string, Schema>;
+
+export const parentToolSchema = object({
+  mode: described(choice("report", "ask"), "Report progress or ask the parent for input."),
+  message: described({ ...text, maxLength: 16_000, pattern: "^[^\\uD800-\\uDFFF]*$" },
+    "Well-formed message to the parent, up to 16,000 code points."),
+}, "mode", "message");
 
 export const personaSwitchSchema = object({
   persona_id: personaId,

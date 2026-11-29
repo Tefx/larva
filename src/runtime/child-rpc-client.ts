@@ -2,25 +2,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ALL_LARVA_ERROR_CODES, LarvaError } from "../core/errors.ts";
+import { ALL_LARVA_ERROR_CODES, isLarvaError, LarvaError } from "../core/errors.ts";
 import { BASE_PI_AGENT_DIR_ENV } from "../core/paths.ts";
 import { isRecord } from "../core/predicates.ts";
-import type { ResolvedModelRoute, ThinkingLevel } from "../core/types.ts";
+import { isCredentialKey, redactCredentials } from "../core/redact.ts";
+import type { ResolvedModelRoute, SubagentDeliveryMode, ThinkingLevel } from "../core/types.ts";
 
 const MAX_RECORD = 1_048_576;
 export const GRACE_MS = 1500;
 const protocol = (message: string) => new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", message);
 type Frame = Record<string, unknown>;
 const STDERR_LIMIT = 8192;
-const SECRET_NAMES = "(?:(?:[a-z0-9]+[_-])*api[_-]?key|key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)";
-const SECRET_KEY = new RegExp(`^${SECRET_NAMES}$`, "i");
-const SECRET_ASSIGNMENT = new RegExp(String.raw`["']?\b${SECRET_NAMES}\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+\S+|\S+)`, "gi");
-
-function redactCredentials(raw: string): string {
-  return raw.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@")
-    .replace(SECRET_ASSIGNMENT, "[REDACTED]")
-    .replace(/\b(?:Bearer|Basic)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{16,}/gi, "[REDACTED]");
-}
 
 export function sanitizeRpcError(raw: string): string {
   const clean = redactCredentials(raw.replace(/\s+/g, " ").trim());
@@ -29,7 +21,7 @@ export function sanitizeRpcError(raw: string): string {
 
 export function previewToolArgs(args: unknown): string | undefined {
   try {
-    const serialized = JSON.stringify(args, (key, value: unknown) => SECRET_KEY.test(key) ? "[REDACTED]"
+    const serialized = JSON.stringify(args, (key, value: unknown) => isCredentialKey(key) ? "[REDACTED]"
       : typeof value === "string" ? redactCredentials(value) : value);
     return serialized === undefined ? undefined : Array.from(serialized.slice(0, 320)).slice(0, 160).join("");
   } catch { return undefined; }
@@ -74,7 +66,7 @@ export class ChildRpcClient {
   readonly #terminal = Promise.withResolvers<void>();
   readonly #exit = Promise.withResolvers<void>();
   readonly #readinessDeadline = performance.now() + 60_000;
-  readonly #requests = new Map<string, { type: string; chunks?: string[]; resolve(data: Frame): void; reject(error: Error): void }>();
+  readonly #requests = new Map<string, { type: string; chunks?: string[]; accepted?: (status: "queued" | "started") => void; resolve(data: Frame): void; reject(error: Error): void }>();
   #error?: Error;
   #shutdown?: Promise<boolean>;
   #sequence = 0;
@@ -104,7 +96,7 @@ export class ChildRpcClient {
     child.stdin.on("error", () => { if (this.#ready) this.#fail(protocol("Child RPC input closed.")); });
     child.once("exit", () => this.#exit.resolve());
     const read = this.#read(progress, telemetry).catch(error => {
-      readError = error instanceof LarvaError ? error : protocol("Malformed or oversized child RPC frame.");
+      readError = isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
       if (this.#ready) this.#fail(readError);
     });
     child.once("close", (code: number | null) => {
@@ -165,10 +157,13 @@ export class ChildRpcClient {
           this.#requests.delete(frame.id);
           if (!frame.success) {
             const detail = typeof frame.error === "string" ? sanitizeRpcError(frame.error) : "";
-            request.reject(protocol(detail ? `Child rejected ${request.type}: ${detail}` : `Child rejected ${request.type}.`));
+            request.reject(request.type === "prompt" && /while compaction is in progress/i.test(detail)
+              ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.")
+              : protocol(detail ? `Child rejected ${request.type}: ${detail}` : `Child rejected ${request.type}.`));
           } else {
             const data = isRecord(frame.data) ? frame.data : {};
             if (request.type === "prompt" && data.disposition !== "handled") this.#promptSent = true;
+            if (data.disposition === "started" || data.disposition === "queued") request.accepted?.(data.disposition);
             if (request.chunks && data.chunked === true && request.chunks.length) request.resolve({ text: request.chunks.join("") });
             else if (request.chunks && (data.chunked === true || request.chunks.length)) request.reject(protocol("Incomplete assistant text response."));
             else request.resolve(data);
@@ -201,14 +196,14 @@ export class ChildRpcClient {
     if (this.#ready) this.#fail(protocol("Child RPC stream closed."));
   }
 
-  async #command(type: string, fields: Frame = {}, timeoutMs = 30_000): Promise<Frame> {
+  async #command(type: string, fields: Frame = {}, timeoutMs = 30_000, accepted?: (status: "queued" | "started") => void): Promise<Frame> {
     if (this.#error) throw this.#error;
     if (timeoutMs <= 0) throw protocol(`Child ${type} timed out.`);
     const id = String(++this.#sequence);
     const response = Promise.withResolvers<Frame>();
     const line = JSON.stringify({ type, id, ...fields });
-    if (Buffer.byteLength(line) > MAX_RECORD) throw protocol("RPC command exceeds the record limit.");
-    this.#requests.set(id, { type, ...response, ...(type === "get_last_assistant_text" && { chunks: [] }) });
+    if (Buffer.byteLength(line) > MAX_RECORD) throw new LarvaError("LARVA_BAD_INPUT", "RPC command exceeds the record limit.");
+    this.#requests.set(id, { type, accepted, ...response, ...(type === "get_last_assistant_text" && { chunks: [] }) });
     const timer = setTimeout(() => response.reject(protocol(`Child ${type} timed out.`)), timeoutMs);
     try {
       this.#child.stdin.write(`${line}\n`);
@@ -221,6 +216,10 @@ export class ChildRpcClient {
     if (reply.cancelled !== false) throw protocol("Child did not confirm session switch.");
   }
 
+  async configureSteering() {
+    await this.#command("set_steering_mode", { mode: "all" }, this.#readinessDeadline - performance.now());
+  }
+
   async verify(route: ResolvedModelRoute, thinking: ThinkingLevel, taskId: string, persona: string) {
     const s = await this.#command("get_state", {}, this.#readinessDeadline - performance.now());
     const cap = s.larvaChildRpcFrame;
@@ -231,6 +230,7 @@ export class ChildRpcClient {
       || s.thinkingLevel !== (s.model.reasoning === false ? "off" : thinking)) {
       throw new LarvaError("LARVA_MODEL_UNAVAILABLE", "Child did not verify the required model and thinking level.");
     }
+    if (s.steeringMode !== "all") throw protocol("Child did not verify all-message steering mode.");
     this.#ready = true;
     return s.model.reasoning === false ? "off" : thinking;
   }
@@ -240,8 +240,12 @@ export class ChildRpcClient {
     await this.#command("set_thinking_level", { level: thinking }, this.#readinessDeadline - performance.now());
   }
 
-  async prompt(message: string) {
-    if ((await this.#command("prompt", { message })).disposition === "handled") throw protocol("Child handled prompt without starting a run.");
+  async prompt(message: string, delivery?: SubagentDeliveryMode, accepted?: (status: "queued" | "started") => void) {
+    const streamingBehavior = delivery === "follow_up" ? "followUp" : delivery;
+    const { disposition } = await this.#command("prompt", { message, ...(streamingBehavior && { streamingBehavior }) }, undefined, accepted);
+    if (disposition === "handled" || (delivery && disposition !== "started" && disposition !== "queued")) {
+      throw protocol("Child did not confirm prompt submission.");
+    }
   }
 
   async output(): Promise<string> {

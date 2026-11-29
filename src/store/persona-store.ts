@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { mkdir, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { LarvaError, type ErrorInfo } from "../core/errors.ts";
+import { isLarvaError, LarvaError, type ErrorInfo } from "../core/errors.ts";
 import { getLarvaHomePaths, resolveLarvaHome } from "../core/paths.ts";
 import { isValidPersonaId, parsePersonaInput, toPersonaSummary } from "../core/persona.ts";
 import { isRecord } from "../core/predicates.ts";
@@ -176,7 +176,7 @@ async function loadInput(target: string, { prune, stdinText }: PersonaPutOptions
       throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${basename(target)} exactly.`);
     }
   } catch (error) {
-    if (error instanceof LarvaError) throw error;
+    if (isLarvaError(error)) throw error;
     throw unreadable(target);
   }
 
@@ -300,7 +300,7 @@ export class PersonaStore {
     try {
       names = await personaNames(this.#directory);
     } catch (error) {
-      if (!(error instanceof LarvaError)) throw error;
+      if (!isLarvaError(error)) throw error;
       this.#diagnostics = [{ code: error.code, message: error.message, path: this.#directory }];
       return [];
     }
@@ -320,7 +320,7 @@ export class PersonaStore {
         const spec = await this.#get(id, names);
         valid.push(full ? spec : toPersonaSummary(spec));
       } catch (error) {
-        if (!(error instanceof LarvaError)) throw error;
+        if (!isLarvaError(error)) throw error;
         if (diagnostics.length < maxDiagnostics) diagnostics.push({
           code: error.code, persona_id: id,
           message: error.message,
@@ -414,7 +414,7 @@ export class PersonaStore {
         }
       });
     } catch (error) {
-      if (error instanceof LarvaError) throw error;
+      if (isLarvaError(error)) throw error;
       throw new LarvaError("LARVA_STORE_WRITE_FAILED", `Could not remove persona ${failed_id}.`, { failed_id });
     }
   }

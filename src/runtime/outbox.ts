@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { OutputSnapshot, RunSnapshot, SubagentTerminalOutput, SubagentTerminalStatus, SubagentWaitCondition } from "../core/types.ts";
+import type { OutputSnapshot, RunSnapshot, SubagentAwaitingInputReceipt, SubagentTerminalOutput, SubagentTerminalStatus, SubagentWaitCondition } from "../core/types.ts";
 
 export const mintRunEpoch = () => randomUUID();
 
@@ -39,6 +39,14 @@ export class RunOutbox {
     const s = this.#completed.get(epoch)?.snapshot;
     return s?.task_id === taskId ? s : undefined;
   }
+}
+
+export function completionOutput(s: RunSnapshot, previousPause?: string): SubagentAwaitingInputReceipt | SubagentTerminalOutput | undefined {
+  if (s.status === "awaiting_input" && s.pending_input && s.pending_input.uplink_id !== previousPause) {
+    return { status: "awaiting_input", phase: "awaiting_input", task_id: s.task_id, run_epoch: s.run_epoch,
+      cwd: s.cwd, pending_input: { ...s.pending_input } };
+  }
+  if (isTerminal(s.status) && s.output_state !== "pending") return terminalOutput(s);
 }
 
 export function terminalOutput(snapshot: RunSnapshot, output: OutputSnapshot = snapshot): SubagentTerminalOutput & Pick<RunSnapshot, "persona_id" | "phase"> {

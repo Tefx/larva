@@ -191,6 +191,65 @@ test("a wait without snapshots remains unbound after its result", async () => {
   assert.deepEqual(app.calls(panelTool), []);
 });
 
+test("paused spawn and wait receipts pin their epoch and show pending input before refresh", async () => {
+  const pending_input = { uplink_id: "question-2", message: "Use the <em>existing</em> fixture?", created_at: "2026-01-01T00:00:03Z" };
+  const pause = { task_id: id, run_epoch: "old", cwd: "/repo", status: "awaiting_input", phase: "awaiting_input", pending_input } as const;
+  const paused = run({ ...pause, interactions: [
+    { id: "z-report", direction: "child_to_parent", kind: "report", message: "Initial report <b>[REDACTED]</b>", created_at: pending_input.created_at },
+    { id: "a-reply", direction: "parent_to_child", kind: "steer", message: "Previous directive", created_at: pending_input.created_at },
+    { id: "m-question", direction: "child_to_parent", kind: "ask", message: "Fixture question", created_at: pending_input.created_at },
+  ] });
+  for (const kind of ["spawn", "wait"]) {
+    const app = mount(renderCodexWidgetHtml());
+    await app.init(["inline", "fullscreen"]);
+    if (kind === "spawn") {
+      app.input({ persona_id: "reviewer", task: "Review", wait_for_completion: true });
+      app.result(pause);
+    } else {
+      app.input({ task_ids: [id] });
+      app.result({ ready: false, timed_out: false, awaiting_input: true, runs: [paused] });
+      assert.match(app.text, /Wait returned for pending input/);
+    }
+    assert.deepEqual(app.lastCall(panelTool).params?.arguments, { run_epochs: [{ task_id: id, run_epoch: "old" }] });
+    assert.match(app.text, /Awaiting input.*Pending input.*Use the <em>existing<\/em> fixture\?/);
+    assert.equal(app.root.querySelector("em"), undefined);
+    assert.doesNotMatch(app.text, /Interactions|Previous directive/);
+    await app.reply(app.lastCall(panelTool), snapshot([paused]));
+    app.notify("ui/notifications/host-context-changed", { displayMode: "fullscreen" });
+    assert.match(app.text, /Active · 1.*Pending input/);
+    app.click("Timeline");
+    assert.match(app.text, /Interactions.*Child → Parent · Report.*Initial report <b>\[REDACTED\]<\/b>.*Parent → Child · Steer.*Previous directive.*Child → Parent · Question.*Fixture question/);
+    assert.equal(app.root.querySelector("b"), undefined);
+    assert.equal(app.root.querySelector("input"), undefined);
+    assert.equal(app.root.querySelector("textarea"), undefined);
+    assert.equal(app.button("Reply"), undefined);
+    assert.deepEqual(app.calls("larva_subagent_send"), []);
+
+    if (kind === "spawn") {
+      app.fire(1000);
+      await app.reply(app.lastCall(panelTool), snapshot([run({ interactions: paused.interactions, pending_input: null })]));
+      assert.doesNotMatch(app.text, /Awaiting input|Pending input|Use the/);
+      assert.match(app.text, /Working.*Previous directive/);
+    }
+    app.click("Cancel");
+    assert.deepEqual(app.lastCall(cancelTool).params?.arguments, {
+      task_ids: [id], reason: "Cancelled from Larva Subagents", expected_run_epochs: [{ task_id: id, run_epoch: "old" }],
+    });
+    app.teardown();
+  }
+});
+
+test("send notifications cannot bind a widget to a run or issue app tool calls", async () => {
+  const app = mount(renderCodexWidgetHtml());
+  await app.init(["inline", "fullscreen"]);
+  app.input({ task_id: id, message: "Continue" });
+  app.result(snapshot([run()]).structuredContent); // Even a status-shaped result cannot bind send arguments.
+  assert.match(app.text, /Waiting for this tool call/);
+  assert.equal(app.button("Cancel"), undefined);
+  assert.equal(app.sent.some(request => request.method === "tools/call"), false);
+  app.teardown();
+});
+
 test("a resumed spawn card ignores a hidden reply and expires rather than following a new epoch", async () => {
   const app = mount(renderCodexWidgetHtml());
   await app.init(["inline", "fullscreen"]);
@@ -657,6 +716,8 @@ test("Chrome renders the ported workbench and measures widget growth and shrinka
     result_preview: "Output\n".repeat(30), cleanup_unconfirmed: status === "success",
   }));
   const stalled = { ...running, task_id: second, persona_id: "stalled", phase: "stall_suspected" };
+  const paused = run({ task_id: "/example/paused.jsonl", persona_id: "paused", status: "awaiting_input", phase: "awaiting_input",
+    pending_input: { uplink_id: "question", message: "Which fixture?", created_at: "2026-01-01T00:00:02Z" } });
   const recent = [
     run({ task_preview: "Quiet run task preview", live_assistant_preview: "", active_tool: null, live_thinking: false }),
     run({ task_id: "/example/sessions/2026-11-27T14-32-18-123Z_7c7f13dd-f466-4322-9f19-afcc1c0ae196.jsonl",
@@ -673,7 +734,7 @@ const until = async (predicate, label) => {
   }
   throw Error('Timed out: ' + label);
 };
-const running = ${literal(running)}, stalled = ${literal(stalled)}, done = ${literal(completed)};
+const running = ${literal(running)}, stalled = ${literal(stalled)}, paused = ${literal(paused)}, done = ${literal(completed)};
 const snapshot = runs => ({ structuredContent: { runs, startup_failures: [] } });
 function mount(html, displayMode, width, recent = done) {
   const frame = document.createElement('iframe');
@@ -702,7 +763,7 @@ function mount(html, displayMode, width, recent = done) {
           { task_id: '/example/recorded.jsonl', cwd: '/example', cwd_exists: true, lock_state: 'unlocked' },
         ] } });
         else if (args.run_epochs) reply(snapshot(state.expire ? [{ ...running, run_epoch: 'replacement' }] : [running, stalled]));
-        else reply(snapshot(args.scope === 'active' ? [running, stalled] : recent));
+        else reply(snapshot(args.scope === 'active' ? [running, stalled, paused] : recent));
       } else if (name === 'larva_subagent_activity') {
         const { tool_call_id, segment_part, disambiguation_index, offset = 0 } = args;
         const data = disambiguation_index === undefined ? { status: 'ambiguous', candidates: [{ index: 1, line_number: 12 }] }
@@ -754,7 +815,7 @@ function mount(html, displayMode, width, recent = done) {
   panel.frame.style.width = '679px';
   assert(css(layout).display === 'flex' && css(layout).flexDirection === 'column' && css(panel.get('.run-list')).maxHeight === '148px', '679px stacking');
   panel.frame.style.width = '960px';
-  const colors = { running: 'rgb(51, 156, 255)', success: 'rgb(22, 163, 74)', failed: 'rgb(220, 38, 38)', cancelled: 'rgb(217, 119, 6)', stall_suspected: 'rgb(217, 119, 6)' };
+  const colors = { running: 'rgb(51, 156, 255)', success: 'rgb(22, 163, 74)', failed: 'rgb(220, 38, 38)', cancelled: 'rgb(217, 119, 6)', stall_suspected: 'rgb(217, 119, 6)', awaiting_input: 'rgb(217, 119, 6)' };
   const paths = new Set();
   for (const [status, color] of Object.entries(colors)) {
     const icon = panel.get('.run-card .status[data-status=' + status + ']');
@@ -762,7 +823,13 @@ function mount(html, displayMode, width, recent = done) {
     assert(path?.namespaceURI === 'http://www.w3.org/2000/svg' && css(path).stroke === color, 'SVG/color for ' + status);
     paths.add(path.getAttribute('d'));
   }
-  assert(paths.size === 5, 'Status glyphs must be distinct');
+  assert(paths.size === Object.keys(colors).length, 'Status glyphs must be distinct');
+  panel.get('.run-card:has([data-status=awaiting_input])').click();
+  const question = panel.get('.inspector .pending-input pre');
+  assert(question?.textContent === 'Which fixture?' && question.clientHeight > 0, 'Visible pending question');
+  assert(panel.button('Cancel') && !panel.button('Cancel').disabled, 'Paused run is cancellable');
+  assert(!panel.get('.inspector input, .inspector textarea'), 'No reply input');
+  panel.get('.run-card:has([data-status=running])').click();
   const reduced = panel.frame.contentWindow.matchMedia('(prefers-reduced-motion: reduce)').matches;
   assert(css(panel.get('.status[data-status=running]')).animationName === (reduced ? 'none' : 'pulse'), 'Running animation');
   assert(css(panel.get('.status[data-status=stall_suspected]')).animationName === 'none', 'Stall should not pulse');
@@ -919,5 +986,7 @@ test("Codex manifests target the 0.9 bundle, forward approved environments, and 
   }
   assert.equal(env.size, mcp.env_vars.length);
   assert.deepEqual(Array.from(env).filter(name => name.startsWith("LARVA_")).sort(), ["LARVA_HOME", "LARVA_MCP_PARENT_PERSONA", "LARVA_PI_CLI_SCRIPT"]);
-  assert.equal(CODEX_INITIALIZE_INSTRUCTIONS, read("plugins/codex/skills/larva-subagent/SKILL.md"));
+  assert.deepEqual(Buffer.from(CODEX_INITIALIZE_INSTRUCTIONS, "utf8"),
+    readFileSync(new URL("../../plugins/codex/skills/larva-subagent/SKILL.md", import.meta.url)));
+
 });

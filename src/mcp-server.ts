@@ -299,7 +299,7 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
     if (requests.has(id)) return rpcError(null, -32600, "Request ID is already in use", framing);
     if (running >= maxConcurrentRequests) return rpcError(id, -32000, "Too many concurrent requests", framing);
     const controller = new AbortController(), { signal } = controller;
-    const detachOnEof = method === "tools/call" && (params?.name === "larva_subagent" || params?.name === "larva_subagent_wait");
+    const detachOnEof = method === "tools/call" && (params?.name === "larva_subagent" || params?.name === "larva_subagent_send" || params?.name === "larva_subagent_wait");
     const cancelled = Promise.withResolvers<void>();
     const abort = () => cancelled.resolve();
     signal.addEventListener("abort", abort, { once: true });

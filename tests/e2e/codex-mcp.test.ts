@@ -91,6 +91,54 @@ const timer = setInterval(() => {
   assert.equal((await client.close()).code, 0);
 }));
 
+test("packaged MCP detaches from each actionable ask and delivers follow-up to the same live run", { timeout: 30_000 }, () => fixture(async f => {
+  const client = f.mcp(), send = "larva_subagent_send", parent = "larva_parent";
+  await client.initialize();
+  const task = "Ask two questions then accept a queued follow-up";
+  const spawning = client.ok(spawn, { ...worker, cwd: f.cwd, task, wait_for_completion: true }, 7_000);
+  void spawning.catch(() => {});
+  const first = await f.provider(0, task);
+  first.reply([tool(parent, { mode: "ask", message: "First question?" })]);
+  const pause = await spawning;
+  const { task_id, run_epoch, pending_input } = pause;
+  assert.equal(pause.status, "awaiting_input");
+  assert.equal(pending_input.message, "First question?");
+  const before = await lease(task_id);
+  const waiting = await client.ok(wait, { task_ids: [task_id], timeout_ms: 60_000 }, 5_000);
+  assert.deepEqual([waiting.ready, waiting.timed_out, waiting.awaiting_input], [false, false, true]);
+  assert.deepEqual(waiting.runs[0].pending_input, pending_input);
+
+  const reply = { task_id, expected_run_epoch: run_epoch };
+  await client.error(send, { ...reply, expected_run_epoch: "stale", message: "Do not answer" }, "LARVA_SESSION_BUSY");
+  const sending = client.ok(send, { ...reply, message: "First answer", wait_for_completion: true }, 7_000);
+  void sending.catch(() => {});
+  (await f.provider(1, "First answer")).reply([tool(parent, { mode: "ask", message: "Second question?" })]);
+  const next = await sending;
+  assert.deepEqual([next.task_id, next.run_epoch, next.status, next.pending_input.message], [task_id, run_epoch, "awaiting_input", "Second question?"]);
+  assert.notEqual(next.pending_input.uplink_id, pending_input.uplink_id);
+  assert.deepEqual(await lease(task_id), before);
+
+  const started = await client.ok(send, { ...reply, message: "Second answer" });
+  assert.deepEqual(started, { task_id, run_epoch, status: "started", delivery: "steer" });
+  const live = await f.provider(2, "Second answer");
+  const snapshot = (await client.ok(status, { task_id })).runs[0];
+  assert.deepEqual([snapshot.status, snapshot.pending_input], ["running", null]);
+  live.reply([tool(parent, { mode: "report", message: "I have both answers" })]);
+  const reported = await f.provider(3, '"status":"emitted"');
+  const queued = await client.ok(send, { ...reply, delivery: "follow_up", message: "Queued follow-up" });
+  assert.deepEqual(queued, { task_id, run_epoch, status: "queued", delivery: "follow_up" });
+  reported.reply("Working before follow-up");
+  (await f.provider(4, "Queued follow-up")).reply("Completed after queued follow-up");
+  const finished = await client.ok(wait, { task_ids: [task_id] });
+  assert.equal(finished.terminal_outputs[task_id].result_text, "Completed after queued follow-up");
+  assert.deepEqual(finished.runs[0].interactions.map((row: { kind: string }) => row.kind), ["ask", "steer", "ask", "steer", "report", "follow_up"]);
+  await client.error(send, { ...reply, message: "Too late" }, "LARVA_SESSION_NOT_ACTIVE");
+  await client.error(send, { task_id: join(f.sessions, "missing.jsonl"), message: "Not owned" }, "LARVA_SESSION_NOT_FOUND");
+  assert.equal((await client.close()).code, 0);
+  assert.throws(() => process.kill(before.child_pid, 0), { code: "ESRCH" });
+  await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+}));
+
 test("packaged MCP recovers real Pi oversized completion and pages its exact artifact", { timeout: 30_000 }, () => fixture(async f => {
   const client = f.mcp();
   await client.initialize();

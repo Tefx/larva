@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readdir } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
+import { isLarvaError, LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
 import { modelMapProfilePath } from "../core/paths.ts";
 import type { ModelMapOutcome, SessionContext } from "../runtime/session-context.ts";
@@ -159,7 +159,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
         const pinned = supervisor.captureFleet().find(run => run.task_id === taskId);
         if (!pinned) {
           const status = await supervisor.status({ task_id: taskId }).catch(error => {
-            if (error instanceof LarvaError && error.code === "LARVA_SESSION_NOT_FOUND") return undefined;
+            if (isLarvaError(error) && error.code === "LARVA_SESSION_NOT_FOUND") return undefined;
             throw error;
           });
           data = { results: [{ task_id: taskId, outcome: status?.runs.length ? "already_terminal" : "not_found" }], isError: false };

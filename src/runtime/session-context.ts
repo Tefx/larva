@@ -1,8 +1,8 @@
-import { LarvaError, toErrorEnvelope, type ErrorInfo } from "../core/errors.ts";
+import { isLarvaError, LarvaError, toErrorEnvelope, type ErrorInfo } from "../core/errors.ts";
 import { isValidProfileName, resolveModelRoute } from "../core/model-map.ts";
 import { isRecord, isValidPersonaId } from "../core/predicates.ts";
 import type {
-  LarvaConfig, ModelMapDoc, ModelMapEntry, PersonaSpec, PersonaSwitchToolInput, SwitchMode, ThinkingLevel,
+  LarvaConfig, ModelMapDoc, ModelMapEntry, PersonaLease, PersonaSpec, PersonaSwitchToolInput, SwitchMode, ThinkingLevel,
 } from "../core/types.ts";
 import type { PersonaStore } from "../store/persona-store.ts";
 import {
@@ -53,6 +53,30 @@ type SessionOptions = {
   flags?: { persona?: string; mode?: string };
   env?: Partial<Pick<NodeJS.ProcessEnv, "LARVA_PI_LAUNCHED" | "LARVA_PI_INITIAL_PERSONA_ID" | "LARVA_PI_MODEL_MAP_PROFILE">>;
 };
+
+type ReloadError = Pick<LarvaError, "code" | "message" | "details" | "exitCode">;
+
+export type SessionReloadSnapshot = {
+  schema_version: 1;
+  activePersona: PersonaSpec | null;
+  config?: LarvaConfig;
+  flags?: SessionOptions["flags"];
+  modeOverride?: SwitchMode;
+  lease: PersonaLease | null;
+  autonomousChain: number;
+  profile: ModelMapProfile & { error?: ReloadError };
+  startupWarning?: ErrorInfo;
+  restoreFailed?: ReloadError;
+  routeUncertain?: ReloadError;
+};
+
+function snapshotError(error: LarvaError | undefined): ReloadError | undefined {
+  return error && { code: error.code, message: error.message, details: error.details, exitCode: error.exitCode };
+}
+
+function reloadError(error: ReloadError | undefined): LarvaError | undefined {
+  return error && new LarvaError(error.code, error.message, error.details, error.exitCode);
+}
 
 function isSwitchMode(value: unknown): value is SwitchMode {
   return value === "manual" || value === "confirm" || value === "auto" || value === "free";
@@ -180,30 +204,48 @@ function assertNotCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new LarvaError("LARVA_BAD_INPUT", "Persona switch was cancelled.");
 }
 
-/** One live context per Pi session. Retain it and rebind the adapter across /reload. */
+/** One live context per Pi session and module epoch. */
 export class SessionContext {
   readonly #options: Omit<SessionOptions, "adapter">;
   #adapter: SessionAdapter;
   readonly #child: boolean;
-  readonly #lease = new PersonaLeaseState();
+  #lease = new PersonaLeaseState();
   #persona: PersonaSpec | null = null;
-  #profile: ModelMapProfile = { name: "default", generation: 0 };
+  #profile: ModelMapProfile & { error?: LarvaError } = { name: "default", generation: 0 };
   #config?: LarvaConfig;
   #reloadConfigInvalid = false;
   #modeOverride?: SwitchMode;
-  #profileError?: unknown;
   #startupWarning?: ErrorInfo;
   #continuation?: SwitchContinuation;
   #restoreFailed?: LarvaError;
   #routeUncertain?: LarvaError;
-  #request?: AbortController;
+  #request?: { controller: AbortController; settled: Promise<void> };
   #queue: Promise<unknown> = Promise.resolve();
   #transition = false;
+  #detached = false;
 
   constructor({ adapter, ...options }: SessionOptions) {
     this.#options = options;
     this.#adapter = adapter;
     this.#child = options.env?.LARVA_PI_LAUNCHED === "1";
+  }
+
+  /** Adopt committed values without reading history, resolving a persona, or writing to Pi. */
+  static fromReloadSnapshot(snapshot: SessionReloadSnapshot, options: Omit<SessionOptions, "flags">,
+    config: LarvaConfig | undefined): SessionContext {
+    if (snapshot.schema_version !== 1) throw new LarvaError("LARVA_BAD_INPUT", "Unsupported session reload snapshot version.");
+    const saved = structuredClone(snapshot);
+    const session = new SessionContext({ ...options, flags: saved.flags });
+    session.#persona = saved.activePersona;
+    session.#config = saved.config;
+    session.#admitReloadConfig(config);
+    session.#modeOverride = saved.modeOverride;
+    session.#lease = new PersonaLeaseState(saved.lease, saved.autonomousChain);
+    session.#profile = { ...saved.profile, error: reloadError(saved.profile.error) };
+    session.#startupWarning = saved.startupWarning;
+    session.#restoreFailed = reloadError(saved.restoreFailed);
+    session.#routeUncertain = reloadError(saved.routeUncertain);
+    return session;
   }
 
   get activePersona(): PersonaSpec | null { return this.#persona; }
@@ -221,7 +263,12 @@ export class SessionContext {
   get restoreFailed(): boolean { return this.#restoreFailed !== undefined; }
   get routeUncertain(): boolean { return this.#routeUncertain !== undefined; }
 
-  #exclusive<T>(work: () => Promise<T> | T): Promise<T> {
+  #assertAttached(): void {
+    if (this.#detached) throw new LarvaError("LARVA_SESSION_BUSY", "The session context is detached.");
+  }
+
+  async #exclusive<T>(work: () => Promise<T> | T): Promise<T> {
+    this.#assertAttached();
     const next = this.#queue.then(async () => {
       this.#transition = true;
       try { return await work(); } finally { this.#transition = false; }
@@ -256,11 +303,11 @@ export class SessionContext {
     this.#restoreFailed = undefined;
     this.#routeUncertain = undefined;
     this.#startupWarning = undefined;
-    this.#request?.abort();
+    this.#request?.controller.abort();
   }
 
   #routeFor(persona: PersonaSpec, profile = this.#profile): NativeRoute {
-    if (profile === this.#profile && this.#profileError) throw this.#profileError;
+    if (profile.error) throw profile.error;
     return { model: resolveModelRoute(persona.model, profile.map), thinking: persona.thinking };
   }
 
@@ -348,7 +395,7 @@ export class SessionContext {
       const override = this.#child ? undefined : flagMode !== undefined
         ? (source === "tree" ? this.#modeOverride ?? flagMode : flagMode)
         : branch.map(entry => entryData(entry, MODE_OVERRIDE)?.mode).findLast(isSwitchMode);
-      this.#request?.abort();
+      this.#request?.controller.abort();
       this.#lease.beginUserTurn();
       if (source === "tree" && (this.#restoreFailed || this.#routeUncertain)) {
         this.#modeOverride = isSwitchMode(override) ? override : undefined;
@@ -362,7 +409,9 @@ export class SessionContext {
         const name = this.#child ? this.#options.env?.LARVA_PI_MODEL_MAP_PROFILE ?? "default" : "default";
         this.#profile = { name, generation: 0 };
         try { this.#profile.map = await this.#options.loadProfile(name); }
-        catch (error) { this.#profileError = error; }
+        catch (error) {
+          this.#profile.error = isLarvaError(error) ? error : new LarvaError("LARVA_INTERNAL_ERROR", toErrorEnvelope(error).error.message);
+        }
       }
       let persona: PersonaSpec | null = null;
       let warning: ErrorInfo | undefined;
@@ -374,7 +423,7 @@ export class SessionContext {
         const commit = () => {
           if (this.#child || explicit !== undefined || (commitIndex === -1 && persona)) this.#persistPersona(persona, "startup");
         };
-        if (!this.#child && this.#profileError) throw this.#profileError;
+        if (!this.#child && this.#profile.error) throw this.#profile.error;
         const before = this.#readRoute();
         const overrides = !this.#child && explicit === undefined && (!persona || commitIndex !== -1)
           ? userRouteOverrides(branch, this.#adapter.readHistory?.() ?? branch, commitIndex, persona, source === "startup" && !persona ? before : undefined) : {};
@@ -388,7 +437,7 @@ export class SessionContext {
       } catch (error) {
         const info = toErrorEnvelope(error).error;
         if (explicit !== undefined || this.#child) {
-          throw new LarvaError(error instanceof LarvaError ? error.code : "LARVA_INTERNAL_ERROR", info.message, undefined, 2);
+          throw new LarvaError(isLarvaError(error) ? error.code : "LARVA_INTERNAL_ERROR", info.message, undefined, 2);
         }
         warning = { code: info.code, message: "Could not activate the startup persona; using larva:none." };
         persona = null;
@@ -405,21 +454,45 @@ export class SessionContext {
     });
   }
 
-  /** Stop pending confirmation and drain route writes before Pi invalidates this adapter. */
+  /** Close transition admission, cancel confirmation, and drain accepted work before invalidating the adapter. */
   async detach(): Promise<void> {
-    this.#request?.abort();
-    await this.#exclusive(() => this.endContinuationTurn());
+    this.#detached = true;
+    const request = this.#request;
+    request?.controller.abort();
+    await Promise.all([this.#queue, request?.settled]);
+    this.#lease.takeContinuation();
+    this.endContinuationTurn();
   }
 
-  /** Rebind even when config admission fails; only a valid reload can restore autonomous switching. */
+  async exportReloadSnapshot(): Promise<SessionReloadSnapshot> {
+    await this.detach();
+    return structuredClone({
+      schema_version: 1,
+      activePersona: this.#persona,
+      config: this.#config,
+      flags: this.#options.flags,
+      modeOverride: this.#modeOverride,
+      lease: this.#lease.origin,
+      autonomousChain: this.#lease.autonomousChain,
+      profile: { ...this.#profile, error: snapshotError(this.#profile.error) },
+      startupWarning: this.#startupWarning,
+      restoreFailed: snapshotError(this.#restoreFailed),
+      routeUncertain: snapshotError(this.#routeUncertain),
+    } satisfies SessionReloadSnapshot);
+  }
+
+  #admitReloadConfig(config: LarvaConfig | undefined): void {
+    this.#reloadConfigInvalid = config === undefined;
+    if (config !== undefined) this.#config = structuredClone(config);
+  }
+
+  /** Rebind for the legacy caller; only admitted config can restore autonomous switching. */
   async reload(config: LarvaConfig | undefined, adapter = this.#adapter): Promise<void> {
-    await this.#exclusive(() => {
-      this.#request?.abort();
-      this.#adapter = adapter;
-      this.#reloadConfigInvalid = config === undefined;
-      if (config) this.#config = config;
-      this.#report("reload", { persona_id: this.#persona?.id ?? null, switch_mode: this.switchMode });
-    });
+    await this.detach();
+    this.#adapter = adapter;
+    this.#admitReloadConfig(config);
+    this.#detached = false;
+    this.#report("reload", { persona_id: this.#persona?.id ?? null, switch_mode: this.switchMode });
   }
 
   composeSystemPrompt(base: string): string {
@@ -429,7 +502,7 @@ export class SessionContext {
 
   /** Bind this handler to larva:resolve-system-prompt:v1; no prompt data in unavailable replies. */
   resolveSystemPrompt(request: unknown): void {
-    replyToSystemPrompt(request, this.#transition || !this.#config || this.#routeUncertain
+    replyToSystemPrompt(request, this.#detached || this.#transition || !this.#config || this.#routeUncertain
       ? undefined : base => this.composeSystemPrompt(base));
   }
 
@@ -440,19 +513,19 @@ export class SessionContext {
 
   async setMode(mode?: string): Promise<SwitchMode> {
     if (mode === undefined) return this.#inspectMode();
-    try {
-      return await this.#exclusive(() => {
+    return this.#exclusive(() => {
+      try {
         if (!isSwitchMode(mode) || (this.#child && mode !== "manual")) {
           throw new LarvaError("LARVA_BAD_INPUT", "Invalid switch mode for this session.");
         }
         this.#persistMode(mode, "slash-command");
-        this.#request?.abort();
+        this.#request?.controller.abort();
         return this.#inspectMode();
-      });
-    } catch (error) {
-      this.#report("larva-mode", toErrorEnvelope(error));
-      throw error;
-    }
+      } catch (error) {
+        this.#report("larva-mode", toErrorEnvelope(error));
+        throw error;
+      }
+    });
   }
 
   #inspectMode(): SwitchMode {
@@ -465,8 +538,8 @@ export class SessionContext {
     const check = () => {
       if (!canCommit()) throw new LarvaError("LARVA_SESSION_BUSY", "Wait for the active turn to finish before changing personas.");
     };
-    try {
-      await this.#exclusive(async () => {
+    await this.#exclusive(async () => {
+      try {
         check();
         const persona = id === null ? null : await this.#options.personas.get(id.trim());
         check();
@@ -476,11 +549,11 @@ export class SessionContext {
         this.#persona = persona;
         this.#preempt();
         this.#report("larva-persona", { persona_id: persona?.id ?? null });
-      });
-    } catch (error) {
-      this.#report("larva-persona", toErrorEnvelope(error));
-      throw error;
-    }
+      } catch (error) {
+        this.#report("larva-persona", toErrorEnvelope(error));
+        throw error;
+      }
+    });
   }
 
   /** Call only for a successfully committed explicit /model selection, never thinking or programmatic route events. */
@@ -506,10 +579,9 @@ export class SessionContext {
         if (!map && profile !== "default") throw new LarvaError("LARVA_MODEL_MAP_INVALID", "Named model-map profile does not exist.");
         const next = { name: profile, map, generation: this.#profile.generation + 1 };
         if (this.#persona) await this.#moveRoute(this.#routeFor(this.#persona, next), this.#readRoute());
+        if (this.#profile.error) this.#startupWarning = undefined;
         this.#profile = next;
         this.#config = config;
-        if (this.#profileError) this.#startupWarning = undefined;
-        this.#profileError = undefined;
       } catch (error) {
         return report({ status: this.#routeUncertain ? "route_uncertain" : "failed", ...current(), error: toErrorEnvelope(error).error });
       }
@@ -528,19 +600,21 @@ export class SessionContext {
   }
 
   async #switchPersona(input: PersonaSwitchToolInput, ctx: PersonaSwitchContext): Promise<PersonaSwitchOutcome> {
+    this.#assertAttached();
     const from = this.#persona?.id ?? null;
     const mode = this.switchMode;
     const audit = { source: "tool", mode, from_persona_id: from, to_persona_id: input.persona_id,
       reason: input.reason, continue_task: input.continue_task };
     let denial: "deny" | "timeout" | "dismissed" | "cancelled" | undefined;
     const controller = new AbortController();
+    const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
     try {
       this.#assertCanSwitch(from !== input.persona_id);
       assertNotCancelled(ctx.signal);
       if (this.#request || this.#transition) throw new LarvaError("LARVA_SESSION_BUSY", "Another persona transition is pending.");
       if (from === input.persona_id) return { ok: true, persona_id: from, persistent: !this.#lease.origin };
       const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
-      this.#request = controller;
+      this.#request = { controller, settled };
       const choice = mode === "confirm" ? await confirmSwitch(ctx, input, this.#config?.confirm_timeout_ms ?? 900_000, signal) : undefined;
       if (choice === "deny" || choice === "timeout" || choice === "dismissed" || choice === "cancelled") {
         denial = choice;
@@ -575,7 +649,10 @@ export class SessionContext {
     } catch (error) {
       this.#audit({ ...audit, status: denial ?? "failed", error_code: toErrorEnvelope(error).error.code });
       throw error;
-    } finally { if (this.#request === controller) this.#request = undefined; }
+    } finally {
+      if (this.#request?.controller === controller) this.#request = undefined;
+      settle();
+    }
   }
 
   async #restoreLease(): Promise<TurnSettlement> {
@@ -610,7 +687,7 @@ export class SessionContext {
   /** Dispatch an immediate continuation, or restore the lease at agent settlement. */
   async settleTurn({ allowContinuation = true } = {}): Promise<TurnSettlement> {
     return this.#exclusive(() => {
-      this.#request?.abort();
+      this.#request?.controller.abort();
       const pending = this.#lease.takeContinuation();
       const continuation = allowContinuation && !this.#routeUncertain ? pending : null;
       this.#continuation = continuation ? {
@@ -623,7 +700,7 @@ export class SessionContext {
   /** Do not call for a Larva-generated continuation: its chain count and lease carry forward. */
   async beginUserTurn(): Promise<TurnSettlement> {
     return this.#exclusive(() => {
-      this.#request?.abort();
+      this.#request?.controller.abort();
       this.#lease.beginUserTurn();
       this.endContinuationTurn();
       return this.#restoreLease();

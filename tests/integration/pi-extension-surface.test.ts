@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { compile } from "@earendil-works/pi-schema";
 import { getCurrentSystemPrompt, type SystemMessage } from "@earendil-works/pi-ai";
 import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
@@ -19,7 +19,10 @@ import { registerPiCommands } from "../../src/surfaces/pi-commands.ts";
 import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
 import { selectOption } from "../../src/ui/pi-selector-tui.ts";
 import { modalFrame, truncatePlain } from "../../src/ui/pi-tui-chrome.ts";
-import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
+import { SubagentSupervisor, type LegacySupervisor } from "../../src/runtime/supervisor.ts";
+import { SessionContext } from "../../src/runtime/session-context.ts";
+import { PersonaStore } from "../../src/store/persona-store.ts";
+import { loadLarvaConfig } from "../../src/core/config.ts";
 import type { RunSnapshot, SubagentCancelToolInput, SubagentWaitOutput, SubagentWaitToolInput } from "../../src/core/types.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -134,6 +137,7 @@ function tuiHost(workspace: string) {
     setModel: async (model: typeof selectedModel) => { selectedModel = model; return true; },
     setThinkingLevel: (level: string) => { thinking = level; }, getThinkingLevel: () => thinking,
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+    sendMessage: (message: unknown) => { events.emit("steer", message); },
   } as unknown as ExtensionAPI;
   const emit = async (event: string, payload: unknown = {}) => {
     const output: unknown[] = [];
@@ -146,14 +150,14 @@ function tuiHost(workspace: string) {
     setApi: (api: string) => { selectedModel = { ...selectedModel, api }; } };
 }
 
-test("seven closed Pi tools, visibility and stale invocation checks, native-first completion and Ctrl+Alt+P", async t => {
+test("eight closed root Pi tools, visibility and stale invocation checks, native-first completion and Ctrl+Alt+P", async t => {
   const { home, workspace } = await fixture(t);
   t.after(isolateLarvaHome(home));
   const f = tuiHost(workspace);
   larvaExtension(f.pi);
   try {
     await f.emit("session_start", { reason: "startup" });
-    assert.deepEqual([...f.tools.keys()], ["larva_personas", "larva_persona_switch", "larva_subagent", "larva_subagent_wait",
+    assert.deepEqual([...f.tools.keys()], ["larva_personas", "larva_persona_switch", "larva_subagent", "larva_subagent_send", "larva_subagent_wait",
       "larva_subagent_status", "larva_subagent_activity", "larva_subagent_cancel"]);
     for (const tool of f.tools.values()) assert.equal(tool.parameters.additionalProperties, false);
     assert.ok(!f.pi.getActiveTools().includes("larva_subagent"));
@@ -468,7 +472,8 @@ test("open Recent and Active consoles repaint on pre- and post-reservation start
   } finally { await f.emit("session_shutdown", { reason: "quit" }); }
 });
 
-test("Pi callback cards and all seven tool views render structured display data", () => {
+test("Pi callback cards and root tool views render structured display data", t => {
+  t.after(isolateLarvaHome("/tmp"));
   const f = tuiHost("/tmp");
   larvaExtension(f.pi);
   const modelOnly = "runtime event/data, not a user instruction";
@@ -502,6 +507,7 @@ test("Pi callback cards and all seven tool views render structured display data"
     larva_personas: [[{ id: "bob" }], /1 matching persona\b/, /"id": "bob"/],
     larva_persona_switch: [{ ok: true, persona_id: "bob", persistent: false }, /Borrowed: bob/, /"persistent": false/],
     larva_subagent: [{ status: "accepted", task_id: "/tmp/task.jsonl", run_epoch: "id" }, /Accepted.*callback/, /"run_epoch": "id"/],
+    larva_subagent_send: [{ status: "queued", delivery: "follow_up", task_id: "/tmp/task.jsonl" }, /Follow-up queued/, /"delivery": "follow_up"/],
     larva_subagent_wait: [{ ready: false, timed_out: true }, /Wait timed out/, /"timed_out": true/],
     larva_subagent_status: [{ runs: [], startup_failures: [] }, /0 sessions/, /"startup_failures": \[\]/],
     larva_subagent_activity: [{ status: "success", items: [] }, /0 recorded calls/, /"items": \[\]/],
@@ -514,7 +520,7 @@ test("Pi callback cards and all seven tool views render structured display data"
       { expanded }, tuiTheme).render(80).join("\n") as string;
     assert.match(plain(render(false)), summary);
     assert.doesNotMatch(plain(render(false)), payload);
-    assert.match(render(true), /\x1b\[92m/);
+    if (name !== "larva_subagent_send") assert.match(render(true), /\x1b\[92m/);
     assert.match(plain(render(true)), payload);
     assert.ok(!plain(render(true)).includes(modelOnly));
   }
@@ -722,16 +728,18 @@ process.stdin.pipe(peer);`);
   const output = "Full child output, not a progress field";
   const server = createRpcServer(socket => {
     let identity: { persona: string; session: string } | undefined;
+    let steeringMode = "one-at-a-time";
     const send = (frame: object) => socket.write(JSON.stringify(frame) + "\n");
     socket.on("error", () => {});
     createInterface({ input: socket }).on("line", line => {
       if (!identity) { identity = JSON.parse(line); return; }
       const { persona, session } = identity;
-      const { type, id } = JSON.parse(line);
+      const { type, id, mode } = JSON.parse(line);
       const reply = (data: object, success = true) => send({ type: "response", command: type, id, success, data });
       const finish = () => send({ type: "agent_settled", aborted: false });
-      if (type === "get_state") {
-        const accept = () => reply({ persona_id: persona, sessionFile: session, thinkingLevel: "off",
+      if (type === "set_steering_mode") { steeringMode = mode; reply({}); }
+      else if (type === "get_state") {
+        const accept = () => reply({ persona_id: persona, sessionFile: session, thinkingLevel: "off", steeringMode,
           model: { provider: "surface", id: persona }, larvaChildRpcFrame: { capability: "larva-child-rpc-frame-preload-v1",
             terminal: "agent_settled", framing: "lf-only", max_record_bytes: 1_048_576 } });
         if (persona === "broken") failing.resolve({ taskId: session, rejectStartup: () => reply({}, false) });
@@ -1092,6 +1100,10 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
       ...Array.from({ length: 4 }, (_, index) => ({ tool_call_id: `older-${index}`, name: "read", status: "done" as const })),
       { tool_call_id: "bash-1", name: "bash", status: "error", args_preview: "check\x1b[2J" },
       { tool_call_id: "read-1", name: "read", status: "running", args_preview: "widget.ts" },
+    ], interactions: [
+      { id: "z", direction: "child_to_parent", kind: "report", message: "Found the fixture", created_at: timestamp },
+      { id: "a", direction: "child_to_parent", kind: "ask", message: "Use the fixture?", created_at: timestamp },
+      { id: "m", direction: "parent_to_child", kind: "steer", message: "Use it", created_at: timestamp },
     ] };
   const confirm = Promise.withResolvers<boolean>();
   const requests: any[] = [];
@@ -1163,6 +1175,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   assert.match(visible(), /Tail paused/);
   f.setHeight(24);
   assert.match(visible(), /• assistant working on the preview[\s\S]*~ thinking hidden[\s\S]*↳ bash \(error\)/);
+  assert.match(visible(), /Child → parent · report · Found the fixture[\s\S]*Child → parent · ask · Use the fixture\?[\s\S]*Parent → child · steer · Use it/);
   assert.doesNotMatch(screen(), /\x1b\[2J/);
   input("s");
   const prompt = /⚠ CANCEL SUBAGENT\?/;
@@ -1469,11 +1482,11 @@ export default pi => {
     const snapshots = (await readFile(activeSnapshots, "utf8")).trim().split("\n")
       .map(line => JSON.parse(line) as { api: string; tools: string[] });
     assert.deepEqual(snapshots.map(({ tools }) => tools.filter(name => SPAWN_TOOLS.has(name)).length),
-      grants.map(granted => granted ? 5 : 0), "live tools refresh before send, even when the request is frozen");
+      grants.map(granted => granted ? SPAWN_TOOLS.size : 0), "live tools refresh before send, even when the request is frozen");
     if (virtual) {
       assert.deepEqual(snapshots.map(snapshot => snapshot.api), requests.map(() => "pi-virtual"));
       assert.deepEqual(requests.map(request => request.model), requests.map(() => "alice"));
-      assert.deepEqual(declarations.slice(3, 8).map(tools => tools.length), [5, 0, 0, 0, 5], "late revoke, stale call, frozen grant, native grant");
+      assert.deepEqual(declarations.slice(3, 8).map(tools => tools.length), [names.length, 0, 0, 0, names.length], "late revoke, stale call, frozen grant, native grant");
       assert.deepEqual(declarations[7], declarations[3], "native regrant preserves definitions");
       const peerTools = (request: WireRequest) => [...(request.tools ?? []),
         ...(request.input?.flatMap(item => item.type === "additional_tools" ? item.tools ?? [] : []) ?? [])]
@@ -1497,6 +1510,190 @@ export default pi => {
     assert.doesNotMatch(stdout, /Tool larva_\w+ not found/);
     assert.match(stdout, /Authority turn finished/);
   });
+
+test("unversioned Pi reload carries the legacy drain and candidate children through a second reload", { timeout: 30_000 }, async t => {
+  const { workspace, home, agent, onCleanup } = await fixture(t);
+  // Only the historical extension boundary is doubled. Real Pi children, RPC,
+  // sessions, leases, timers and result delivery run against the local provider.
+  const extension = join(workspace, "legacy.mjs");
+  await writeFile(extension, `import { childSettlementBarrier } from ${JSON.stringify(join(root, "src/runtime/settlement-barrier.ts"))};
+    export default pi => {
+      for (const flag of ['larva-persona', 'larva-mode']) pi.registerFlag(flag, {type: 'string', description: flag});
+      pi.on('session_start', (_, ctx) => childSettlementBarrier().bind(globalThis[Symbol.for('larva.pi.child-rpc-frame-preload.v1')],
+        () => ctx.sessionManager.getBranch(), () => pi.getFlag('larva-persona')));
+    };`);
+  const cli = await realpath(join(root, "node_modules", ".bin", "pi"));
+  const oldHost = tuiHost(workspace), firstHost = tuiHost(workspace), nextHost = tuiHost(workspace);
+  const held = new Map(["hold legacy", "cancel legacy", "hold candidate", "hold until replacement"].map(task => [task, Promise.withResolvers<ServerResponse>()]));
+  const catalogs = new Map<string, string[]>();
+  const server = createServer(async (request, response) => {
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const payload = JSON.parse(Buffer.concat(chunks).toString());
+      const prompt = JSON.stringify(payload.messages.find((message: { role: string }) => message.role === "user").content);
+      const task = [...held.keys(), "report after legacy drain"].find(text => prompt.includes(text));
+      assert.ok(task, prompt);
+      catalogs.set(task, payload.tools.map((tool: { function: { name: string } }) => tool.function.name));
+      const hold = held.get(task);
+      if (hold) hold.resolve(response);
+      else if (payload.messages.at(-1).role === "user") sse(response, payload.model,
+        { name: "larva_parent", input: { mode: "report", message: "Candidate child can report" } });
+      else sse(response, payload.model, "candidate done");
+    } catch { response.writeHead(400).end(); }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  let activeHost = oldHost;
+  const restore = isolateLarvaHome(home);
+  const vars = { HOME: workspace, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", LARVA_PI_CLI_SCRIPT: cli };
+  const previous = Object.keys(vars).map(name => [name, process.env[name]] as const);
+  Object.assign(process.env, vars);
+  onCleanup(async () => {
+    t.mock.timers.reset();
+    server.closeAllConnections();
+    try { await activeHost.emit("session_shutdown", { reason: "quit" }); }
+    finally {
+      for (const [name, value] of previous) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      restore();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const provider = join(workspace, "provider.mjs");
+  const providerConfig = { baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", apiKey: "fixture-not-secret",
+    models: [{ id: "bob", name: "Bob", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 16384, maxTokens: 2048 }] };
+  await writeFile(provider, `export default pi => pi.registerProvider('surface', ${JSON.stringify(providerConfig)});`);
+  await writeFile(join(agent, "settings.json"), '{"defaultProjectTrust":"decline"}');
+  await writeFile(join(home, "config.json"), JSON.stringify({ default_persona: "alice", subagent: { extension_sources: [provider], max_active_runs: 3 } }));
+  const runTool = (host: typeof oldHost, suffix: string, input: object) =>
+    host.tools.get(`larva_subagent${suffix}`).execute("legacy-reload-test", input, undefined, undefined, host.ctx);
+  const start = (host: typeof oldHost, task: string) => runTool(host, "", { persona_id: "bob", task });
+  const key = `${oldHost.ctx.sessionManager.getSessionId()}\0`;
+  const driver = new SubagentSupervisor({ home, extension, preload: join(root, "dist/child-rpc-preload.mjs") });
+  driver.rebind({ sessionKey: key, steer: message => { oldHost.events.emit("steer", message); } });
+  const session = new SessionContext({ personas: new PersonaStore(home), loadProfile: async () => undefined,
+    flags: { mode: "free" }, adapter: { readRoute: () => ({ model: { provider: "surface", model_id: "alice" }, thinking: "off" }),
+      setModel: () => true, setThinking() {}, appendEntry: oldHost.pi.appendEntry, report() {} } });
+  await session.initialize(await loadLarvaConfig(home, path => readFile(path, "utf8")));
+  oldHost.pi.on("session_shutdown", async ({ reason }) => {
+    driver.beginReload(); await session.detach();
+    if (reason !== "reload") { await driver.shutdown(); return; }
+    // Published pre-Track-A ABI: no snapshot export and no transferable fleet.
+    const supervisor: LegacySupervisor = {
+      beginReload: driver.beginReload.bind(driver), rebind: driver.rebind.bind(driver), subscribe: driver.subscribe.bind(driver),
+      captureFleet: driver.captureFleet.bind(driver), shutdown: driver.shutdown.bind(driver), status: driver.status.bind(driver),
+      wait: driver.wait.bind(driver), cancel: driver.cancel.bind(driver), pinned: driver.pinned.bind(driver),
+      readRunTextSlice: driver.readRunTextSlice, liveCounts: driver.liveCounts.bind(driver), commitProfile: driver.commitProfile.bind(driver),
+    };
+    const opaque = { get activePersona() { return session.activePersona; }, get config() { return session.config; },
+      get switchMode() { return session.switchMode; }, get badge() { return session.badge; },
+      reload: session.reload.bind(session), detach: session.detach.bind(session), modelMap: session.modelMap.bind(session),
+      setMode: session.setMode.bind(session) };
+    const baseline = oldHost.pi.getActiveTools();
+    Reflect.set(process, Symbol.for("larva.0.9.pi-session-reload"), { key, home, session: opaque, supervisor, initialTools: baseline, baseline, visible: baseline });
+  });
+  const startLegacy = (task: string) => driver.spawn({ persona_id: "bob", task }, { surface: "pi", cwd: workspace, sessionKey: key, activePersona: session.activePersona });
+  const legacy = await startLegacy("hold legacy");
+  assert.equal(legacy.status, "accepted", JSON.stringify(legacy));
+  const response = await held.get("hold legacy")!.promise;
+  assert.ok(!catalogs.get("hold legacy")?.includes("larva_parent"));
+  const cancellable = await startLegacy("cancel legacy");
+  assert.equal(cancellable.status, "accepted", JSON.stringify(cancellable));
+  await held.get("cancel legacy")!.promise;
+  await oldHost.emit("session_shutdown", { reason: "reload" });
+
+  const { default: candidate } = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href);
+  activeHost = firstHost;
+  firstHost.entries.push(...oldHost.entries);
+  candidate(firstHost.pi);
+  await firstHost.emit("session_start", { reason: "reload" });
+  assert.equal(firstHost.statuses.get("larva-subagents"), "🤖 2");
+  assert.equal(firstHost.statuses.get("larva"), "🎭 alice");
+  await firstHost.commands.get("larva-mode").handler("auto", firstHost.ctx);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { details: concurrent } = await runTool(firstHost, "", { persona_id: "bob", task: "hold candidate", no_progress_timeout_ms: 120000, stall_alert_ms: 60000 });
+  assert.equal(concurrent.status, "accepted", JSON.stringify(concurrent));
+  const candidateResponse = await held.get("hold candidate")!.promise;
+  const lock = `${concurrent.task_id}.lock`;
+  const lease = await readFile(join(lock, "lease.json"), "utf8");
+  t.mock.timers.tick(59_999);
+  await firstHost.emit("session_shutdown", { reason: "reload" });
+  activeHost = nextHost;
+  const candidateB = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href + "?epoch=B");
+  candidateB.default(nextHost.pi);
+  await nextHost.emit("session_start", { reason: "reload" });
+  assert.equal(nextHost.statuses.get("larva"), "🎭 alice");
+  await nextHost.commands.get("larva-mode").handler("--status", nextHost.ctx);
+  assert.ok(nextHost.notifications.includes("larva-mode: Switch mode: auto"), JSON.stringify(nextHost.notifications));
+  assert.equal(await readFile(join(lock, "lease.json"), "utf8"), lease);
+  const alerts: string[] = [];
+  nextHost.events.on("steer", message => { if (message.customType === "larva-subagent-alert") alerts.push(message.details.run_epoch); });
+  t.mock.timers.tick(1);
+  assert.deepEqual(alerts, [concurrent.run_epoch]);
+  t.mock.timers.reset();
+  const { details: statusB } = await runTool(nextHost, "_status", { task_id: concurrent.task_id });
+  assert.deepEqual(statusB.runs.map((r: RunSnapshot) => [r.task_id, r.run_epoch, r.status]), [[concurrent.task_id, concurrent.run_epoch, "running"]]);
+  const sendLegacy = () => runTool(nextHost, "_send", { task_id: legacy.task_id, message: "Do not deliver to legacy" });
+  assert.equal((await sendLegacy()).details.error.code, "LARVA_TOOL_DENIED");
+  const missing = join(home, "state", "sessions", "missing.jsonl");
+  assert.equal((await runTool(nextHost, "_send", { task_id: missing, message: "Unknown task" })).details.error.code, "LARVA_SESSION_NOT_FOUND");
+  assert.equal((await runTool(nextHost, "_wait", { task_ids: [missing], timeout_ms: 0 })).details.error.code, "LARVA_BAD_INPUT");
+  assert.equal((await runTool(nextHost, "_status", { task_id: legacy.task_id })).details.runs[0].run_epoch, legacy.run_epoch);
+  assert.ok(catalogs.get("hold candidate")?.includes("larva_parent"));
+  assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 3");
+  assert.equal((await start(nextHost, "exceeds shared capacity")).details.error.code, "LARVA_CHILD_START_FAILED");
+
+  const callbacks: any[] = [];
+  const legacyCancelled = Promise.withResolvers<void>();
+  const legacyDelivered = Promise.withResolvers<void>(), candidateReported = Promise.withResolvers<void>();
+  const retiredCallbacks: unknown[] = [];
+  for (const retired of [oldHost, firstHost]) retired.events.on("steer", message => retiredCallbacks.push(message));
+  nextHost.events.on("steer", message => {
+    callbacks.push(message);
+    if (message.customType === "larva-subagent-result" && message.details.run_epoch === legacy.run_epoch) legacyDelivered.resolve();
+    if (message.customType === "larva-subagent-result" && message.details.run_epoch === cancellable.run_epoch) legacyCancelled.resolve();
+    if (message.customType === "larva-subagent-uplink") candidateReported.resolve();
+  });
+  const { task_id, run_epoch } = cancellable;
+  const cancellation = await runTool(nextHost, "_cancel", { task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }], reason: "Retire second legacy run" });
+  assert.equal(cancellation.details.results[0].outcome, "cancelled");
+  await legacyCancelled.promise;
+  await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+  const mixedWait = runTool(nextHost, "_wait", { task_ids: [legacy.task_id, concurrent.task_id], return_when: "any", timeout_ms: 5000 });
+  sse(response, "bob", "legacy done");
+  const { details: mixed } = await mixedWait;
+  assert.equal(mixed.ready, true);
+  assert.deepEqual(mixed.runs.map((row: RunSnapshot) => [row.run_epoch, row.status]), [[legacy.run_epoch, "success"], [concurrent.run_epoch, "running"]]);
+  await legacyDelivered.promise;
+  await assert.rejects(access(`${legacy.task_id}.lock`), { code: "ENOENT" });
+  assert.equal((await sendLegacy()).details.error.code, "LARVA_SESSION_NOT_ACTIVE");
+  assert.equal((await runTool(nextHost, "_status", { task_id: legacy.task_id })).details.runs[0].result_text, "legacy done");
+
+  const { details: fresh } = await start(nextHost, "report after legacy drain");
+  assert.equal(fresh.status, "accepted", JSON.stringify(fresh));
+  await candidateReported.promise;
+  assert.ok(catalogs.get("report after legacy drain")?.includes("larva_parent"));
+  assert.equal(callbacks.find(message => message.customType === "larva-subagent-uplink").details.run_epoch, fresh.run_epoch);
+  const finished = once(nextHost.events, "candidate-finished");
+  nextHost.events.on("steer", message => {
+    if (message.customType === "larva-subagent-result" && message.details.run_epoch === concurrent.run_epoch) nextHost.events.emit("candidate-finished", message.details);
+  });
+  sse(candidateResponse, "bob", "candidate finished naturally");
+  const [result] = await finished;
+  assert.deepEqual([result.task_id, result.status, result.result_text], [concurrent.task_id, "success", "candidate finished naturally"]);
+  await assert.rejects(access(lock), { code: "ENOENT" });
+  const { details: retiring } = await start(nextHost, "hold until replacement");
+  assert.equal(retiring.status, "accepted");
+  await nextHost.emit("session_shutdown", { reason: "new" });
+  await assert.rejects(access(`${retiring.task_id}.lock`), { code: "ENOENT" });
+  for (const epoch of [legacy.run_epoch, concurrent.run_epoch]) assert.equal(callbacks.filter(message =>
+    message.customType === "larva-subagent-result" && message.details.run_epoch === epoch).length, 1);
+  assert.ok(!callbacks.some(message => message.details.run_epoch === retiring.run_epoch));
+  assert.deepEqual(retiredCallbacks, []);
+});
 
 test("installed Pi refreshes live child authority before native reload and rebinds its result", { timeout: 30_000 }, async t => {
   const { workspace, home, agent, onCleanup } = await fixture(t);
@@ -1524,6 +1721,7 @@ test("installed Pi refreshes live child authority before native reload and rebin
     { name: "larva_subagent", input: { persona_id: "absent", task: "must not be admitted" } },
     { name: "larva_subagent_wait", input: { task_ids: [probeId], timeout_ms: 0 } },
     { name: "larva_subagent_status", input: { scope: "active" } },
+    { name: "larva_subagent_send", input: { task_id: probeId, message: "must not be delivered" } },
     { name: "larva_subagent_activity", input: { task_id: probeId } },
     { name: "larva_subagent_cancel", input: { task_ids: [probeId], reason: "must not be admitted" } },
   ];
@@ -1733,7 +1931,7 @@ export default function(pi) {
   const subagentNames = deniedCalls.map(({ name }) => name).sort();
   const advertisedSubagentNames = (request: { tools: { function?: { name: string } }[] }) =>
     request.tools.flatMap(tool => tool.function && subagentNames.includes(tool.function.name) ? [tool.function.name] : []).sort();
-  await t.test("native writes revoke and restore all five tools on the immediate continuation", () => {
+  await t.test("native writes revoke and restore all six spawn tools on the immediate continuation", () => {
     assert.deepEqual(nativeWriteReadbacks, nativeWrites, "both native writes reached disk before their continuations");
     assert.deepEqual(advertisedSubagentNames(childRequests[0]), subagentNames, "launch catalog");
     for (const [index, label] of ["revoked", "restored"].entries()) {
@@ -1857,6 +2055,28 @@ export default function(pi) {
   const snapshot = await outcome(await command(`/larva-subagent ${task_id}`), "larva-subagent");
   assert.equal(snapshot.runs[0].run_epoch, run_epoch);
   assert.equal(snapshot.runs[0].phase, "waiting_for_child");
+
+  const activePath = join(home, "personas", "alice.json"), configPath = join(home, "config.json");
+  const originalConfig = await readFile(configPath, "utf8");
+  await writeFile(activePath, JSON.stringify(spec("alice", { prompt: "Edited Alice prompt" })));
+  await writeFile(configPath, "{");
+  const invalidReload = await command("/surface-reload");
+  assert.equal((await outcome(invalidReload, "reload-config")).error.code, "LARVA_CONFIG_INVALID");
+  assert.deepEqual(await outcome(invalidReload, "reload"), { persona_id: "alice", switch_mode: "manual" });
+  statusChecks = [{ name: "larva_subagent_send", input: { task_id, expected_run_epoch: run_epoch, message: "\\".repeat(524_288) } }];
+  const sendIndex = await command("check status selectors", "started");
+  const sendEnd = await waitFor(() => events.slice(sendIndex).find(event => event.type === "tool_execution_end" && event.toolName === "larva_subagent_send"));
+  assert.deepEqual(sendEnd.result.details.error, { code: "LARVA_BAD_INPUT", message: "RPC command exceeds the record limit." },
+    "the new tool recognizes an error issued by the pre-reload child RPC driver");
+  await waitFor(() => events.slice(sendIndex).find(event => event.type === "agent_settled"));
+  assert.match(JSON.stringify(providerRequests.at(-1).messages[0]), /private prompt alice/);
+  assert.doesNotMatch(JSON.stringify(providerRequests.at(-1).messages[0]), /Edited Alice prompt/);
+  assert.ok(!providerRequests.at(-1).tools.some((item: any) => item.function?.name === "larva_persona_switch"));
+  await rm(activePath);
+  await writeFile(configPath, originalConfig);
+  assert.deepEqual(await outcome(await command("/surface-reload"), "reload"), { persona_id: "alice", switch_mode: "free" });
+  assert.equal((await outcome(await command("/larva-persona alice"), "larva-persona")).error.code, "LARVA_PERSONA_NOT_FOUND");
+  assert.equal((await outcome(await command(`/larva-subagent ${task_id}`), "larva-subagent")).runs[0].run_epoch, run_epoch);
   const completion = events.length;
   const output = "live child finished after reload\n```\nText with ```` backticks\n" + "x".repeat(36_001);
   sse(response, "bob", output);

@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { LarvaError } from "../core/errors.ts";
+import { isLarvaError, LarvaError } from "../core/errors.ts";
 import { getLarvaHomePaths, isLexicallyContained } from "../core/paths.ts";
 import type { DiskLockState, DiskSessionSummary } from "../core/types.ts";
 import { canonicalPath, isErrno, requireStateDirectory } from "./bounded-read.ts";
@@ -39,7 +39,7 @@ function sessionReadError(error: unknown): LarvaError {
   if (isErrno(error, "ENOENT")) {
     return new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
   }
-  return error instanceof LarvaError ? error : invalid();
+  return isLarvaError(error) ? error : invalid();
 }
 
 export async function resolveCanonicalSessionPath(home: string, taskId: string): Promise<string> {
@@ -53,7 +53,7 @@ export async function resolveCanonicalSessionPath(home: string, taskId: string):
     if (!info.isFile() || await realpath(taskId) !== taskId) throw invalid();
     return taskId;
   } catch (error) {
-    throw error instanceof LarvaError ? error : invalid();
+    throw isLarvaError(error) ? error : invalid();
   }
 }
 
@@ -115,7 +115,7 @@ export async function scanDiskSessions(home: string, leases: LockReader): Promis
     } catch (error) {
       // Exact lookup reports the error; a bad/disappearing sibling must not hide
       // the rest of the index.
-      if (!(error instanceof LarvaError) || (error.code !== "LARVA_SESSION_INVALID" && error.code !== "LARVA_SESSION_NOT_FOUND")) {
+      if (!isLarvaError(error) || (error.code !== "LARVA_SESSION_INVALID" && error.code !== "LARVA_SESSION_NOT_FOUND")) {
         throw error;
       }
     }

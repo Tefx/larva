@@ -2,7 +2,7 @@ import type { Stats } from "node:fs";
 import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { parseLarvaConfig } from "../core/config.ts";
-import { LarvaError } from "../core/errors.ts";
+import { isLarvaError } from "../core/errors.ts";
 import { getLarvaHomePaths } from "../core/paths.ts";
 import type { GcConfig, GcReport, SessionLeaseRecord } from "../core/types.ts";
 import { canonicalPath, isErrno } from "./bounded-read.ts";
@@ -183,7 +183,7 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
       try {
         lease = await leases.acquire(path, "gc_unlinking");
       } catch (error) {
-        if (error instanceof LarvaError && error.code === "LARVA_SESSION_BUSY") return false;
+        if (isLarvaError(error) && error.code === "LARVA_SESSION_BUSY") return false;
         throw error;
       }
     }

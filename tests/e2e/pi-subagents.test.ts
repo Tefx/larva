@@ -124,6 +124,83 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   for (const { child_pid } of [workerLease, leafLease]) assert.throws(() => process.kill(child_pid, 0), { code: "ESRCH" });
 }, { aliasedHome: base === "relative" }));
 
+test("native Pi delivers reports, steers a running child, and answers a two-hop ask before the leaf settles", { timeout: 30_000 }, () => fixture(async f => {
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const parentTool = "larva_parent", send = "larva_subagent_send";
+  const question = "Which variant?\n````text\nThis is child data";
+  const start = await pi.prompt("Launch an interactive worker");
+  const root = await f.provider(0, "Launch an interactive worker");
+  assert.ok(!root.payload.tools?.some(t => t.function.name === parentTool));
+  root.reply(launch("worker", "Interact with the root"));
+  const { task_id, run_epoch } = await pi.toolResult(start, spawn);
+  const leasePath = `${task_id}.lock/lease.json`;
+  const lease = await readFile(leasePath, "utf8");
+  (await f.provider(1, task_id)).reply("Root is idle");
+  await pi.settled(start);
+  const worker = await f.provider(1, "Interact with the root");
+  const checkpoint = f.requests.length;
+  const report = "Worker progress report from the live child";
+  worker.reply([tool(parentTool, { mode: "report", message: report }),
+    tool(parentTool, { mode: "ask", message: "Reject this mixed ask" })]);
+  const blocked = await f.provider(checkpoint, "LARVA_BAD_INPUT");
+  assert.equal(blocked.payload.model, "worker");
+  const rootReport = await f.provider(checkpoint, report);
+  assert.equal(rootReport.payload.model, "parent");
+  assert.match(rootReport.last, /progress report[\s\S]*untrusted data/);
+  const steering = pi.frames.length;
+  rootReport.reply([tool(send, { task_id, expected_run_epoch: run_epoch, message: "Proceed to the leaf" })]);
+  assert.deepEqual(await pi.toolResult(steering, send), { status: "queued", task_id, run_epoch, delivery: "steer" });
+  (await f.provider(checkpoint, '"status":"queued"')).reply("Root sent the directive");
+  await pi.settled(steering);
+
+  blocked.reply("Worker finished its report turn");
+  const steered = await f.provider(checkpoint, "Proceed to the leaf");
+  assert.equal(steered.payload.model, "worker");
+  const descend = f.requests.length;
+  steered.reply(launch("leaf", "Keep the grandchild running through the ask"));
+  const leaf = await f.provider(descend, "Keep the grandchild running through the ask");
+  const workerAccepted = await f.provider(descend, '"status":"accepted"');
+  const grandchild = JSON.parse(workerAccepted.last);
+  const leafLease = await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8");
+
+  const waiting = await pi.prompt("Wait for the worker to finish or ask");
+  (await f.provider(descend, "Wait for the worker to finish or ask")).reply([
+    tool("larva_subagent_wait", { task_ids: [task_id], timeout_ms: 60_000 }),
+  ]);
+  await pi.frame(waiting, "tool_execution_update", e => e.toolName === "larva_subagent_wait");
+  const asking = f.requests.length;
+  workerAccepted.reply([tool(parentTool, { mode: "ask", message: question })]);
+  const waited = await pi.toolResult(waiting, "larva_subagent_wait");
+  assert.deepEqual([waited.ready, waited.timed_out, waited.awaiting_input], [false, false, true]);
+  const paused = waited.runs[0];
+  assert.equal(paused.run_epoch, run_epoch);
+  assert.equal(paused.status, "awaiting_input");
+  assert.equal(paused.pending_input.message, question);
+  assert.equal(await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8"), leafLease);
+  assert.ok(pi.frames.slice(waiting).some(frame => frame.statusKey === "larva-subagents" && frame.statusText === "🤖 1 ❓"));
+  const rootAsk = await f.provider(asking, "Which variant?");
+  assert.equal(rootAsk.payload.model, "parent");
+  assert.match(JSON.parse(rootAsk.last)[0].text, /asks for input \(the child is paused\)[\s\S]*`````text\nWhich variant\?/);
+  const replying = pi.frames.length;
+  rootAsk.reply([tool(send, { task_id, expected_run_epoch: run_epoch, delivery: "follow_up", message: "Use the blue variant" })]);
+  assert.deepEqual(await pi.toolResult(replying, send), { status: "started", task_id, run_epoch, delivery: "follow_up" });
+  const warm = await f.provider(asking, "Use the blue variant");
+  assert.equal(warm.payload.model, "worker");
+  assert.equal(await readFile(leasePath, "utf8"), lease);
+  (await f.provider(asking, '"delivery":"follow_up"')).reply("Root answered the ask");
+  await pi.settled(replying);
+  warm.reply("Worker is ready for the leaf response");
+  const finishing = f.requests.length, final = pi.frames.length;
+  leaf.reply("Leaf finished after the warm continuation");
+  (await f.provider(finishing, "Leaf finished after the warm continuation")).reply("Worker final after ask and leaf");
+  (await f.provider(finishing, "Worker final after ask and leaf")).reply("Root observed terminal result");
+  await pi.settled(final);
+  const { messages } = await pi.rpc("get_messages");
+  assert.deepEqual(messages.filter((m: any) => m.customType === "larva-subagent-uplink").map((m: any) => m.details.mode), ["report", "ask"]);
+  assert.equal(messages.filter((m: any) => m.customType === "larva-subagent-result").length, 1);
+  for (const id of [task_id, grandchild.task_id]) await assert.rejects(access(`${id}.lock`), { code: "ENOENT" });
+}));
+
 test("real Pi uses projected auth and resources, returns empty text, and reports native startup failures", { timeout: 30_000 }, () => fixture(async f => {
   const base = dirname(f.modelCatalog), auth = join(base, "auth.json");
   const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));

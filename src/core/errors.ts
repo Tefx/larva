@@ -1,3 +1,5 @@
+import { types } from "node:util";
+
 export const ALL_LARVA_ERROR_CODES = [
   "LARVA_BAD_INPUT",
   "LARVA_CONFIG_INVALID",
@@ -17,6 +19,7 @@ export const ALL_LARVA_ERROR_CODES = [
   "LARVA_CWD_REQUIRED",
   "LARVA_SESSION_INVALID",
   "LARVA_SESSION_NOT_FOUND",
+  "LARVA_SESSION_NOT_ACTIVE",
   "LARVA_SESSION_BUSY",
   "LARVA_CHILD_START_FAILED",
   "LARVA_CHILD_PROTOCOL_FAILED",
@@ -27,6 +30,10 @@ export const ALL_LARVA_ERROR_CODES = [
 ] as const;
 
 export type LarvaErrorCode = (typeof ALL_LARVA_ERROR_CODES)[number];
+
+// A private key shared across reload epochs. Bind the own brand to the issued
+// instance so copying its properties does not transfer issuance.
+const larvaErrorBrand = Symbol.for("pi-larva.LarvaError.issued.v1");
 
 export class LarvaError extends Error {
   readonly code: LarvaErrorCode;
@@ -39,7 +46,20 @@ export class LarvaError extends Error {
     this.code = code;
     this.details = details;
     this.exitCode = exitCode ?? (code === "LARVA_CLI_USAGE" ? 2 : 1);
+    Object.defineProperty(this, larvaErrorBrand, { value: this });
   }
+
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== LarvaError) return Function.prototype[Symbol.hasInstance].call(this, value);
+    return isLarvaError(value);
+  }
+}
+
+export function isLarvaError(err: unknown): err is LarvaError {
+  // Native Error identity is realm-independent and cannot be copied to a plain object.
+  return types.isNativeError(err) && Object.getOwnPropertyDescriptor(err, larvaErrorBrand)?.value === err
+    && "code" in err && ALL_LARVA_ERROR_CODES.some(code => code === err.code)
+    && typeof err.message === "string" && "exitCode" in err && (err.exitCode === 1 || err.exitCode === 2);
 }
 
 export type ErrorInfo = { code: string; message: string; details?: unknown };
@@ -49,7 +69,7 @@ export type CliJsonEnvelope<T> = CliSuccessEnvelope<T> | CliErrorEnvelope;
 
 /** Project an expected error to the wire format without exposing foreign errors. */
 export function toErrorEnvelope(err: unknown): CliErrorEnvelope {
-  if (!(err instanceof LarvaError)) {
+  if (!isLarvaError(err)) {
     return { ok: false, error: { code: "LARVA_INTERNAL_ERROR", message: "An internal error occurred." } };
   }
   const { code, message, details } = err;
@@ -64,5 +84,5 @@ export function toSuccessEnvelope<T>(data: T): CliSuccessEnvelope<T> {
 export function exitCodeForError(...errors: [] | [unknown]): 0 | 1 | 2 {
   if (errors.length === 0) return 0;
   const [err] = errors;
-  return err instanceof LarvaError ? err.exitCode : 1;
+  return isLarvaError(err) ? err.exitCode : 1;
 }

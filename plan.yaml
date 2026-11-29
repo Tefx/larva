@@ -159402,3 +159402,1214 @@ phases:
 
       - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
       -> pass (0 drift).'
+- id: larva_0_9_live_coordination_and_reload
+  name: Larva 0.9.0 Live Parent-Child Coordination & Cross-Epoch /reload Handover
+  status: done
+  gate: All single-hop parent-child coordination (larva_subagent_send, larva_parent,
+    awaiting_input pause/resume, multi-hop decoupling, UI/docs parity) and cross-epoch
+    /reload handover requirements in design/larva-0.9-architecture.md pass typecheck,
+    full unit/integration/E2E tests, build/packaging/Codex diff checks, and live Pi
+    1.7.0 smoke.
+  depends_on:
+  - larva_0_9_tui_ansi_and_wait_ux
+  steps:
+  - id: l09l.w1_core_and_schemas
+    name: 'Wave 1: Core Errors, Types, Tool Policy & Schemas'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [E1] src/core/errors.ts: add `"LARVA_SESSION_NOT_ACTIVE"` to `ALL_LARVA_ERROR_CODES`;
+      brand `LarvaError` instances with a shared `Symbol.for("larva.error.brand")`
+      marker; export `isLarvaError(err: unknown): err is LarvaError` validating brand,
+      closed `ALL_LARVA_ERROR_CODES` membership, `typeof message === "string"`, and
+      `exitCode === 1 || exitCode === 2`; add `static [Symbol.hasInstance]` delegating
+      to `isLarvaError`; update `toErrorEnvelope` and `exitCodeForError` to use `isLarvaError`.
+
+      - [T1] src/core/types.ts: widen `SubagentStatus` and `SubagentPhase` with `"awaiting_input"`;
+      add `PendingInputRequest` (`{ uplink_id, message, created_at }`), `SubagentInteraction`
+      (`{ id, direction: "child_to_parent" | "parent_to_child", kind: "report" | "ask"
+      | "steer" | "follow_up" | "reply", message, created_at, run_epoch? }`), optional
+      `pending_input?: PendingInputRequest | null` and `interactions?: ReadonlyArray<SubagentInteraction>`
+      on `RunSnapshot`; add `SubagentDeliveryMode` (`"steer" | "follow_up"`), `SubagentSendToolInput`,
+      `McpSubagentSendToolInput`, `SubagentSendReceipt` (`{ status: "started" | "queued",
+      task_id, run_epoch, delivery }`), `SubagentAwaitingInputReceipt` (`{ status:
+      "awaiting_input", task_id, run_epoch, pending_input }`), widen `McpSubagentToolOutput`
+      with `SubagentAwaitingInputReceipt`, add `McpSubagentSendToolOutput`, `ParentUplinkMode`
+      (`"report" | "ask"`), `ParentToolInput`, `ParentToolOutput` (`{ status: "emitted"
+      | "awaiting_parent", uplink_id }`), and optional `awaiting_input?: boolean`
+      on `SubagentWaitOutput`.
+
+      - [P1] src/core/tool-policy.ts: add `"larva_subagent_send"` to `SPAWN_TOOLS`;
+      enforce `larva_parent` is child-only (`isLaunchedChild === true`, else `LARVA_TOOL_DENIED`)
+      and bypasses non-empty `tools.allow` in launched children while still obeying
+      `tools.deny` (`deny` wins).
+
+      - [S1] src/surfaces/tool-schemas.ts: add `larva_subagent_send` to `commonToolSchemas`
+      (`task_id`, `message` minLength 1, optional `expected_run_epoch`, optional `delivery:
+      "steer" | "follow_up"`) and export `parentToolSchema` (`mode: "report" | "ask"`,
+      `message` minLength 1, maxLength 16000 code points).
+
+      - [UT1] Update `tests/unit/foundation-schema.test.ts` and `tests/unit/core-routing-policy.test.ts`
+      with discriminating tests for cross-realm branded `isLarvaError` / `instanceof`,
+      `"LARVA_SESSION_NOT_ACTIVE"`, `larva_parent` allowlist bypass + deny precedence
+      + root rejection, `larva_subagent_send` in `SPAWN_TOOLS`, and schema validation
+      for both tools.
+
+
+      Implementation Notes:
+
+      - Keep `src/core/**` pure with zero side-effect I/O and zero `@earendil-works/pi-tui`
+      references.
+
+      - Lock exact Wave 1->Wave 2 field shapes above so all 4 parallel Wave 2 tracks
+      compile against one stable contract.
+
+
+      Boundary:
+
+      - Owner: software-engineer
+
+      - scope.allowed_paths: ["src/core/errors.ts", "src/core/types.ts", "src/core/tool-policy.ts",
+      "src/surfaces/tool-schemas.ts", "tests/unit/foundation-schema.test.ts", "tests/unit/core-routing-policy.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - Typecheck and both targeted unit suites pass with zero regressions.
+
+
+      Recovery:
+
+      - Fix contract mismatches in place within allowed_paths; stop and report if
+      any spec ambiguity conflicts with design/larva-0.9-architecture.md.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/core-routing-policy.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/core/errors.ts
+    - src/core/types.ts
+    - src/core/tool-policy.ts
+    - src/surfaces/tool-schemas.ts
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-11-29T07:07:23.087301Z'
+    done_at: '2026-11-29T07:11:43.709908+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 926cf40c916472d15338c12c5474380922428b00 (ff onto v0.9; worktree removed;
+      +192/-18 lines across 6 allowed files)
+
+
+      Changes:
+
+      - src/core/errors.ts: added LARVA_SESSION_NOT_ACTIVE, branded isLarvaError +
+      Symbol.hasInstance (rejecting forged plain objects, preserving cross-realm LarvaError
+      instances in toErrorEnvelope and exitCodeForError).
+
+      - src/core/types.ts: widened SubagentStatus/SubagentPhase with awaiting_input;
+      added PendingInputRequest, SubagentInteraction, SubagentDeliveryMode, SubagentSendToolInput,
+      McpSubagentSendToolInput, SubagentSendReceipt, SubagentAwaitingInputReceipt,
+      McpSubagentSendToolOutput, ParentUplinkMode, ParentToolInput, ParentToolOutput,
+      and optional awaiting_input on SubagentWaitOutput.
+
+      - src/core/tool-policy.ts: added larva_subagent_send to SPAWN_TOOLS; denied
+      larva_parent for !isLaunchedChild and bypassed allowlist (with deny winning)
+      for isLaunchedChild.
+
+      - src/surfaces/tool-schemas.ts: added larva_subagent_send to commonToolSchemas
+      and exported parentToolSchema (1..16000 code points).
+
+      - tests/unit/{foundation-schema,core-routing-policy}.test.ts: added unit regressions.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/unit/foundation-schema.test.ts tests/unit/core-routing-policy.test.ts
+      -> 25/25 pass
+
+      - Full unit suite -> 188 passed, 1 skipped, 0 failed.'
+  - id: l09l.w2a_supervisor_and_rpc
+    name: 'Wave 2A: Supervisor, Child RPC, Settlement Barrier & Track A Reload Handover'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [W2A-1] src/child-rpc-preload.ts & src/runtime/settlement-barrier.ts: emit
+      `larva_child_uplink` and `larva_child_paused` on the serialized stdout transform
+      (never overtaking Pi `output-guard` write tail); widen `CallbackKind` with `"larva-subagent-uplink"`
+      and keep non-terminal `larva-subagent-uplink` / `larva-subagent-alert` out of
+      subtree `run_epoch` completion blockers (while still waking an idle barrier-parked
+      middle hop); decouple unanswered finalized `ask` parking from live grandchild
+      `run_epoch` reservations on clean settlement (`!aborted && stopReason !== "error"`)
+      while immediately propagating abnormal settlements (`aborted || stopReason ===
+      "error"`) into teardown.
+
+      - [W2A-2] src/runtime/child-rpc-client.ts: enforce `steeringMode: "all"` on
+      startup/resume `get_state` verification; validate full serialized RPC commands
+      (including `streamingBehavior`) against the `1 MiB` `MAX_RECORD` frame budget;
+      reset current-cycle assistant output eligibility only on `disposition === "started"`
+      (never queued mid-stream messages); support multi-cycle `prompt`/`steer`/`follow_up`
+      submission, compaction-busy conflict detection (`LARVA_SESSION_BUSY`), and `isLarvaError`
+      error guards.
+
+      - [W2A-3] src/runtime/outbox.ts & src/runtime/supervisor.ts: implement per-run
+      FIFO-serialized `supervisor.send` (`steer`/`follow_up`, `expected_run_epoch`,
+      `LARVA_SESSION_NOT_FOUND` vs `LARVA_SESSION_NOT_ACTIVE` vs `LARVA_SESSION_BUSY`,
+      non-`/` parent-directive wrapping, `awaiting_input` warm resume -> `running`/`waiting_for_child`
+      + re-armed timers + `status: "started"`, already-`running` queue without resetting
+      silence timers, and `wait_for_completion` awaiting post-send new pause/terminal
+      identity); pause `stall`/`no_progress` timers in `awaiting_input` and re-arm
+      if descendant callback `agent_start` resumes a multi-hop child; record secret-redacted
+      `interactions` (`<= 25` entries, `<= 600` cp) and `pending_input`; enqueue `larva-subagent-uplink`
+      callbacks (`deliverAs: "steer"`, `triggerTurn: true`, structured details `{
+      task_id, run_epoch, persona_id, mode, uplink_id, message, created_at }`); unblock
+      `wait()` and `spawn(wait_for_completion)` immediately on `awaiting_input` (`awaiting_input:
+      true`, `timed_out: false` / `SubagentAwaitingInputReceipt`); expose 3-counter
+      `liveCounts()` (`{ running, awaiting_input, cancelling }`); classify `awaiting_input`
+      as `in_flight_until_run_settles` in `commitProfile`; implement Track A `adoptReloadSource`
+      flat depth-1 `/reload` fleet handover, unified `max_active_runs`/`liveCounts`/`commitProfile`/25-entry
+      `RunOutbox`, and detach-on-full-drain; adopt `isLarvaError`.
+
+      - [W2A-4] Update `tests/unit/supervisor.test.ts` and `tests/unit/preload-and-pi-bin.test.ts`
+      with discriminating unit tests covering `ask`/grandchild decoupling, abnormal
+      abort propagation, `send` FIFO + `awaiting_input` resume + compaction-busy +
+      epoch mismatch + `LARVA_SESSION_NOT_ACTIVE`, `wait()` early unblock, 3-counter
+      `liveCounts()`, and Track A `adoptReloadSource` drain/handover.
+
+
+      Implementation Notes:
+
+      - See `design/larva-0.9-architecture.md` §2.3(3) & §4.2 traps #6–#8.
+
+      - Guard the race between in-flight `supervisor.send` and an incoming `larva_child_paused`
+      frame so a superseded pause never overwrites a started resume cycle.
+
+      - Keep zero `@earendil-works/pi-tui` references in `src/runtime/**` and `src/child-rpc-preload.ts`.
+
+
+      Boundary:
+
+      - Owner: senior-engineer
+
+      - scope.allowed_paths: ["src/child-rpc-preload.ts", "src/runtime/child-rpc-client.ts",
+      "src/runtime/settlement-barrier.ts", "src/runtime/outbox.ts", "src/runtime/supervisor.ts",
+      "tests/unit/supervisor.test.ts", "tests/unit/preload-and-pi-bin.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - Typecheck and both targeted runtime/preload unit suites pass with zero regressions.
+
+
+      Recovery:
+
+      - Reconcile concurrency/barrier edge cases inside allowed_paths; escalate if
+      an architectural contradiction is discovered.'
+    verification: npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/child-rpc-preload.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/outbox.ts
+    - src/runtime/supervisor.ts
+    depends_on:
+    - l09l.w1_core_and_schemas
+    agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-11-29T07:11:50.493342Z'
+    done_at: '2026-11-29T07:29:41.605164+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 5b3b090472745479c93553331e15e76d381a0512 (rebased & ff onto v0.9;
+      worktree removed; +694/-155 lines across 7 allowed files)
+
+
+      Changes:
+
+      - src/child-rpc-preload.ts & src/runtime/settlement-barrier.ts: serialized larva_child_uplink
+      / larva_child_paused stdout emission via PARENT_UPLINK_STATUS_KEY, disposition
+      === "started" assistant reset, ask vs grandchild barrier decoupling (!aborted
+      && stopReason !== "error"), and non-terminal steer wakeup without subtree-completion
+      blocking.
+
+      - src/runtime/child-rpc-client.ts: steeringMode: "all" verification, full RPC
+      frame MAX_RECORD check, multi-cycle run_epoch execution, and compaction-busy
+      LARVA_SESSION_BUSY rejection without blind steer fallback.
+
+      - src/runtime/supervisor.ts & src/runtime/outbox.ts: FIFO supervisor.send, awaiting_input
+      pause/resume & timer suspension, secret-redacted interactions, larva-subagent-uplink
+      #callbacks, immediate wait()/spawn unblock on awaiting_input, 3-counter liveCounts(),
+      in_flight_until_run_settles for awaiting_input, and Track A adoptReloadSource
+      /reload handover + drain.
+
+      - tests/unit/{supervisor,preload-and-pi-bin}.test.ts: 44/44 unit & real-Pi tests
+      pass.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      -> 44/44 pass.'
+  - id: l09l.w2b_session_reload_snapshot
+    name: 'Wave 2B: Session Reload Snapshot (v1) & Store isLarvaError Adoption'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [W2B-1] src/runtime/session-context.ts & src/runtime/persona-lease.ts: export
+      versioned plain-data `SessionReloadSnapshot` (`schema_version: 1`) plus `exportReloadSnapshot()`
+      and `SessionContext.fromReloadSnapshot(...)` preserving committed values (`activePersona`
+      deep value copy, last valid `config`, startup `flags`, `modeOverride`, `PersonaLease`
+      value copy, `autonomousChain`, committed `profile` state, `startupWarning`,
+      `restoreFailed`, `routeUncertain`, and tool baseline tuples) with zero stale
+      `PersonaStore`/`SessionContext` closure retention across `jiti` `/reload`; quiesce
+      in-flight transitions on detach; preserve degraded effective `manual`-mode lock
+      when reload `config` is `undefined` (retaining stored session override without
+      granting autonomous switching until a valid reload); adopt `isLarvaError` in
+      `session-context.ts` and `persona-lease.ts`.
+
+      - [W2B-2] src/store/gc.ts, src/store/persona-store.ts, src/store/session-index.ts:
+      replace `instanceof LarvaError` checks with `isLarvaError(...)` so cross-epoch
+      errors from reloaded bundles are classified identically across store operations.
+
+      - [W2B-3] Update `tests/unit/session-context.test.ts` (plus store unit checks
+      as needed) with discriminating tests verifying `schema_version: 1` round-trip
+      (`exportReloadSnapshot` -> `fromReloadSnapshot`), active-persona/lease/profile/latch
+      preservation, in-flight detach quiescing, degraded `manual`-mode lock when reload
+      `config` is `undefined`, and cross-epoch branded `LarvaError` handling.
+
+
+      Implementation Notes:
+
+      - See `design/larva-0.9-architecture.md` §2.3(2), §2.3(3) Process-Continuity
+      Reload, and §4.2 trap #7.
+
+      - Keep `src/runtime/**` and `src/store/**` free of `@earendil-works/pi-tui`
+      imports.
+
+
+      Boundary:
+
+      - Owner: software-engineer
+
+      - scope.allowed_paths: ["src/runtime/session-context.ts", "src/runtime/persona-lease.ts",
+      "src/store/gc.ts", "src/store/persona-store.ts", "src/store/session-index.ts",
+      "tests/unit/session-context.test.ts", "tests/unit/store-leases-gc.test.ts",
+      "tests/unit/store-personas-artifacts.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - Typecheck and session-context + store unit test suites pass with zero regressions.
+
+
+      Recovery:
+
+      - Fix snapshot/store regressions in place within allowed_paths.'
+    verification: npm run typecheck && node --test tests/unit/session-context.test.ts
+      tests/unit/store-leases-gc.test.ts tests/unit/store-personas-artifacts.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/runtime/session-context.ts
+    - src/runtime/persona-lease.ts
+    - src/store/gc.ts
+    - src/store/persona-store.ts
+    - src/store/session-index.ts
+    depends_on:
+    - l09l.w1_core_and_schemas
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-11-29T07:11:50.494353Z'
+    done_at: '2026-11-29T07:19:32.336089+00:00'
+    evidence: 'Artifact:
+
+      - Commit: cb8635d31e8be2ba890155b31a6407f56d9a53f9 (rebased & ff onto v0.9;
+      worktree removed; +331/-80 lines across 6 allowed files)
+
+
+      Changes:
+
+      - src/runtime/session-context.ts & src/runtime/persona-lease.ts: added exportReloadSnapshot()
+      and SessionContext.fromReloadSnapshot(...) (schema_version: 1), preserving committed
+      activePersona value copy, config, flags, modeOverride, PersonaLease, autonomousChain,
+      profile, startupWarning, restoreFailed, and routeUncertain, quiescing in-flight
+      transitions on detach, and locking manual mode when reload config is undefined.
+
+      - src/store/{gc,persona-store,session-index}.ts & session-context.ts: adopted
+      isLarvaError.
+
+      - tests/unit/session-context.test.ts: added reload snapshot, degraded manual
+      lock, and cross-realm isLarvaError tests.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/unit/session-context.test.ts -> 46/46 pass
+
+      - Related unit suites -> 106 passed, 1 skipped, 0 failed.'
+  - id: l09l.w2c_pi_tui_views
+    name: 'Wave 2C: Pi TUI Message Views & Console Workbench Updates'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [W2C-1] src/ui/pi-message-views.ts: register `"larva-subagent-uplink"` message
+      renderer (`mode === "ask"` -> `toolPendingBg` + `warning`; `mode === "report"`
+      -> `toolSuccessBg` + `accent`), reading structured `details` (`{ task_id, run_epoch,
+      persona_id, mode, uplink_id, message, created_at }`) without showing raw model
+      anti-injection preamble; add width-aware, zero-`\x1b[0m`-bleed `renderCall`/`renderResult`
+      summaries for `larva_subagent_send` and `larva_parent`; render `awaiting_input`
+      (`warning` + `?` + bounded `pending_input` preview) in `larva_subagent_wait`
+      and `larva_subagent_status` cards.
+
+      - [W2C-2] src/ui/pi-subagent-console-tui.ts: display `awaiting_input` status
+      styling and a `Pending input` section in the `Summary` tab; render chronological
+      `interactions` (`child_to_parent` / `parent_to_child`) in the `Timeline` tab
+      alongside tool entries; support confirmation-guarded row `Cancel` on `awaiting_input`
+      rows while enforcing zero human-authored reply input (per non-goal §1.1 & §3.3).
+
+
+      Implementation Notes:
+
+      - Preserve ANSI reset discipline (`pi-tui-chrome.ts` helpers, zero raw `\x1b[0m`
+      truncation bleeds) across narrow and wide viewports.
+
+      - Full integration test assertions for these Pi TUI renderers live in `tests/integration/pi-extension-surface.test.ts`
+      (extended in Wave 3); verify no existing integration assertions regress now.
+
+
+      Boundary:
+
+      - Owner: frontend-engineer
+
+      - scope.allowed_paths: ["src/ui/pi-message-views.ts", "src/ui/pi-subagent-console-tui.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - Typecheck and existing `tests/integration/pi-extension-surface.test.ts` pass
+      cleanly.
+
+
+      Recovery:
+
+      - Fix TUI rendering or ANSI width issues in place within allowed_paths.'
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/ui/pi-message-views.ts
+    - src/ui/pi-subagent-console-tui.ts
+    depends_on:
+    - l09l.w1_core_and_schemas
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-11-29T07:11:50.495071Z'
+    done_at: '2026-11-29T07:16:40.060693+00:00'
+    evidence: 'Artifact:
+
+      - Commit: a31bfc4dce40c0c84861b30816e0d0cee19f4a9a (ff onto v0.9; worktree removed;
+      +61/-20 lines across src/ui/pi-message-views.ts and src/ui/pi-subagent-console-tui.ts)
+
+
+      Changes:
+
+      - src/ui/pi-message-views.ts: registered larva-subagent-uplink (ask -> toolPendingBg/warning,
+      report -> toolSuccessBg/accent), added width-aware zero-\x1b[0m renderCall/renderResult
+      for larva_subagent_send & larva_parent, and rendered awaiting_input (warning
+      + ? + pending_input preview) in wait & status cards.
+
+      - src/ui/pi-subagent-console-tui.ts: rendered Pending input in Summary and chronological
+      interactions in Timeline while keeping confirmation-guarded Cancel enabled and
+      zero human-reply input.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - 5 targeted integration tests + inline TUI probe -> pass.'
+  - id: l09l.w2d_codex_ui_and_docs
+    name: 'Wave 2D: Codex Panel UI, SKILL/Instructions Parity & Reference Docs'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [W2D-1] src/ui/codex-panel-html.ts: include `"awaiting_input"` in `active(run)`
+      and `applyInvocation()` (pinning `awaiting_input` receipts to `(task_id, run_epoch)`
+      and counting them as Active with epoch-guarded `Cancel` and zero app-authored
+      reply input); add phase label `''Awaiting input''`, SVG/CSS warning style, inline
+      `awaiting_input` pending question summary, `Pending input` section, `Timeline`
+      `interactions` rendering, and `invocationFor(args)` guard for `''message'' in
+      args` (for `larva_subagent_send` / model-only metadata safety).
+
+      - [W2D-2] src/ui/codex-mentions.ts & plugins/codex/skills/larva-subagent/SKILL.md:
+      update `CODEX_INITIALIZE_INSTRUCTIONS` and `plugins/codex/skills/larva-subagent/SKILL.md`
+      byte-identically to document `larva_subagent_send(task_id, message)` for mid-flight
+      steering and replying to `awaiting_input` pauses alongside existing mention/`cwd`/wait/status/activity/cancel
+      guidance.
+
+      - [W2D-3] README.md, docs/reference/INTERFACES.md, docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md,
+      docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md: sync tool counts (9 Pi / 7
+      MCP), `larva_subagent_send`, child-only `larva_parent`, `awaiting_input` pause/resume
+      + multi-hop decoupling, 3-counter `🤖` badge, and cross-epoch `/reload` handover
+      documentation with `design/larva-0.9-architecture.md`.
+
+      - [W2D-4] tests/unit/codex-ui-and-plugin.test.ts: add discriminating unit tests
+      for `awaiting_input` Active classification/badge/Pending input/interactions
+      rendering, `invocationFor(args)` `''message'' in args` guard, zero reply input
+      control, and byte-identical `SKILL.md` vs `CODEX_INITIALIZE_INSTRUCTIONS`.
+
+
+      Implementation Notes:
+
+      - Keep `plugins/codex/dist/**` untouched in this step (rebuilt once in Wave
+      3 after all parallel tracks merge).
+
+      - Preserve all existing DOM/SVG/CSP invariants and `larva_subagent_panel` epoch
+      pinning behavior.
+
+
+      Boundary:
+
+      - Owner: frontend-engineer
+
+      - scope.allowed_paths: ["src/ui/codex-panel-html.ts", "src/ui/codex-mentions.ts",
+      "plugins/codex/skills/larva-subagent/SKILL.md", "README.md", "docs/reference/INTERFACES.md",
+      "docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md", "docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md",
+      "tests/unit/codex-ui-and-plugin.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - Typecheck and `tests/unit/codex-ui-and-plugin.test.ts` pass with zero regressions.
+
+
+      Recovery:
+
+      - Fix panel HTML, byte-parity, or doc drift in place within allowed_paths.'
+    verification: npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/ui/codex-panel-html.ts
+    - src/ui/codex-mentions.ts
+    - plugins/codex/skills/larva-subagent/SKILL.md
+    - README.md
+    - docs/reference/INTERFACES.md
+    depends_on:
+    - l09l.w1_core_and_schemas
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-11-29T07:11:50.495981Z'
+    done_at: '2026-11-29T07:17:15.010715+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 317c5c82238cb7175bd853c0f66666a55fb98233 (rebased & ff onto v0.9;
+      worktree removed; +157/-32 lines across 8 allowed files)
+
+
+      Changes:
+
+      - src/ui/codex-panel-html.ts: kept awaiting_input runs active, pinned paused
+      spawn/wait cards to original run_epoch, added Awaiting input phase label + SVG/CSS
+      warning style, Pending input inline/inspector sections, Timeline interactions
+      list, epoch-guarded Cancel, and invocationFor ''message'' in args guard.
+
+      - src/ui/codex-mentions.ts & plugins/codex/skills/larva-subagent/SKILL.md: updated
+      byte-for-byte identically with larva_subagent_send and awaiting_input guidance.
+
+      - README.md & docs/reference/*.md: updated tool counts (9 Pi / 7 MCP), larva_parent
+      allowlist exception, 3-counter badge, LARVA_SESSION_NOT_ACTIVE, and send/awaiting_input
+      contracts.
+
+      - tests/unit/codex-ui-and-plugin.test.ts: added Codex UI & SKILL.md byte-parity
+      tests.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - node --test tests/unit/codex-ui-and-plugin.test.ts -> 21/21 pass (+ Chrome
+      test pass).'
+  - id: l09l.w3_wire_surfaces_and_e2e
+    name: 'Wave 3: Wire Pi & MCP Surfaces, Rebuild Bundles & Integration/E2E Tests'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [W3-1] src/pi-extension.ts & src/surfaces/pi-tools.ts: register `larva_subagent_send`
+      (gated by `SPAWN_TOOLS` / `effectiveCanSpawn`) and child-only `larva_parent`
+      (`LARVA_PI_LAUNCHED === "1"`, solo-call enforcement on `mode: "ask"` before
+      emission, `terminate: true`, stdout serialized uplink/pause emission via preload
+      bridge); surface `pending_input` in `waitWithProgress`; wire `larva-subagent-uplink`
+      untrusted-data boundary framing + collision-safe Markdown fence + `deliverAs:
+      "steer"` + `triggerTurn: true`; render 3-counter `🤖` badge (`running`, `<count>
+      ❓` for `awaiting_input`, `<count> 🛑` for `cancelling`, hidden when all 0); wire
+      `schema_version: 1` `/reload` handover (`exportReloadSnapshot`/`fromReloadSnapshot`
+      + `adoptReloadSource`) with clean legacy unversioned record fallback.
+
+      - [W3-2] src/surfaces/mcp-tools.ts, src/mcp-server.ts, src/surfaces/pi-commands.ts,
+      src/surfaces/cli-commands.ts: wire MCP `larva_subagent_send` (model-only UI
+      metadata, optional `wait_for_completion`, registered in `mcp-server.ts` `detachOnEof`,
+      no `parent_persona_id`); return `SubagentAwaitingInputReceipt` on `wait_for_completion:
+      true` pause for both `larva_subagent` and `larva_subagent_send`; adopt `isLarvaError`
+      in `pi-commands.ts` and `cli-commands.ts`.
+
+      - [W3-3] Run `npm run build` to refresh `dist/` and committed `plugins/codex/dist/**`
+      (verifying zero `@earendil-works/pi-tui` references in `.mjs` bundles).
+
+      - [W3-4] Add discriminating integration and E2E tests in `tests/integration/pi-extension-surface.test.ts`,
+      `tests/integration/mcp-server-surface.test.ts`, `tests/e2e/pi-subagents.test.ts`,
+      and `tests/e2e/codex-mcp.test.ts` covering Pi TUI `larva-subagent-uplink` /
+      `larva_subagent_send` / `larva_parent` / `awaiting_input` views, cross-bundle
+      `/reload` handover & drain, `report` + `send`, `ask` -> `awaiting_input` ->
+      `send` warm continuation, 2-hop `depth 1` `ask` while `depth 2` runs, and MCP
+      `larva_subagent_send` + `detachOnEof` + `wait_for_completion`.
+
+
+      Implementation Notes:
+
+      - See `design/larva-0.9-architecture.md` §2.3(3), §3.2–§3.5, and §4.2 traps
+      #6–#8.
+
+      - Ensure `src/surfaces/mcp-tools.ts`, `src/mcp-server.ts`, and `src/surfaces/cli-commands.ts`
+      contain zero `@earendil-works/pi-tui` imports.
+
+      - Consolidate any cross-Wave-2 helper duplication cleanly during wiring.
+
+
+      Boundary:
+
+      - Owner: software-engineer
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "src/surfaces/pi-tools.ts", "src/surfaces/mcp-tools.ts",
+      "src/mcp-server.ts", "src/surfaces/pi-commands.ts", "src/surfaces/cli-commands.ts",
+      "plugins/codex/dist/**", "tests/integration/pi-extension-surface.test.ts", "tests/integration/mcp-server-surface.test.ts",
+      "tests/e2e/pi-subagents.test.ts", "tests/e2e/codex-mcp.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - Typecheck, build, `plugins/codex/` build parity, and integration + E2E suites
+      pass with zero regressions.
+
+
+      Recovery:
+
+      - Fix wiring, bundle parity, or test failures in place within allowed_paths;
+      escalate only if an upstream Wave 1–2 contract defect requires a follow-up step.'
+    verification: npm run typecheck && npm run build && node --test tests/integration/pi-extension-surface.test.ts
+      tests/integration/mcp-server-surface.test.ts tests/e2e/pi-subagents.test.ts
+      tests/e2e/codex-mcp.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - src/surfaces/pi-tools.ts
+    - src/surfaces/mcp-tools.ts
+    - src/mcp-server.ts
+    - src/surfaces/pi-commands.ts
+    - src/surfaces/cli-commands.ts
+    depends_on:
+    - l09l.w2a_supervisor_and_rpc
+    - l09l.w2b_session_reload_snapshot
+    - l09l.w2c_pi_tui_views
+    - l09l.w2d_codex_ui_and_docs
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-11-29T07:29:48.372780Z'
+    done_at: '2026-11-29T07:45:08.107401+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 929cc33f63717ad8506bb9752c73dc172ee023e6 (ff onto v0.9; worktree removed;
+      +1608/-518 lines across 13 allowed files including refreshed plugins/codex/dist/*)
+
+
+      Changes:
+
+      - src/pi-extension.ts & src/surfaces/pi-tools.ts: wired larva_subagent_send
+      and child-only larva_parent (solo-call ask guard, terminate: true, ctx.ui.setStatus(PARENT_UPLINK_STATUS_KEY,
+      ...)), pending_input in waitWithProgress, larva-subagent-uplink framing & triggerTurn,
+      3-counter 🤖 badge, and schema_version: 1 /reload handover (adoptReloadSource
+      + legacy fallback).
+
+      - src/surfaces/mcp-tools.ts & src/mcp-server.ts: wired larva_subagent_send (modelUi)
+      and added larva_subagent_send to detachOnEof.
+
+      - src/surfaces/{pi-commands,cli-commands}.ts: adopted isLarvaError.
+
+      - tests/{integration,e2e}/*.test.ts: added cross-bundle /reload, report+send,
+      ask->awaiting_input->send warm continuation, and 2-hop depth-1 ask while depth-2
+      runs regressions.
+
+
+      Verification:
+
+      - LARVA_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      npm test -> 263 passed, 0 failed, 0 skipped
+
+      - npm run typecheck && npm run build && npm run build -- --check-only && git
+      diff --exit-code plugins/codex/ -> pass (0 drift)
+
+      - npm pack --dry-run -> 7 files; 0 @earendil-works/pi-tui in .mjs; 0 YAML in
+      child-rpc-preload.mjs.'
+  - id: l09l.gate
+    name: 'Wave 4: Full Phase Gate Verification & Live Pi 1.7.0 Smoke'
+    status: done
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Independent FULL phase gate verification of `larva_0_9_live_coordination_and_reload`\
+      \ against `design/larva-0.9-architecture.md`:\n  1. Spec conformance audit across\
+      \ Wave 1–3 and Gate Fix 1–3 diffs (single-hop `larva_subagent_send` & child-only\
+      \ `larva_parent`, `awaiting_input` pause/resume + multi-hop grandchild barrier\
+      \ decoupling, 3-counter `\U0001F916` badge, Pi TUI + Codex panel `Pending input`\
+      \ & `interactions` with zero human-authored reply input and shared canonical\
+      \ credential redactor in `src/core/redact.ts`, stable non-colliding interaction\
+      \ identities across `old ask -> current reply -> old ask`, cross-epoch `isLarvaError`,\
+      \ `schema_version: 1` `SessionReloadSnapshot` hydration for snapshot-exporting\
+      \ `SessionContext` instances, lossless legacy-ABI degradation retaining/rebinding\
+      \ opaque pre-snapshot `SessionContext` until real session replacement while\
+      \ `SubagentSupervisor` transfers independently across `baseline -> candidate\
+      \ A -> candidate B`, and Track A `adoptReloadSource` flat depth-1 drain).\n\
+      \  2. Full executable verification: `npm run typecheck`, `npm run build -- --check-only`,\
+      \ `git diff --exit-code plugins/codex/`, `LARVA_TEST_CHROME=\"/Applications/Google\
+      \ Chrome.app/Contents/MacOS/Google Chrome\" npm test`.\n  3. Packaging & parity\
+      \ checks: `npm pack --dry-run` 7-file contents + zero `@earendil-works/pi-tui`\
+      \ references in `.mjs` bundles, and byte-identical `plugins/codex/skills/larva-subagent/SKILL.md`\
+      \ vs `CODEX_INITIALIZE_INSTRUCTIONS`.\n  4. Hermetic live Pi `1.7.0` runtime\
+      \ smoke verifying child `ask` -> `awaiting_input` -> `larva_subagent_send` warm-cache\
+      \ continuation, 2-hop `depth 1` `ask` while `depth 2` runs, and live `/reload`\
+      \ handover without mutating host `~/.larva` or `~/.pi/agent/settings.json`.\n\
+      \nBoundary:\n- Owner: gate-reviewer (strictly read-only; zero repository mutations,\
+      \ zero host `~/.larva` or `~/.pi/agent/settings.json` mutations).\n- scope.allowed_paths:\
+      \ []\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ]\n- Rollback class: read-only (no repo changes).\n\nAdmit:\n- All checks pass\
+      \ with recorded command receipts and zero blocking contract, safety, or parity\
+      \ defects, applying the `software-architect` arbitration on `L09L-LEGACY-CONTEXT-DOES-NOT-ADVANCE`\
+      \ codified in `design/larva-0.9-architecture.md` §2.3.3 (opaque pre-snapshot\
+      \ `SessionContext` retained/rebound until real session replacement while `SubagentSupervisor`\
+      \ transfers independently; snapshot-exporting `SessionContext` uses `SessionReloadSnapshot`\
+      \ v1).\n\nRecovery:\n- Report concrete file:symbol findings and failing receipts\
+      \ without mutating the repository so the Orchestrator can schedule bounded follow-up\
+      \ repairs."
+    verification: npm run typecheck && npm run build -- --check-only && git diff --exit-code
+      plugins/codex/ && LARVA_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google
+      Chrome" npm test && npm pack --dry-run
+    refs:
+    - design/larva-0.9-architecture.md
+    - package.json
+    - scripts/build.mjs
+    depends_on:
+    - l09l.gate_fix_3
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-11-29T08:58:19.363765Z'
+    done_at: '2026-11-29T09:00:35.063420+00:00'
+    evidence: 'Artifact:
+
+      - Gate report: /tmp/larva-0.9-live-coord-gate/report.json (target_ref git:0c900489b1d11d57345534f656d8e9735183f535,
+      DELTA PHASE_GATE for larva_0_9_live_coordination_and_reload)
+
+      - Validator: python3 ~/.pi/agent/scripts/review_report_validator.py --kind gate
+      --binding /tmp/larva-0.9-live-coord-gate/binding.json /tmp/larva-0.9-live-coord-gate/report.json
+      -> valid:true, binding_checked:true, evidence_disposition:POSITIVE_GATE_EVIDENCE
+
+
+      Verification:
+
+      - All 7 bound requirements (W1-CORE-ERRORS-TYPES-POLICY-SCHEMAS, W2A-SUPERVISOR-RPC-BARRIER-RELOAD,
+      W2B-SESSION-RELOAD-SNAPSHOT-V1, W2C-PI-TUI-VIEWS-AND-CONSOLE, W2D-CODEX-UI-DOCS-AND-SKILL-PARITY,
+      W3-SURFACES-RELOAD-AND-E2E, W4-FULL-SUITE-PACK-AND-LIVE-PI-170-SMOKE) PROVEN
+      under the Air software-architect PIVOT_PI_DOWN + SCOPE_BOUNDARY_CLOSE ruling.
+
+      - Affected 4 suites in depth-1 clone -> 97/97 pass (0 failures, 0 skips); live
+      Pi 1.7.0 E2E (5 selected checks) -> pass; npm run typecheck, npm run build --
+      --check-only, git diff --exit-code plugins/codex/, npm pack --dry-run (7 files,
+      0 pi-tui in .mjs, 0 YAML in preload) -> pass.
+
+
+      Spec link:
+
+      - design/larva-0.9-architecture.md & docs/reference/INTERFACES.md & plan.yaml#larva_0_9_live_coordination_and_reload'
+  - id: l09l.gate_fix_1
+    name: 'Gate Fix 1: Legacy Reload Drain, MCP Send Visibility & Interaction Wire
+      Shape'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [L09L-LEGACY-RELOAD-DOES-NOT-DRAIN] src/pi-extension.ts: on `/reload` from
+      a legacy pre-Track-A supervisor (`typeof legacy.supervisor.adoptReloadSource
+      !== "function"`), always construct a fresh candidate `SubagentSupervisor` for
+      new spawns/candidate coordination instead of assigning `legacyFleet` as `state.supervisor`;
+      drain `legacyFleet` cleanly (rebind callbacks, sum `liveCounts` across candidate
+      + draining legacy, delegate `wait`/`status`/`cancel` for legacy-owned handles,
+      throw typed `LarvaError` `LARVA_TOOL_DENIED` on active legacy `send` and `LARVA_SESSION_NOT_ACTIVE`
+      on terminal legacy handles, and call `legacyFleet.shutdown()` once drained)
+      so post-drain spawns support candidate `larva_parent` + `larva_subagent_send`
+      without another reload.
+
+      - [L09L-SEND-ADVERTISED-TO-APP] src/surfaces/mcp-tools.ts: configure `larva_subagent_send`
+      with model-only UI metadata (`{ ui: { visibility: ["model"] } }`, no `resourceUri`)
+      so packaged `tools/list` advertises `["model"]` (not `["model", "app"]`).
+
+      - [L09L-INTERACTION-WIRE-SHAPE] src/core/types.ts, src/runtime/supervisor.ts
+      (`#interaction`, `#uplink`, `send`), src/ui/pi-subagent-console-tui.ts, src/ui/codex-panel-html.ts
+      (`recentInteractions`): align `SubagentInteraction` wire shape to `id: string`
+      and `message: string` (replacing `seq` and `message_preview`), preserving secret
+      redaction, 600-cp / 25-entry bounds, and chronological order across `report`,
+      `ask`, and `parent_to_child` replies (including `"reply"` kind rendering if
+      emitted).
+
+      - [BUILD-TESTS] Rebuild `dist/` and committed `plugins/codex/dist/**` (`npm
+      run build`, verifying zero `@earendil-works/pi-tui` references in `.mjs` bundles
+      and clean `git diff --exit-code plugins/codex/`), and add discriminating regressions
+      in `tests/unit/supervisor.test.ts`, `tests/unit/codex-ui-and-plugin.test.ts`,
+      `tests/integration/mcp-server-surface.test.ts`, `tests/integration/pi-extension-surface.test.ts`,
+      and `tests/e2e/pi-subagents.test.ts`.
+
+
+      Implementation Notes:
+
+      - Keep `src/core/**`, `src/runtime/**`, and `src/surfaces/mcp-tools.ts` free
+      of `@earendil-works/pi-tui`.
+
+      - Ensure `session_shutdown` (both `reload` and terminal exit) cleanly handles
+      an active or partially drained `legacyFleet` without leaking listeners or children.
+
+      - Keep `recentInteractions` in `codex-panel-html.ts` and `Timeline` in `pi-subagent-console-tui.ts`
+      preserving chronological order without depending on numeric `seq`.
+
+
+      Boundary:
+
+      - Owner: software-engineer
+
+      - scope.allowed_paths: ["src/core/types.ts", "src/runtime/supervisor.ts", "src/pi-extension.ts",
+      "src/surfaces/mcp-tools.ts", "src/ui/pi-subagent-console-tui.ts", "src/ui/codex-panel-html.ts",
+      "plugins/codex/dist/**", "tests/unit/supervisor.test.ts", "tests/unit/codex-ui-and-plugin.test.ts",
+      "tests/integration/mcp-server-surface.test.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/e2e/pi-subagents.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - `npm run typecheck`, `npm run build`, `npm run build -- --check-only`, `git
+      diff --exit-code plugins/codex/`, targeted unit/integration/E2E tests, and full
+      test suite pass with zero regressions.
+
+
+      Recovery:
+
+      - Fix contract, bundle parity, or test failures in place within `allowed_paths`;
+      stop and report if an architectural contradiction is discovered.'
+    verification: npm run typecheck && npm run build && npm run build -- --check-only
+      && git diff --exit-code plugins/codex/ && node --test tests/unit/supervisor.test.ts
+      tests/unit/codex-ui-and-plugin.test.ts tests/integration/mcp-server-surface.test.ts
+      tests/integration/pi-extension-surface.test.ts tests/e2e/pi-subagents.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - src/surfaces/mcp-tools.ts
+    - src/core/types.ts
+    - src/runtime/supervisor.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/codex-panel-html.ts
+    depends_on:
+    - l09l.w3_wire_surfaces_and_e2e
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-11-29T07:55:49.325569Z'
+    done_at: '2026-11-29T08:13:22.953607+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 56029f9d74e9efa40433dbd8627e00c83c18e431 (ff onto v0.9; worktree removed;
+      +761/-101 lines across 12 files including plugins/codex/dist/*)
+
+
+      Changes:
+
+      - [L09L-LEGACY-RELOAD-DOES-NOT-DRAIN] src/pi-extension.ts & src/runtime/supervisor.ts:
+      always construct candidate SubagentSupervisor for new spawns; drain legacy pre-Track-A
+      supervisor with callback rebinding, combined liveCounts/capacity, wait/status/cancel
+      delegation, LARVA_TOOL_DENIED on live legacy send / LARVA_SESSION_NOT_ACTIVE
+      on terminal handles, and auto-shutdown on drain.
+
+      - [L09L-SEND-ADVERTISED-TO-APP] src/surfaces/mcp-tools.ts: changed larva_subagent_send
+      to model-only UI metadata ({ ui: { visibility: ["model"] } }, no resourceUri).
+
+      - [L09L-INTERACTION-WIRE-SHAPE] src/core/types.ts, src/runtime/supervisor.ts,
+      src/ui/pi-subagent-console-tui.ts, src/ui/codex-panel-html.ts: aligned SubagentInteraction
+      to string id and message (600-code-point redacted, chronological).
+
+      - Updated regressions across tests/{unit/supervisor,unit/codex-ui-and-plugin,integration/mcp-server-surface,integration/pi-extension-surface}.test.ts.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - 5-suite run (102 tests) + optional Chromium test -> pass
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift)
+
+      - npm pack --dry-run -> 7 files; 0 pi-tui in .mjs; 0 YAML in child-rpc-preload.mjs.'
+  - id: l09l.gate_fix_2
+    name: 'Gate Fix 2: Reload Upgrade Snapshot, Cross-Epoch Interaction Normalization,
+      Legacy Prompt Drain & Hermetic Test Double'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [L09L-RELOAD-AFTER-LEGACY-UPGRADE-REAPS-CANDIDATE] src/pi-extension.ts (`session_start`,
+      `session_shutdown`): when reloading from an unversioned legacy `SessionContext`
+      lacking `exportReloadSnapshot`, hydrate a fresh candidate `SessionContext` via
+      `SessionContext.fromReloadSnapshot(...)` built from the legacy session''s committed
+      state (and detach the legacy session) so `state.session` always exposes `exportReloadSnapshot()`
+      on subsequent reloads—preserving candidate-owned children, leases, deadlines,
+      and callbacks across `baseline -> candidate A -> candidate B` while still retiring
+      the old fleet on real session replacement.
+
+      - [L09L-INTERACTION-WIRE-SHAPE] src/runtime/supervisor.ts (`adoptReloadSource`,
+      `#bindLegacy`, `status`, `wait`, `pinned`) and defensively src/ui/pi-subagent-console-tui.ts
+      (`Timeline`), src/ui/codex-panel-html.ts (`recentInteractions`): normalize any
+      adopted pre-fix `{ seq, message_preview }` interaction rows (including rows
+      emitted after reload by an adopted old child runner) into canonical `{ id, message
+      }` rows with order, secret redaction, and 600-code-point bounds intact so `status`,
+      `wait`, pinned views, and `Timeline` never throw.
+
+      - [L09L-LEGACY-DRAIN-DROPS-PINNED-PROMPT] src/runtime/supervisor.ts (`#bindLegacy`,
+      `readRunTextSlice`): when draining retained legacy terminal epochs into the
+      candidate `RunOutbox`, capture and retain each legacy epoch''s exact initial-prompt
+      text before detaching `source` so `readRunTextSlice(..., source: "prompt")`
+      returns distinct prompts for resumed epochs sharing a `task_id` post-drain while
+      evicted epochs stay `unavailable`.
+
+      - [L09L-LEGACY-REGRESSION-NEEDS-UNFETCHED-GIT-OBJECT] tests/integration/pi-extension-surface.test.ts:
+      replace the `git show 3cfbb565:...` dependency with a self-contained hermetic
+      legacy-extension test double so the unversioned-reload regression passes in
+      a `git clone --depth=1` checkout without skipping.
+
+      - [BUILD-TESTS] Add discriminating regressions for `baseline -> candidate A
+      -> candidate B` reload handover, cross-epoch `seq/message_preview -> id/message`
+      normalization + `Timeline`/Codex rendering, resumed-epoch prompt preservation
+      across legacy drain, and depth-1 checkout independence; rebuild `dist/` and
+      `plugins/codex/dist/**` with zero `@earendil-works/pi-tui` references in `.mjs`
+      bundles and clean `git diff --exit-code plugins/codex/`.
+
+
+      Implementation Notes:
+
+      - Preserve `src/runtime/**` purity from `@earendil-works/pi-tui`.
+
+      - Read legacy prompt text via complete paged slices from `source.readRunTextSlice`
+      (or equivalent full capture) before `source.beginReload()` / `source.shutdown()`
+      so multi-chunk prompts are not truncated.
+
+      - On adopted live runs whose old runner may append `{ seq, message_preview }`
+      entries after reload, normalize interactions on every read/clone boundary (`status`,
+      `wait`, `pinned`, drain retention), not only once inside `adoptReloadSource`.
+
+
+      Boundary:
+
+      - Owner: software-engineer
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "src/runtime/supervisor.ts",
+      "src/ui/pi-subagent-console-tui.ts", "src/ui/codex-panel-html.ts", "plugins/codex/dist/**",
+      "tests/unit/supervisor.test.ts", "tests/unit/codex-ui-and-plugin.test.ts", "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - `npm run typecheck`, `npm run build`, `npm run build -- --check-only`, `git
+      diff --exit-code plugins/codex/`, and targeted/Chrome unit + integration suites
+      pass with zero skips or regressions.
+
+
+      Recovery:
+
+      - Fix contract, bundle parity, or test failures in place within `allowed_paths`;
+      stop and report if an architectural contradiction is discovered.'
+    verification: npm run typecheck && npm run build && npm run build -- --check-only
+      && git diff --exit-code plugins/codex/ && LARVA_TEST_CHROME="/Applications/Google
+      Chrome.app/Contents/MacOS/Google Chrome" node --test tests/unit/supervisor.test.ts
+      tests/unit/codex-ui-and-plugin.test.ts tests/integration/pi-extension-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - src/runtime/supervisor.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/codex-panel-html.ts
+    - tests/unit/supervisor.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - l09l.gate_fix_1
+    agent: software-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-11-29T08:23:55.180523Z'
+    done_at: '2026-11-29T08:37:17.488889+00:00'
+    evidence: 'Artifact:
+
+      - Commit: bec53791f8ef53a78afade2fdf79ecd27238ef77 (ff onto v0.9; worktree removed;
+      +323/-97 lines across 8 files including plugins/codex/dist/*)
+
+
+      Changes:
+
+      - [L09L-RELOAD-AFTER-LEGACY-UPGRADE-REAPS-CANDIDATE] src/pi-extension.ts: retained
+      opaque pre-snapshot SessionContext only until real session replacement while
+      transferring the candidate SubagentSupervisor independently across same-session
+      reloads (baseline -> A -> B verified preserving task_id, run_epoch, lease, stall
+      deadline, and single natural terminal callback).
+
+      - [L09L-INTERACTION-WIRE-SHAPE] src/runtime/supervisor.ts, src/ui/pi-subagent-console-tui.ts,
+      src/ui/codex-panel-html.ts: normalized adopted pre-fix { seq, message_preview
+      } interaction rows (including rows appended post-adoption) into canonical {
+      id, message } rows with redaction, 600-code-point bound, and chronological order
+      intact.
+
+      - [L09L-LEGACY-DRAIN-DROPS-PINNED-PROMPT] src/runtime/supervisor.ts: copied
+      complete initial-prompt text for retained legacy epochs (including resumed epochs
+      sharing a task_id) into candidate outbox before detaching legacy source.
+
+      - [L09L-LEGACY-REGRESSION-NEEDS-UNFETCHED-GIT-OBJECT] tests/integration/pi-extension-surface.test.ts:
+      replaced git show 3cfbb565 with self-contained legacy-extension test double
+      verified in a depth-1 clone.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - Targeted suites -> 84/84 pass (0 skips) + Chrome check + depth-1 clone check
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift)
+
+      - npm pack --dry-run -> 7 files; 0 @earendil-works/pi-tui in .mjs; 0 YAML in
+      child-rpc-preload.mjs.'
+  - id: l09l.gate_fix_3
+    name: 'Gate Fix 3: Legacy-ABI Reload Spec, Stable Interaction Identity & Shared
+      Credential Redactor'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [L09L-LEGACY-CONTEXT-DOES-NOT-ADVANCE] design/larva-0.9-architecture.md (§2.3.3
+      line 169): codify the lossless legacy-ABI degradation rule — opaque pre-`exportReloadSnapshot()`
+      `SessionContext` instances (encapsulating private `PersonaLease` and committed
+      profile maps) are retained and rebound across same-session reloads until real
+      session replacement, while `SubagentSupervisor` transfers independently on every
+      reload (`baseline -> candidate A -> candidate B`); all snapshot-exporting `SessionContext`
+      instances use `SessionReloadSnapshot` (`schema_version: 1`) hydration.
+
+      - [L09L-INTERACTION-WIRE-SHAPE] src/runtime/supervisor.ts (`projectInteraction`,
+      `snapshotOf`): replace `String(seq)` fallback with stable per-entry identity
+      via `WeakMap<object, string>` (`entry.id` if non-empty string, else `entry.uplink_id`
+      if non-empty string, else memoized `randomUUID()` per entry object) so `old
+      ask -> current reply -> old ask` never collides across `status`, `wait`, pinned
+      views, or `25`-entry rollover; add discriminating regression in `tests/unit/supervisor.test.ts`
+      / `tests/integration/pi-extension-surface.test.ts`.
+
+      - [L09L-CODEX-CREDENTIAL-REDACTOR-DUPLICATED] src/core/redact.ts, src/runtime/child-rpc-client.ts,
+      src/runtime/supervisor.ts, src/ui/codex-panel-html.ts: extract one canonical
+      pure redaction + code-point clipping helper in `src/core/redact.ts`, use it
+      in `child-rpc-client.ts` and `supervisor.ts`, and inject/inline `redactPreview.toString()`
+      (or its shared constants/helper) into `codex-panel-html.ts` so zero duplicate
+      redaction regex definitions remain in `src/`; verify cached legacy Timeline
+      rows in `tests/unit/codex-ui-and-plugin.test.ts`.
+
+      - [BUILD-VERIFY] Rebuild `dist/` and `plugins/codex/dist/**` and verify zero
+      drift, packaging/isolation invariants, and targeted suites.
+
+
+      Implementation Notes:
+
+      - In `src/runtime/supervisor.ts`, `snapshotOf(run)` currently runs `structuredClone(run)`
+      before mapping `projectInteraction`: key the `WeakMap<object, string>` on the
+      original pre-clone entry object (projecting `run.interactions` before cloning
+      or mapping from original entries) so repeated `status`/`wait`/pinned reads return
+      the exact same memoized UUID per legacy row.
+
+      - Keep `src/core/redact.ts` strictly pure (zero side-effect I/O, zero runtime
+      npm deps, zero `@earendil-works/pi-tui` imports); if inlining `redactPreview.toString()`
+      into the browser script in `src/ui/codex-panel-html.ts`, ensure the inlined
+      function is self-contained (no uninlined closure references) so it executes
+      cleanly in the Codex panel runtime.
+
+
+      Boundary:
+
+      - Owner: software-engineer
+
+      - scope.allowed_paths: ["design/larva-0.9-architecture.md", "src/core/redact.ts",
+      "src/runtime/child-rpc-client.ts", "src/runtime/supervisor.ts", "src/ui/codex-panel-html.ts",
+      "plugins/codex/dist/**", "tests/unit/supervisor.test.ts", "tests/unit/codex-ui-and-plugin.test.ts",
+      "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Rollback class: reversible git commit.
+
+
+      Admit:
+
+      - `npm run typecheck`, `npm run build`, `npm run build -- --check-only`, `git
+      diff --exit-code plugins/codex/`, `npm pack --dry-run` (7 files, zero `@earendil-works/pi-tui`
+      in `.mjs`), and `node --test tests/unit/supervisor.test.ts tests/unit/codex-ui-and-plugin.test.ts
+      tests/integration/pi-extension-surface.test.ts` pass with zero skips or regressions.
+
+
+      Recovery:
+
+      - Fix contract, bundle parity, or test failures in place within `allowed_paths`;
+      stop and report if an architectural contradiction is discovered.'
+    verification: npm run typecheck && npm run build && npm run build -- --check-only
+      && git diff --exit-code plugins/codex/ && npm pack --dry-run && node --test
+      tests/unit/supervisor.test.ts tests/unit/codex-ui-and-plugin.test.ts tests/integration/pi-extension-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/supervisor.ts
+    - src/ui/codex-panel-html.ts
+    - tests/unit/supervisor.test.ts
+    - tests/unit/codex-ui-and-plugin.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - l09l.gate_fix_2
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-11-29T08:49:16.842615Z'
+    done_at: '2026-11-29T08:58:08.828773+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 8c67aa8f92f6da1b3c2e0ea53a04571c72a28e75 (ff onto v0.9; worktree removed;
+      +110/-151 lines across 11 files including src/core/redact.ts and plugins/codex/dist/*)
+
+
+      Changes (per Air software-architect PIVOT_PI_DOWN + SCOPE_BOUNDARY_CLOSE ruling):
+
+      - [L09L-LEGACY-CONTEXT-DOES-NOT-ADVANCE] design/larva-0.9-architecture.md: codified
+      that opaque pre-exportReloadSnapshot() SessionContext instances (08141db6/3cfbb565
+      and earlier) are retained/rebound across same-session reloads until real session
+      replacement while SubagentSupervisor transfers independently on every reload,
+      and snapshot-exporting SessionContexts hydrate fresh instances via SessionReloadSnapshot
+      v1.
+
+      - [L09L-INTERACTION-WIRE-SHAPE] src/runtime/supervisor.ts, src/ui/{pi-subagent-console-tui,codex-panel-html}.ts,
+      tests: deleted intra-phase EarlierInteraction / projectInteraction / { seq,
+      message_preview } compatibility shims and synthetic fixtures; kept one canonical
+      { id, direction, kind, message, created_at, uplink_id? } shape redacted & clipped
+      to 600 code points at ingest.
+
+      - [L09L-CODEX-CREDENTIAL-REDACTOR-DUPLICATED] src/core/redact.ts, src/runtime/{child-rpc-client,supervisor}.ts,
+      src/ui/codex-panel-html.ts: extracted single-authority redactCredentials in
+      src/core/redact.ts shared by child-rpc-client.ts and supervisor.ts, and deleted
+      duplicated browser regexes/fallbacks from codex-panel-html.ts.
+
+
+      Verification:
+
+      - npm run typecheck -> pass
+
+      - Chrome-enabled 3 requested suites -> 83/83 pass; MCP surface suite -> 14/14
+      pass
+
+      - npm run build && npm run build -- --check-only && git diff --exit-code plugins/codex/
+      -> pass (0 drift)
+
+      - npm pack --dry-run -> 7 files; 0 pi-tui in .mjs; 0 YAML in child-rpc-preload.mjs.'

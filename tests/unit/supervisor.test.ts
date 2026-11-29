@@ -67,7 +67,7 @@ async function setup(home: string) {
   const hook: { command?: (q: Frame, peer: Peer, reply: (data?: Frame, success?: boolean) => void) => boolean | void } = {};
   const server = createServer(sock => {
     sockets.add(sock); sock.on("error", () => {}); sock.on("close", () => sockets.delete(sock));
-    let peer: Peer, provider: string, model: string, thinking: string;
+    let peer: Peer, provider: string, model: string, thinking: string, steeringMode = "one-at-a-time";
     createInterface({ input: sock }).on("line", line => {
       const q = JSON.parse(line);
       if (q.hello) {
@@ -80,7 +80,8 @@ async function setup(home: string) {
       const reply = (data: Frame = {}, success = true) => peer.emit({ id: q.id, type: "response", command: q.type, success, data });
       if (hook.command?.(q, peer, reply)) return;
       switch (q.type) {
-        case "get_state": return reply({ model: { provider, id: model }, sessionFile: peer.hello.id, persona_id: peer.hello.persona, thinkingLevel: thinking, larvaChildRpcFrame: marker });
+        case "set_steering_mode": steeringMode = q.mode; return reply();
+        case "get_state": return reply({ steeringMode, model: { provider, id: model }, sessionFile: peer.hello.id, persona_id: peer.hello.persona, thinkingLevel: thinking, larvaChildRpcFrame: marker });
         case "set_model": provider = q.provider; model = q.modelId; return reply();
         case "set_thinking_level": thinking = q.level; return reply();
         case "switch_session": return reply({ cancelled: false });
@@ -94,7 +95,7 @@ async function setup(home: string) {
   const env: NodeJS.ProcessEnv = { HOME: home, TEST_SOCKET: path, LARVA_PI_CLI_SCRIPT: script, PI_CODING_AGENT_DIR: agent };
   const options = { home, env, extension: join(home, "extension.js"), preload };
   const supervisors = new Set<SubagentSupervisor>();
-  const make = (opts?: Options) => { const s = new SubagentSupervisor({ ...options, ...opts }); supervisors.add(s); return s; };
+  const make = (opts?: Options, Type = SubagentSupervisor) => { const s = new Type({ ...options, ...opts }); supervisors.add(s); return s; };
   const supervisor = make();
   const spawn = (extra = {}, s = supervisor) => s.spawn({ ...input, cwd: work, ...extra }, mcp) as Promise<SubagentAcceptedReceipt>;
   const header = (id: string, cwd: string) => writeFile(id, JSON.stringify({ type: "session", version: 3, cwd }) + "\n");
@@ -189,10 +190,11 @@ test("explicit base Pi directory overrides inherited directories without changin
 }));
 
 test("mismatched preload/route and rejected or handled prompts never produce an accepted receipt", () => fixture(async f => {
-  for (const mode of ["marker", "route", "handled", "rejected"]) {
+  for (const mode of ["marker", "route", "steering", "handled", "rejected"]) {
     f.hook.command = (q, p, reply) => {
-      if (q.type === "get_state" && (mode === "marker" || mode === "route")) {
-        reply({ sessionFile: p.hello.id, persona_id: "worker", model: { provider: "x", id: "two" }, thinkingLevel: "medium", larvaChildRpcFrame: mode === "route" ? marker : { ...marker, terminal: "agent_end" } }); return true;
+      if (q.type === "get_state" && ["marker", "route", "steering"].includes(mode)) {
+        reply({ sessionFile: p.hello.id, persona_id: "worker", model: { provider: "local", id: mode === "route" ? "two" : "one" }, thinkingLevel: "medium",
+          steeringMode: mode === "steering" ? "one-at-a-time" : "all", larvaChildRpcFrame: mode !== "marker" ? marker : { ...marker, terminal: "agent_end" } }); return true;
       }
       if (q.type === "prompt") {
         if (mode === "rejected") p.emit({ id: q.id, type: "response", command: q.type, success: false,
@@ -291,7 +293,7 @@ test("live telemetry publishes bounded text and tool history, then clears transi
   };
   const initial = await snapshot();
   assert.deepEqual([initial.model, initial.thinking, initial.task_preview, initial.tool_call_count], ["local/one", "medium", `Do ${"🌱".repeat(137)}`, 0]);
-  assert.deepEqual(s.liveCounts(), { running: 1, cancelling: 0 });
+  assert.deepEqual(s.liveCounts(), { running: 1, awaiting_input: 0, cancelling: 0 });
   const thinking = () => emit({ type: "message_update", assistantMessageEvent: { type: "thinking_start" } });
   await observing(run => run.live_thinking === true, thinking);
   const text = await observing(run => run.live_assistant_preview?.endsWith("end") === true, () => {
@@ -356,12 +358,134 @@ test("live telemetry publishes bounded text and tool history, then clears transi
     thinking(); emit({ type: "tool_execution_start", toolCallId: "pending", toolName: "example" });
   });
   const cancel = s.cancel({ task_ids: [receipt.task_id], reason: "settle active telemetry" });
-  assert.deepEqual(s.liveCounts(), { running: 0, cancelling: 1 });
+  assert.deepEqual(s.liveCounts(), { running: 0, awaiting_input: 0, cancelling: 1 });
   await cancel;
   const final = await snapshot();
-  assert.deepEqual(s.liveCounts(), { running: 0, cancelling: 0 });
+  assert.deepEqual(s.liveCounts(), { running: 0, awaiting_input: 0, cancelling: 0 });
   assert.equal(final.tool_call_count, 31);
   assert.deepEqual([final.status, final.active_tool, final.live_thinking, final.live_assistant_preview], ["cancelled", null, false, reset.live_assistant_preview]);
+}));
+
+test("send binds a FIFO to the observed epoch, checks encoded commands, and never retries a rejected prompt", { timeout: 5000 }, () => fixture(async f => {
+  const s = f.supervisor;
+  const gate = Promise.withResolvers<() => void>();
+  f.hook.command = (q, p, reply) => {
+    if (q.type !== "prompt") return;
+    gate.resolve(() => reply({ disposition: "started" })); return true;
+  };
+  const start = f.spawn(), release = await gate.promise, task_id = f.peers[0].hello.id;
+  const send = (message: string, extra = {}) => s.send({ task_id, message, ...extra }, "mcp");
+  await assert.rejects(send("too early"), err("LARVA_SESSION_BUSY"));
+  release(); const { run_epoch } = await start;
+  await assert.rejects(send("wrong run", { expected_run_epoch: "stale" }), err("LARVA_SESSION_BUSY"));
+  const peer = f.peers[0];
+  const requests: Frame[] = [], first = Promise.withResolvers<() => void>();
+  f.hook.command = (q, p, reply) => {
+    if (q.type !== "prompt") return;
+    requests.push(q);
+    if (requests.length === 1) first.resolve(() => p.emit({ type: "response", command: q.type, id: q.id, success: false,
+      error: "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry." }));
+    else reply({ disposition: "queued" });
+    return true;
+  };
+  const rejected = assert.rejects(send("/first"), err("LARVA_SESSION_BUSY"));
+  const follow = send("/second", { delivery: "follow_up", expected_run_epoch: run_epoch });
+  const third = send("/third");
+  const rejectFirst = await first.promise;
+  const observed = Promise.withResolvers<void>(), off = s.subscribe(observed.resolve);
+  try { peer.emit({ type: "larva_child_uplink", mode: "report", uplink_id: "seen", message: "first is held" }); await observed.promise; }
+  finally { off(); }
+  assert.equal(requests.length, 1);
+  rejectFirst(); await rejected;
+  assert.deepEqual(await follow, { status: "queued", task_id, run_epoch, delivery: "follow_up" });
+  assert.deepEqual(await third, { status: "queued", task_id, run_epoch, delivery: "steer" });
+  assert.deepEqual(requests.map(q => [q.streamingBehavior, q.message.split("\n").at(-1)]), [["steer", "/first"], ["followUp", "/second"], ["steer", "/third"]]);
+  assert.ok(requests.every(q => !q.message.startsWith("/")));
+  assert.ok(!peer.commands.some(q => q.type === "steer" || q.type === "follow_up"));
+  // The directive and JSON message fit without streamingBehavior, but not with it.
+  const header = requests[2].message.slice(0, -"/third".length);
+  const remaining = 1048576 - Buffer.byteLength(JSON.stringify({ type: "prompt", id: "99", message: header }));
+  await assert.rejects(send("x".repeat(remaining)), err("LARVA_BAD_INPUT")); assert.equal(requests.length, 3);
+  const disk = join(f.root, "disk.jsonl");
+  await assert.rejects(s.send({ task_id: disk, message: "missing" }), err("LARVA_SESSION_NOT_FOUND"));
+  await f.header(disk, f.work); await assert.rejects(s.send({ task_id: disk, message: "disk" }), err("LARVA_SESSION_NOT_ACTIVE"));
+  const stop = s.cancel({ task_ids: [task_id], reason: "stop" });
+  await assert.rejects(send("cancelling"), err("LARVA_SESSION_NOT_ACTIVE"));
+  await stop; await assert.rejects(send("terminal"), err("LARVA_SESSION_NOT_ACTIVE"));
+}));
+
+test("warm asks unblock spawn and wait, stop watchdogs, and send waits for a distinct next pause", { timeout: 5000 }, async t => fixture(async f => {
+  const s = f.supervisor;
+  const pause = (peer: Peer, id: string) => peer.emit({ type: "larva_child_paused", uplink_id: id, message: `question ${id} token=hidden` });
+  f.hook.command = (q, p, reply) => {
+    if (q.type !== "prompt") return;
+    reply({ disposition: "started" }); p.emit({ type: "agent_start" });
+    for (let i = 0; i < 26; i++) p.emit({ type: "larva_child_uplink", mode: "report", uplink_id: `r${i}`, message: `key=hidden ${"😀".repeat(610)}` });
+    pause(p, "one"); return true;
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const receipt = await s.spawn({ ...input, cwd: f.work, no_progress_timeout_ms: 120000, stall_alert_ms: 60000, wait_for_completion: true }, mcp);
+    assert.equal(receipt.status, "awaiting_input");
+    const { task_id, run_epoch } = receipt;
+    assert.equal(receipt.pending_input.message, "question one [REDACTED]");
+    t.mock.timers.tick(240000);
+    const { runs: [paused], ready, timed_out, awaiting_input } = await s.wait({ task_ids: [task_id], timeout_ms: 0 });
+    assert.deepEqual([ready, timed_out, awaiting_input], [false, false, true]);
+    assert.deepEqual(s.liveCounts(), { running: 0, awaiting_input: 1, cancelling: 0 });
+    assert.equal(paused.interactions?.length, 25); assert.equal(paused.interactions?.[0].uplink_id, "r2");
+    const interactions = paused.interactions!;
+    assert.equal(new Set(interactions.map(item => item.id)).size, 25);
+    assert.ok(interactions.every(item => typeof item.id === "string" && item.id.length > 0));
+    assert.deepEqual(Object.keys(interactions[0]).sort(), ["created_at", "direction", "id", "kind", "message", "uplink_id"]);
+    assert.equal([...interactions[0].message].length, 600); assert.doesNotMatch(JSON.stringify(interactions), /hidden/);
+    assert.equal((await s.commitProfile("default"))[0].state, "in_flight_until_run_settles");
+    const peer = f.peers[0], cmd = Promise.withResolvers<void>();
+    f.hook.command = (q, p, reply) => {
+      if (q.type !== "prompt") return;
+      // Both the old pre-ack pause and a repeated old identity are ineligible.
+      pause(p, "one"); reply({ disposition: "started" }); p.emit({ type: "agent_start" }); pause(p, "one"); cmd.resolve(); return true;
+    };
+    const sent = s.send({ task_id, message: "reply password=hidden", wait_for_completion: true });
+    await cmd.promise;
+    const same = await s.wait({ task_ids: [task_id], timeout_ms: 1000 });
+    assert.equal(same.runs[0].pending_input?.uplink_id, "one");
+    peer.emit({ type: "agent_start" }); pause(peer, "two");
+    const next = await sent; assert.equal(next.status, "awaiting_input");
+    assert.equal(next.run_epoch, run_epoch); assert.equal(next.pending_input.uplink_id, "two");
+    assert.deepEqual((await s.status({ task_id })).runs[0].interactions?.slice(-5).map(({ direction, kind, message, uplink_id }) =>
+      [direction, kind, message, uplink_id]), [
+      ["child_to_parent", "report", interactions.at(-2)!.message, "r25"],
+      ["child_to_parent", "ask", "question one [REDACTED]", "one"],
+      ["parent_to_child", "steer", "reply [REDACTED]", undefined],
+      ["child_to_parent", "ask", "question one [REDACTED]", "one"],
+      ["child_to_parent", "ask", "question two [REDACTED]", "two"],
+    ]);
+    const waking = Promise.withResolvers<void>(), off = s.subscribe(() => { if (s.liveCounts().running) waking.resolve(); });
+    try { peer.emit({ type: "agent_start" }); await waking.promise; } finally { off(); }
+    assert.equal((await s.status({ task_id })).runs[0].pending_input, null);
+    t.mock.timers.tick(59000);
+    f.hook.command = (q, _, reply) => { if (q.type === "prompt") { reply({ disposition: "queued" }); return true; } };
+    await s.send({ task_id, message: "queued" }); t.mock.timers.tick(1000);
+    assert.equal((await s.status({ task_id })).runs[0].phase, "stall_suspected");
+    const waiting = s.wait({ task_ids: [task_id] }, "pi"); pause(peer, "three");
+    assert.equal((await waiting).awaiting_input, true);
+    t.mock.timers.tick(180000);
+    f.hook.command = (q, _, reply) => { if (q.type === "prompt") { reply({ disposition: "started" }); return true; } };
+    assert.equal((await s.send({ task_id, message: "resume without a progress frame" })).status, "started");
+    t.mock.timers.tick(60000);
+    assert.equal((await s.status({ task_id })).runs[0].phase, "stall_suspected");
+    // Rejection cannot discard a pause that arrived with the send still in flight.
+    f.hook.command = (q, p) => { if (q.type === "prompt") {
+      pause(p, "four"); p.emit({ type: "response", command: q.type, id: q.id, success: false,
+        error: "Cannot submit a prompt while compaction is in progress." }); return true;
+    } };
+    await assert.rejects(s.send({ task_id, message: "not accepted" }), err("LARVA_SESSION_BUSY"));
+    assert.equal((await s.status({ task_id })).runs[0].pending_input?.uplink_id, "four");
+    f.hook.command = (q, p, reply) => { if (q.type === "prompt") { reply({ disposition: "started" }); p.emit({ type: "agent_start" }); p.emit({ type: "agent_settled", aborted: false }); return true; } };
+    const final = await s.send({ task_id, message: "finish", wait_for_completion: true });
+    assert.equal(final.status, "success"); assert.equal(final.result_text, `result-${peer.hello.pid}`);
+  } finally { t.mock.timers.reset(); }
 }));
 
 test("callback barrier requires the consuming assistant settlement; alerts and failed/stale/suppressed callbacks cannot park it", () => {
@@ -520,7 +644,7 @@ test("abort interrupts roots admission and an output RPC without changing settle
   const outputRequested = Promise.withResolvers<void>();
   f.hook.command = (q, _, reply) => {
     if (q.type === "get_state") { reply({ model: { provider: "local", id: "one", reasoning: false },
-      sessionFile: f.peers[0].hello.id, persona_id: "worker", thinkingLevel: "off", larvaChildRpcFrame: marker }); return true; }
+      sessionFile: f.peers[0].hello.id, persona_id: "worker", thinkingLevel: "off", steeringMode: "all", larvaChildRpcFrame: marker }); return true; }
     if (q.type === "get_last_assistant_text") { outputRequested.resolve(); return true; }
   };
   const run = await f.spawn();
@@ -626,7 +750,7 @@ test("profile fence updates starting children only and reports a captured epoch 
   const hold = Promise.withResolvers<() => void>();
   f.hook.command = (q, p, reply) => {
     if (q.type !== "get_state") return;
-    f.hook.command = undefined; hold.resolve(() => reply({ persona_id: "worker", model: { provider: "local", id: "one" }, sessionFile: p.hello.id, thinkingLevel: "medium", larvaChildRpcFrame: marker })); return true;
+    f.hook.command = undefined; hold.resolve(() => reply({ persona_id: "worker", model: { provider: "local", id: "one" }, sessionFile: p.hello.id, thinkingLevel: "medium", steeringMode: "all", larvaChildRpcFrame: marker })); return true;
   };
   const starting = f.spawn(); const release = await hold.promise;
   const fleet = f.supervisor.captureFleet();
@@ -634,13 +758,13 @@ test("profile fence updates starting children only and reports a captured epoch 
   const switched = f.supervisor.commitProfile("fast", fleet); release(); const next = await starting;
   const rows = Object.fromEntries((await switched).map(r => [r.task_id, r.state]));
   assert.deepEqual(rows, { [ended.task_id]: "ended_during_switch", [live.task_id]: "in_flight_until_run_settles", [next.task_id]: "fenced_for_startup" });
-  assert.ok(!f.peers[0].commands.some(q => q.type === "set_model")); assert.deepEqual(f.peers[2].commands.map(q => q.type), ["get_state", "set_model", "set_thinking_level", "get_state", "prompt"]);
+  assert.ok(!f.peers[0].commands.some(q => q.type === "set_model")); assert.deepEqual(f.peers[2].commands.map(q => q.type), ["set_steering_mode", "get_state", "set_model", "set_thinking_level", "get_state", "prompt"]);
   assert.equal((await f.supervisor.status({ task_id: live.task_id })).runs[0].model, "local/one");
   assert.equal((await f.supervisor.status({ task_id: next.task_id })).runs[0].model, "local/two");
   await f.spawn(); assert.ok(f.peers[3].hello.argv.includes("local/two"));
   const failedFence = Promise.withResolvers<() => void>();
   f.hook.command = (q, p, reply) => {
-    if (q.type === "get_state") { failedFence.resolve(() => reply({ persona_id: "worker", model: { provider: "local", id: "two" }, sessionFile: p.hello.id, thinkingLevel: "medium", larvaChildRpcFrame: marker })); return true; }
+    if (q.type === "get_state") { failedFence.resolve(() => reply({ persona_id: "worker", model: { provider: "local", id: "two" }, sessionFile: p.hello.id, thinkingLevel: "medium", steeringMode: "all", larvaChildRpcFrame: marker })); return true; }
     if (q.type === "set_model") { reply({}, false); return true; }
   };
   const rejected = assert.rejects(f.spawn(), err("LARVA_CHILD_PROTOCOL_FAILED"));
@@ -689,8 +813,68 @@ test("rebinding to a replacement session retires the old run without delivering 
   await assert.rejects(access(`${receipt.task_id}.lock`), err("ENOENT"));
 }));
 
+test("reloaded fleets route paused replies and retain callback, publication, and cleanup ownership independently", { timeout: 5000 }, () => fixture(async f => {
+  const publishing = Promise.withResolvers<void>(), publish = Promise.withResolvers<void>();
+  let s = f.make({ writeOutput: async (_, text) => { publishing.resolve(); await publish.promise; return { output_state: "inline", result_text: text }; } });
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "parent", activePersona: { can_spawn: true } };
+  const messages: Parameters<NativeBinding["steer"]>[0][] = [], binding = { sessionKey: ctx.sessionKey, steer(m: typeof messages[number]) { messages.push(m); } };
+  const reload = () => { s.beginReload(); const next = f.make(); next.adoptReloadSource(s); s = next; };
+  s.rebind(binding); await f.config({ subagent: { max_active_runs: 1 } });
+  const { task_id, run_epoch } = await s.spawn(input, ctx), peer = f.peers[0];
+  const evidence = join(peer.hello.root, "descendants", "unconfirmed.json");
+  try {
+    const beforeReport = Promise.withResolvers<void>(), off = s.subscribe(beforeReport.resolve);
+    try {
+      peer.emit({ type: "larva_child_uplink", mode: "report", uplink_id: "before", message: "key=private before reload" });
+      await beforeReport.promise;
+    } finally { off(); }
+    const before = (await s.status({ task_id })).runs[0].interactions!;
+    reload();
+    peer.emit({ type: "larva_child_uplink", mode: "report", uplink_id: "r", message: "password=private " + "😀".repeat(600) });
+    peer.emit({ type: "larva_child_paused", uplink_id: "a", message: "answer?" });
+    const paused = await s.wait({ task_ids: [task_id] });
+    assert.equal(paused.awaiting_input, true);
+    const history = paused.runs[0].interactions!;
+    assert.deepEqual(history.slice(0, 1), before);
+    assert.deepEqual(history.map(({ kind, message }) => [kind, message]), [
+      ["report", "[REDACTED] before reload"], ["report", "[REDACTED] " + "😀".repeat(589)], ["ask", "answer?"],
+    ]);
+    assert.equal(new Set(history.map(row => row.id)).size, 3);
+    assert.equal(messages.length, 1);
+    reload(); s.rebind(binding); s.rebind(binding);
+    const pinned = await s.pinned(task_id, run_epoch);
+    assert.ok("status" in pinned);
+    assert.deepEqual(pinned.interactions, history);
+    assert.deepEqual((await s.status({ scope: "active" })).runs[0].interactions, history);
+    assert.deepEqual(messages.map(m => [m.customType, m.details.mode, m.details.message]), [
+      ["larva-subagent-uplink", "report", "[REDACTED] before reload"],
+      ["larva-subagent-uplink", "report", "[REDACTED] " + "😀".repeat(600)], ["larva-subagent-uplink", "ask", "answer?"],
+    ]);
+    await assert.rejects(f.spawn({}, s), err("LARVA_CHILD_START_FAILED"));
+    assert.equal((await s.commitProfile("default"))[0].state, "in_flight_until_run_settles");
+    await writeFile(evidence, JSON.stringify({ pid: process.pid }));
+    assert.equal((await s.send({ task_id, expected_run_epoch: run_epoch, message: "yes" }, "pi")).status, "started");
+    assert.deepEqual(s.liveCounts(), { running: 1, awaiting_input: 0, cancelling: 0 });
+    peer.emit({ type: "agent_settled", aborted: false });
+    assert.equal((await s.wait({ task_ids: [task_id] }, "pi")).runs[0].output_state, "pending");
+    await publishing.promise; // Do not abort the live RPC text read; only artifact publication is held.
+    assert.equal((await s.cancel({ task_ids: [task_id], reason: "join" })).results[0].outcome, "cleanup_unconfirmed");
+    reload(); await assert.rejects(f.spawn({}, s), err("LARVA_CHILD_START_FAILED"));
+    assert.equal((await s.status({ task_id })).runs[0].cleanup_unconfirmed, true);
+    await rm(evidence); assert.equal((await s.cancel({ task_ids: [task_id], reason: "retry" })).results[0].outcome, "already_terminal");
+    assert.equal((await s.status({ scope: "active" })).runs.length, 0);
+    publish.resolve();
+    assert.equal((await s.wait({ task_ids: [task_id] })).terminal_outputs[task_id].result_text, `result-${peer.hello.pid}`);
+    reload(); s.rebind(binding);
+    assert.deepEqual(messages.map(m => m.customType), ["larva-subagent-uplink", "larva-subagent-uplink", "larva-subagent-uplink", "larva-subagent-result"]);
+    const resumed = await f.spawn({ task_id }, s); assert.notEqual(resumed.run_epoch, run_epoch);
+    assert.equal((await s.pinned(task_id, run_epoch)).output_state, "inline");
+    assert.equal((await s.status()).startup_failures.length, 2);
+  } finally { publish.resolve(); await rm(evidence, { force: true }); }
+}));
+
 test("native reload callback delivery survives eviction of the oldest replay epoch", { timeout: 12000 }, () => fixture(async f => {
-  const s = f.make();
+  let s = f.make();
   const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "burst", activePersona: { can_spawn: true } };
   const messages: Parameters<NativeBinding["steer"]>[0][] = [];
   const binding: NativeBinding = { sessionKey: ctx.sessionKey, steer(message) { messages.push(message); } };
@@ -698,7 +882,12 @@ test("native reload callback delivery survives eviction of the oldest replay epo
   s.beginReload();
   const receipts: SubagentAcceptedReceipt[] = [];
   for (let i = 0; i < 26; i++) {
-    const receipt = await s.spawn(input, ctx) as SubagentAcceptedReceipt;
+    if (i === 5 || i === 18) {
+      const next = f.make(); next.adoptReloadSource(s); s = next;
+    }
+    // The final two retained epochs share a transcript but not a prompt.
+    const receipt = await s.spawn({ ...input, task: i < 24 ? input.task : `prompt ${i}: ` + "🍎".repeat(4002) + ` tail ${i}`,
+      ...(i === 25 && { task_id: receipts[24].task_id }) }, ctx) as SubagentAcceptedReceipt;
     receipts.push(receipt);
     f.peers[i].emit({ type: "agent_settled", aborted: false });
     await s.wait({ task_ids: [receipt.task_id] });
@@ -712,11 +901,34 @@ test("native reload callback delivery survives eviction of the oldest replay epo
   assert.deepEqual(messages.map(m => m.details.callback_id), receipts.map(r => r.run_epoch));
   assert.deepEqual([messages[0].details.persona_id, messages[0].details.phase, messages[0].details.result_text],
     ["worker", "success", `result-${f.peers[0].hello.pid}`]);
+
+  s.beginReload();
+  const candidate = f.make();
+  candidate.drainReloadSource(s);
+  const checkPrompts = async () => {
+    for (const i of [24, 25]) {
+      const { task_id, run_epoch } = receipts[i];
+      const prompt = { task_id, run_epoch, source: "prompt" as const };
+      const prefix = `prompt ${i}: `;
+      const head = await candidate.readRunTextSlice({ ...prompt, length: prefix.length + 1 });
+      const tail = await candidate.readRunTextSlice({ ...prompt, offset: prefix.length + 4002 + 1 });
+      assert.equal(head.state === "ok" && head.text, `prompt ${i}: 🍎`);
+      assert.equal(tail.state === "ok" && tail.text, `tail ${i}`);
+    }
+    assert.deepEqual(await candidate.readRunTextSlice({ task_id: oldest.task_id, run_epoch: oldest.run_epoch, source: "prompt" }), { state: "unavailable" });
+  };
+  await checkPrompts();
+  const drained = Promise.withResolvers<void>();
+  const off = candidate.subscribe(drained.resolve);
+  try { candidate.rebind(binding); await drained.promise; } finally { off(); }
+  // Shutdown closes old admission; a retained delegate alone would pass the slice checks.
+  await assert.rejects(f.spawn({}, s), err("LARVA_CHILD_START_FAILED"));
+  await checkPrompts();
 }));
 
 test("native reload retains watchdog deadlines, progress episodes, epoch and one terminal callback", async t => fixture(async f => {
   const old: string[] = [], messages: Frame[] = [];
-  const s = f.supervisor;
+  let s = f.supervisor;
   s.rebind({ sessionKey: "pi-a", steer(m) { old.push(m.customType); } });
   const binding: NativeBinding = { sessionKey: "pi-a", steer(m) { messages.push(m); } };
   const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "pi-a", activePersona: { can_spawn: true } };
@@ -724,6 +936,9 @@ test("native reload retains watchdog deadlines, progress episodes, epoch and one
   try {
     const receipt = await s.spawn({ ...input, no_progress_timeout_ms: 120000, stall_alert_ms: 60000 }, ctx);
     t.mock.timers.tick(59000); s.beginReload();
+    const url = new URL("../../src/runtime/supervisor.ts?native-reload", import.meta.url);
+    const { SubagentSupervisor: Reloaded } = await import(url.href) as typeof import("../../src/runtime/supervisor.ts");
+    const next = f.make(undefined, Reloaded); next.adoptReloadSource(s); s = next;
     s.rebind(binding);
     assert.equal((await s.status({ task_id: receipt.task_id })).runs[0].run_epoch, receipt.run_epoch);
     t.mock.timers.tick(1000); assert.deepEqual(messages.map(m => m.customType), ["larva-subagent-alert"]);

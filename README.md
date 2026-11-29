@@ -35,8 +35,10 @@ For a named file, its stem is the persona ID. Equivalent Markdown (`.md`) and JS
 ## Surfaces
 
 - **CLI:** `larva persona validate`, `put`, `get`, `list`, and `rm` manage definitions; `larva doctor` checks setup; `larva gc` cleans up inactive state. These commands print human-readable summaries by default or JSON with `--json`. Use `--help` on any subcommand, including `larva mcp --help` without starting the server.
-- **Native Pi:** `🎭` shows persona state and `🤖` shows active subagent counts. In an idle TUI, `/larva-persona`, `/larva-mode`, and `/larva-model-map` open selectors; add `--status` to inspect without changing anything. `/larva-subagent` opens the five-tab console. The extension registers seven model-facing tools, subject to persona policy and session mode.
-- **External MCP:** `larva mcp` serves six model-facing tools over stdio. The Codex marketplace plugin in `plugins/codex/` bundles its own server and a four-tab fullscreen console. Pi is still required to run children.
+- **Native Pi:** `🎭` shows persona state and `🤖` shows nonzero counts for running, awaiting input (`❓`), and cancelling (`🛑`). In an idle TUI, `/larva-persona`, `/larva-mode`, and `/larva-model-map` open selectors; add `--status` to inspect without changing anything. `/larva-subagent` opens the five-tab console. The extension defines nine model-facing tools across session types, subject to persona policy and session mode. In launched children, `larva_parent` bypasses the allowlist, but deny rules still win.
+- **External MCP:** `larva mcp` serves seven model-facing tools over stdio. The Codex marketplace plugin in `plugins/codex/` bundles its own server and a four-tab fullscreen console. Pi is still required to run children.
+
+In Pi and MCP, use `larva_subagent_send` to steer an active child or reply to a child paused in `awaiting_input`. A known but inactive session returns `LARVA_SESSION_NOT_ACTIVE`. Both consoles let you inspect pending input and cancel the paused run; neither provides a reply input.
 
 Start with the [user guide](docs/guides/USER_GUIDE.md) or the [operator guide](docs/guides/USAGE.md). See the [documentation index](docs/README.md) for all guides and reference documents. The [0.9 architecture specification](design/larva-0.9-architecture.md) is the binding contract.
 

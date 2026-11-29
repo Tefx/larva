@@ -1,4 +1,4 @@
-import { LarvaError } from "../core/errors.ts";
+import { isLarvaError, LarvaError } from "../core/errors.ts";
 import { isValidPersonaId } from "../core/persona.ts";
 import type {
   PersonaLease, PersonaSwitchToolInput, PersonaSwitchToolOutput, SwitchConfirmationChoice, SwitchMode,
@@ -72,7 +72,7 @@ export async function larva_persona_switch(
     assertSoloCall(request, ctx);
     return await execute(request);
   } catch (error) {
-    return { ok: false, error: error instanceof LarvaError ? error : new LarvaError("LARVA_INTERNAL_ERROR", "Persona switch failed.") };
+    return { ok: false, error: isLarvaError(error) ? error : new LarvaError("LARVA_INTERNAL_ERROR", "Persona switch failed.") };
   }
 }
 
@@ -111,9 +111,16 @@ export async function confirmSwitch(
 
 /** Tracks the first borrow pre-image and one outstanding continuation dispatch. */
 export class PersonaLeaseState {
-  origin: PersonaLease | null = null;
-  #count = 0;
+  origin: PersonaLease | null;
+  #count: number;
   #continuation: PendingContinuation | null = null;
+
+  constructor(origin: PersonaLease | null = null, autonomousChain = 0) {
+    this.origin = origin;
+    this.#count = autonomousChain;
+  }
+
+  get autonomousChain(): number { return this.#count; }
 
   assertAllowed(mode: SwitchMode, changing: boolean): void {
     if (mode === "manual") throw new LarvaError("LARVA_TOOL_DENIED", "Autonomous persona switching is disabled.");

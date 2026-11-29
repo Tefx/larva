@@ -185,6 +185,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         const location = () => fields(["Task ID", current.task_id], ["Workspace", current.cwd]);
         switch (activeTab()) {
           case "Summary": return [
+            ...(run?.pending_input ? fieldLines("Pending input", run.pending_input.message, inner, text => theme.fg("warning", theme.bold(text)), 16) : []),
             ...rule("Run"), ...("run_epoch" in current ? fields(["Status", `${current.status} · ${current.phase}`], ["Persona", current.persona_id],
               ["Route", `${current.model ?? "unknown"} · thinking: ${current.thinking ?? "unknown"}`]) : fields(["Status", diskStatus(current)])),
             ...rule("Prompt"), ...fields(["Task", run?.task_preview ?? "Open the Prompt tab"]),
@@ -212,6 +213,11 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
                 ...[item.output_preview, item.error_preview].filter((preview): preview is string => !!preview)
                   .map(preview => dim(`    ${terminalText(preview)}`)),
               ]),
+              ...(run?.interactions ?? []).flatMap(item => {
+                const direction = item.direction === "child_to_parent" ? "Child → parent" : "Parent → child";
+                const label = `⇄ ${direction} · ${item.kind.replaceAll("_", " ")}`;
+                return wrapTextWithAnsi(`${theme.fg(item.kind === "ask" ? "warning" : "accent", label)} · ${terminalText(item.message)}`, inner);
+              }),
               ...(terminal ? [theme.fg(terminal === "failed" ? "error" : terminal === "success" ? "success" : "warning",
                 theme.bold(`${terminalMarker[terminal]} ${terminal}`))] : []),
             ];

@@ -1,21 +1,23 @@
+import { randomUUID } from "node:crypto";
 import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { piActivityResult, inspectSubagentActivity } from "../activity/inspector.ts";
-import { toErrorEnvelope } from "../core/errors.ts";
+import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { isRecord } from "../core/predicates.ts";
-import type { ActivityQuery, PersonasToolInput, SubagentCancelToolInput, SubagentStatusToolInput, SubagentToolInput, SubagentWaitToolInput } from "../core/types.ts";
+import type { ActivityQuery, ParentToolInput, PersonasToolInput, SubagentCancelToolInput, SubagentSendToolInput, SubagentStatusToolInput, SubagentToolInput, SubagentWaitToolInput } from "../core/types.ts";
 import type { PersonaSwitchContext } from "../runtime/persona-lease.ts";
+import { PARENT_UPLINK_STATUS_KEY } from "../runtime/settlement-barrier.ts";
 import type { SessionContext } from "../runtime/session-context.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import type { PersonaStore } from "../store/persona-store.ts";
 import { confirmPersonaSwitch } from "../ui/pi-selector-tui.ts";
 import { piToolRenderers } from "../ui/pi-message-views.ts";
-import { admitToolInput, commonToolSchemas, personaSwitchSchema, type Schema } from "./tool-schemas.ts";
+import { admitToolInput, commonToolSchemas, parentToolSchema, personaSwitchSchema, type Schema } from "./tool-schemas.ts";
 
 function waitWithProgress(supervisor: SubagentSupervisor, input: SubagentWaitToolInput, signal?: AbortSignal, update?: AgentToolUpdateCallback) {
   let previous = "";
   return supervisor.wait(input, "pi", signal, update && (runs => {
-    const details = { runs: runs.map(({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, started_at, updated_at }) =>
-      ({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, started_at, updated_at })), ready: false, timed_out: false };
+    const details = { runs: runs.map(({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, pending_input, started_at, updated_at }) =>
+      ({ task_id, run_epoch, persona_id, status, phase, output_state, tool_call_count, active_tool, pending_input, started_at, updated_at })), ready: false, timed_out: false };
     const signature = JSON.stringify(details);
     if (signature === previous) return;
     previous = signature;
@@ -27,7 +29,7 @@ function waitWithProgress(supervisor: SubagentSupervisor, input: SubagentWaitToo
 export function registerPiTools(pi: ExtensionAPI, bindings: {
   current(): { session: SessionContext; supervisor: SubagentSupervisor; personas: PersonaStore; key: string };
   authorize(name: string): Promise<void>;
-}) {
+}, launchedChild = false) {
   const active = new Set<string>();
   const observed = new Set<string>();
   pi.on("turn_start", () => observed.clear());
@@ -38,8 +40,16 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
     catch (error) { return { block: true, reason: JSON.stringify(toErrorEnvelope(error)) }; }
   });
 
+  const toolBatch = (ctx: ExtensionContext) => {
+    const assistant = ctx.sessionManager.getBranch().findLast(e => e.type === "message" && e.message.role === "assistant");
+    return {
+      assistantCallIds: assistant?.type === "message" && assistant.message.role === "assistant"
+        ? assistant.message.content.flatMap(part => part.type === "toolCall" ? [part.id] : []) : [],
+      activeCallIds: [...active], observedCallIds: [...observed],
+    };
+  };
   type Invocation = ReturnType<typeof bindings.current>;
-  type ToolName = keyof typeof commonToolSchemas | "larva_persona_switch";
+  type ToolName = keyof typeof commonToolSchemas | "larva_persona_switch" | "larva_parent";
   function register<Input>(name: ToolName, description: string, schema: Schema, run: (input: Input, state: Invocation,
     ctx: ExtensionContext, toolCallId: string, signal?: AbortSignal, update?: AgentToolUpdateCallback) => unknown,
     acceptedGuidance?: string) {
@@ -77,14 +87,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
     async (input, { session }, ctx, toolCallId, signal) => {
       const request: PersonaSwitchContext = {
         mode: ctx.mode === "json" ? "print" : ctx.mode, toolCallId, signal,
-        toolBatch() {
-          const assistant = ctx.sessionManager.getBranch().findLast(e => e.type === "message" && e.message.role === "assistant");
-          return {
-            assistantCallIds: assistant?.type === "message" && assistant.message.role === "assistant"
-              ? assistant.message.content.flatMap(part => part.type === "toolCall" ? [part.id] : []) : [],
-            activeCallIds: [...active], observedCallIds: [...observed],
-          };
-        },
+        toolBatch: () => toolBatch(ctx),
         confirm: ctx.mode === "tui" && ctx.hasUI ? confirmPersonaSwitch(ctx, session.activePersona?.id ?? null) : undefined,
       };
       const outcome = await session.larva_persona_switch(input, request);
@@ -102,6 +105,22 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
     commonToolSchemas.larva_subagent, (input, { supervisor, session, key }, ctx) => supervisor.spawn(input, {
       surface: "pi", cwd: ctx.cwd, sessionKey: key, activePersona: session.activePersona, selfTaskId: ctx.sessionManager.getSessionFile(),
     }), "Accepted, not finished. Continue independent work; Pi will push a larva-subagent-result callback. Do not sleep-poll. Reuse the exact task_id with larva_subagent_wait for bounded readiness checks, larva_subagent_status for state, or larva_subagent_activity for recorded tool activity.");
+  register<SubagentSendToolInput>("larva_subagent_send", "Steer an active child, queue a follow-up, or reply to its pending question.",
+    commonToolSchemas.larva_subagent_send, (input, { supervisor }, _ctx, _id, signal) => supervisor.send(input, "pi", signal));
+  if (launchedChild) register<ParentToolInput>("larva_parent", "Report progress or ask your parent for input. An ask must be the only tool call in the assistant turn.",
+    parentToolSchema, ({ mode, message }, _state, ctx, id, signal) => {
+      if (mode === "ask") {
+        const { assistantCallIds, activeCallIds, observedCallIds } = toolBatch(ctx);
+        if (assistantCallIds.length !== 1 || assistantCallIds[0] !== id
+            || activeCallIds.some(other => other !== id) || observedCallIds.some(other => other !== id)) {
+          throw new LarvaError("LARVA_BAD_INPUT", "larva_parent ask requires a solo tool call in the assistant turn.");
+        }
+      }
+      signal?.throwIfAborted();
+      const uplink_id = randomUUID();
+      ctx.ui.setStatus(PARENT_UPLINK_STATUS_KEY, JSON.stringify({ mode, uplink_id, message }));
+      return mode === "ask" ? { status: "awaiting_parent", uplink_id, terminate: true } : { status: "emitted", uplink_id };
+    });
   register<SubagentWaitToolInput>("larva_subagent_wait", "Observe readiness of exact task IDs without changing their watchdogs.",
     commonToolSchemas.larva_subagent_wait, (input, { supervisor }, _ctx, _id, signal, update) => waitWithProgress(supervisor, input, signal, update));
   register<SubagentStatusToolInput>("larva_subagent_status", "Inspect local runs or recorded disk sessions by exact task ID or scope.",

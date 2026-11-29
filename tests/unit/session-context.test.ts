@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { transformSync } from "esbuild";
 import larvaExtension from "../../src/pi-extension.ts";
 import { parseLarvaConfig } from "../../src/core/config.ts";
-import { LarvaError } from "../../src/core/errors.ts";
+import { isLarvaError, LarvaError } from "../../src/core/errors.ts";
 import { parseModelMapDoc } from "../../src/core/model-map.ts";
 import type { ModelMapEntry, SwitchConfirmationChoice, ThinkingLevel } from "../../src/core/types.ts";
 import type { PersonaSwitchContext, PersonaSwitchOutcome } from "../../src/runtime/persona-lease.ts";
@@ -85,17 +89,15 @@ async function fixture(t: TestContext, { recordRoute, ...options }: Pick<Constru
     report: event => { events.push(event); },
     ...(recordRoute && { readBranch: () => history.slice(), readHistory: () => history.slice() }),
   };
-  const session = new SessionContext({
-    personas, adapter, ...options,
-    loadProfile: async name => {
-      loaded.push(name);
-      if (name === "alternate") return parseModelMapDoc({ models: {
-        "test/alpha": model("alt-alpha"), "test/beta": model("alt-beta"),
-      } });
-      return undefined;
-    },
-  });
-  return { home, session, personas, adapter, entries, history, events, writes, loaded, userRoute, faults };
+  const loadProfile = async (name: string) => {
+    loaded.push(name);
+    if (name === "alternate") return parseModelMapDoc({ models: {
+      "test/alpha": model("alt-alpha"), "test/beta": model("alt-beta"),
+    } });
+    return undefined;
+  };
+  const session = new SessionContext({ personas, adapter, ...options, loadProfile });
+  return { home, session, personas, adapter, entries, history, events, writes, loaded, userRoute, faults, loadProfile };
 }
 
 test("native startup chooses flags, then current branch, then config; reload preserves current authority", async t => {
@@ -128,6 +130,158 @@ test("native startup chooses flags, then current branch, then config; reload pre
   await restored.session.initialize(parseLarvaConfig({}));
   assert.equal(restored.session.activePersona, null);
   assert.equal(restored.session.switchMode, "confirm");
+});
+
+test("reload snapshot preserves the committed Persona value and startup authority, even with invalid config", async t => {
+  const { session, home, personas, adapter, userRoute, writes } = await fixture(t, { flags: { persona: "alpha", mode: "free" } });
+  const config = parseLarvaConfig({ switch_mode: "confirm", subagent: { extension_sources: ["example"] } });
+  await session.initialize(config);
+  await session.setMode("auto");
+  userRoute(pair("native-override", "xhigh"));
+  const committed = await personas.get("alpha");
+  const snapshot = await session.exportReloadSnapshot();
+  assert.equal(snapshot.schema_version, 1);
+  assert.deepEqual(snapshot.activePersona, committed);
+  assert.notEqual(snapshot.activePersona?.tools, session.activePersona?.tools);
+  assert.deepEqual(snapshot.flags, { persona: "alpha", mode: "free" });
+  assert.equal(snapshot.modeOverride, "auto");
+  assert.equal(snapshot.lease, null);
+  const options = { personas: new PersonaStore(home), adapter, loadProfile: async () => assert.fail("Unexpected profile lookup") };
+  const before = writes.slice();
+  const { spec_digest: _digest, ...personaInput } = committed;
+  await personas.put("-", { stdinText: JSON.stringify({ ...personaInput, prompt: "Edited prompt" }) });
+  const edited = SessionContext.fromReloadSnapshot(snapshot, options, config);
+  assert.deepEqual(edited.activePersona, committed);
+  await personas.rm(["alpha"]);
+  const degraded = SessionContext.fromReloadSnapshot(snapshot, options, undefined);
+  assert.deepEqual(degraded.activePersona, committed);
+  assert.deepEqual(degraded.config, config);
+  assert.equal(degraded.switchMode, "manual");
+  failure(await degraded.larva_persona_switch(request, ctx), "LARVA_TOOL_DENIED");
+  assert.equal(await degraded.setMode("free"), "manual");
+  assert.deepEqual(adapter.readRoute(), pair("native-override", "xhigh"));
+  assert.deepEqual(writes, before);
+
+  snapshot.activePersona?.tools.deny.push("read");
+  snapshot.config?.subagent.extension_sources.push("other");
+  assert.deepEqual(degraded.activePersona, committed);
+  assert.deepEqual(degraded.config, config);
+  assert.deepEqual(session.activePersona, committed);
+  const nextConfig = parseLarvaConfig({ switch_mode: "manual" });
+  const recovered = SessionContext.fromReloadSnapshot(await degraded.exportReloadSnapshot(), options, nextConfig);
+  assert.deepEqual(recovered.config, nextConfig);
+  await recovered.initialize(nextConfig, [commit("beta"), entry(MODE, { mode: "confirm" })], "tree");
+  assert.equal(recovered.switchMode, "free", "the startup flag makes the later override persist across tree navigation");
+});
+
+test("reload preserves the borrow origin, committed profile and chain cap, but not pending continuation", async t => {
+  const { session, home, adapter, userRoute } = await fixture(t);
+  const config = parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" });
+  await session.initialize(config);
+  userRoute(pair("native-override", "max"));
+  for (let i = 0; i < 8; i++) {
+    const result = await session.larva_persona_switch({ ...request, persona_id: i % 2 ? "gamma" : "beta", continue_task: true }, ctx);
+    assert.equal(result.ok, true);
+    if (i < 7) assert.equal((await session.settleTurn()).status, "continue");
+  }
+  await session.modelMap("alternate");
+  const snapshot = await session.exportReloadSnapshot();
+  assert.equal(snapshot.autonomousChain, 8);
+  assert.deepEqual(snapshot.lease, {
+    origin_persona_id: "alpha", origin_model: model("native-override"), origin_thinking: "max", origin_profile_generation: 0,
+  });
+  assert.deepEqual(snapshot.profile, { name: "alternate", generation: 1, map: { models: {
+    "test/alpha": model("alt-alpha"), "test/beta": model("alt-beta"),
+  } }, error: undefined });
+  const reloaded = SessionContext.fromReloadSnapshot(snapshot, {
+    personas: new PersonaStore(home), adapter, loadProfile: async () => assert.fail("Unexpected profile lookup"),
+  }, config);
+  assert.equal(reloaded.badge, "🎭 gamma ↩ alpha");
+  assert.doesNotMatch(reloaded.composeSystemPrompt("base"), /larva:persona-switch-continuation:begin/);
+  failure(await reloaded.larva_persona_switch(request, ctx), "LARVA_SWITCH_CHAIN_LIMIT");
+  assert.deepEqual(await reloaded.settleTurn(), { status: "settled" });
+  assert.equal(reloaded.activePersona?.id, "alpha");
+  assert.deepEqual(adapter.readRoute(), pair("alt-alpha", "low"));
+  await reloaded.beginUserTurn();
+  assert.equal((await reloaded.larva_persona_switch(request, ctx)).ok, true);
+  assert.deepEqual(adapter.readRoute(), pair("alt-beta", "high"));
+});
+
+test("reload snapshot carries plain error data for a cross-realm profile failure and startup warning", async t => {
+  const filename = fileURLToPath(new URL("../../src/core/errors.ts", import.meta.url));
+  const { code } = transformSync(await readFile(filename, "utf8"), { loader: "ts", format: "cjs", sourcefile: filename });
+  const module: { exports: Partial<typeof import("../../src/core/errors.ts")> } = { exports: {} };
+  runInNewContext(code, { module, require: createRequire(filename) }, { filename });
+  const ReloadedError = module.exports.LarvaError;
+  assert.ok(ReloadedError);
+  const foreign = new ReloadedError("LARVA_MODEL_MAP_INVALID", "Unavailable profile.", { name: "default" });
+  assert.ok(!(foreign instanceof Error));
+  assert.ok(isLarvaError(foreign));
+  const { adapter, personas } = await fixture(t);
+  const config = parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" });
+  const options = { adapter, personas, loadProfile: async () => { throw foreign; } };
+  await assert.rejects(new SessionContext({ ...options, flags: { persona: "alpha" } }).initialize(config),
+    { code: "LARVA_MODEL_MAP_INVALID", message: "Unavailable profile.", exitCode: 2 });
+  const session = new SessionContext(options);
+  await session.initialize(config);
+  const snapshot = await session.exportReloadSnapshot();
+  assert.equal(snapshot.activePersona, null);
+  assert.deepEqual(snapshot.profile.error, { code: "LARVA_MODEL_MAP_INVALID", message: "Unavailable profile.",
+    details: { name: "default" }, exitCode: 1 });
+  assert.equal(snapshot.startupWarning?.code, "LARVA_MODEL_MAP_INVALID");
+  const restored = SessionContext.fromReloadSnapshot(snapshot, { ...options, loadProfile: async () => undefined }, config);
+  assert.equal(restored.badge, "🎭 ⚠️ none (LARVA_MODEL_MAP_INVALID)");
+  const result = await restored.larva_persona_switch(request, ctx);
+  failure(result, "LARVA_MODEL_MAP_INVALID");
+  if (!result.ok) assert.ok(isLarvaError(result.error));
+  await restored.modelMap("default");
+  assert.equal(restored.badge, "🎭 none");
+  await restored.selectPersona("alpha");
+  assert.equal(restored.badge, "🎭 alpha");
+});
+
+test("export cancels a pending confirmation and ignores late approval", async t => {
+  const { session, adapter, entries } = await fixture(t);
+  await session.initialize(parseLarvaConfig({ default_persona: "alpha", confirm_timeout_ms: 0 }));
+  let dialog: Parameters<NonNullable<PersonaSwitchContext["confirm"]>>[0] | undefined;
+  const pending = session.larva_persona_switch(request, { mode: "tui", confirm: value => { dialog = value; } });
+  assert.ok(dialog);
+  const snapshot = await session.exportReloadSnapshot();
+  assert.equal(dialog.signal.aborted, true);
+  assert.equal(entries.at(-1)?.data.status, "cancelled");
+  dialog.respond("switch_persistently");
+  failure(await pending, "LARVA_BAD_INPUT");
+  assert.equal(snapshot.activePersona?.id, "alpha");
+  assert.equal(snapshot.autonomousChain, 0);
+  assert.deepEqual(adapter.readRoute(), pair("alpha", "low"));
+  assert.deepEqual(entries.map(item => item.customType), [COMMIT, AUDIT]);
+});
+
+test("export fences new transitions and waits for an interrupted route write to roll back", async t => {
+  const { adapter, personas, entries } = await fixture(t);
+  const writing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const session = new SessionContext({ personas, loadProfile: async () => undefined, adapter: {
+    ...adapter, async setModel(next) {
+      if (next?.model_id === "beta") { writing.resolve(); await resume.promise; }
+      return adapter.setModel(next);
+    },
+  } });
+  await session.initialize(parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" }));
+  const pending = session.larva_persona_switch(request, ctx);
+  await writing.promise;
+  let exported = false;
+  const exporting = session.exportReloadSnapshot().then(snapshot => { exported = true; return snapshot; });
+  try {
+    await assert.rejects(session.selectPersona("gamma"), { code: "LARVA_SESSION_BUSY" });
+    assert.equal(exported, false);
+  } finally { resume.resolve(); }
+  const snapshot = await exporting;
+  assert.equal(snapshot.activePersona?.id, "alpha");
+  assert.equal(snapshot.lease, null);
+  assert.equal(entries.at(-1)?.data.error_code, "LARVA_BAD_INPUT", "the old adapter has already received the cancellation audit");
+  failure(await pending, "LARVA_BAD_INPUT");
+  assert.deepEqual(adapter.readRoute(), pair("alpha", "low"));
 });
 
 test("startup and tree restoration preserve independent native overrides only after the selected persona commit", async t => {
@@ -512,9 +666,12 @@ test("model-map inspection is non-mutating; a rejected pair rolls back without a
   assert.deepEqual(adapter.readRoute(), pair("alt-alpha", "low"));
 });
 
-test("route_uncertain retains generation, and explicit /model reconciliation does not preempt a lease", async t => {
-  const { session, adapter, faults, userRoute } = await fixture(t);
-  await session.initialize(parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" }));
+test("route_uncertain survives reload, and explicit /model reconciliation does not preempt a lease", async t => {
+  const f = await fixture(t);
+  const { adapter, faults, userRoute } = f;
+  let session = f.session;
+  const config = parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" });
+  await session.initialize(config);
   await session.larva_persona_switch(request, ctx);
   userRoute(pair("beta", "medium"));
   faults.rejectThinking.add("high");
@@ -522,6 +679,10 @@ test("route_uncertain retains generation, and explicit /model reconciliation doe
   const result = await session.modelMap("alternate");
   assert.equal(result.status, "route_uncertain");
   assert.equal(result.generation, 0);
+  assert.equal(session.routeUncertain, true);
+  const snapshot = await session.exportReloadSnapshot();
+  assert.equal(snapshot.routeUncertain?.code, "LARVA_ROUTE_UNCERTAIN");
+  session = SessionContext.fromReloadSnapshot(snapshot, { adapter, personas: new PersonaStore(f.home), loadProfile: f.loadProfile }, config);
   assert.equal(session.routeUncertain, true);
   await session.initialize(parseLarvaConfig({ switch_mode: "auto" }), [commit("gamma")], "tree");
   assert.equal(session.badge, "🎭 ⚠️ beta (LARVA_ROUTE_UNCERTAIN)");
@@ -547,8 +708,11 @@ test("route_uncertain retains generation, and explicit /model reconciliation doe
 test("failed restoration latches on deleted origin or refused route and does not clear on rejected manual selection", async t => {
   for (const cause of ["deleted", "rejected"] as const) {
     await t.test(cause, async sub => {
-      const { session, adapter, personas, faults, entries, events } = await fixture(sub);
-      await session.initialize(parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" }));
+      const f = await fixture(sub);
+      const { adapter, personas, faults, entries, events } = f;
+      let session = f.session;
+      const config = parseLarvaConfig({ default_persona: "alpha", switch_mode: "auto" });
+      await session.initialize(config);
       await session.larva_persona_switch(request, ctx);
       if (cause === "deleted") await personas.rm(["alpha"]);
       else faults.rejectModels.add("alpha");
@@ -557,6 +721,9 @@ test("failed restoration latches on deleted origin or refused route and does not
       if (result.status === "restore_failed") assert.equal(result.error.code, "LARVA_RESTORE_FAILED");
       assert.equal(entries.at(-1)?.data.error_code, "LARVA_RESTORE_FAILED");
       assert.equal(events.at(-1)?.action, "restore_failed");
+      const snapshot = await session.exportReloadSnapshot();
+      assert.equal(snapshot.restoreFailed?.code, "LARVA_RESTORE_FAILED");
+      session = SessionContext.fromReloadSnapshot(snapshot, { adapter, personas: new PersonaStore(f.home), loadProfile: f.loadProfile }, config);
       assert.equal(session.activePersona?.id, "beta");
       assert.deepEqual(adapter.readRoute(), pair("beta", "high"));
       failure(await session.larva_persona_switch(request, ctx), "LARVA_RESTORE_FAILED");

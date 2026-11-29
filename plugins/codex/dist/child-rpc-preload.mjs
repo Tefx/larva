@@ -12,6 +12,171 @@ function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// src/runtime/settlement-barrier.ts
+var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
+function parentStatus(raw) {
+  if (typeof raw !== "string") return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed)) return void 0;
+  const { mode: mode2, uplink_id, message } = parsed;
+  if (mode2 !== "report" && mode2 !== "ask" || typeof uplink_id !== "string" || !uplink_id || typeof message !== "string" || !message) {
+    return void 0;
+  }
+  return { mode: mode2, uplink_id, message };
+}
+function childSettlementBarrier() {
+  const pending = /* @__PURE__ */ new Map();
+  let continuation;
+  let scheduled = false;
+  let nonterminalWake;
+  let parked;
+  let pendingAsk;
+  let lastAssistantStopReason;
+  let bridge;
+  let branch = () => [];
+  let lastHeartbeat = -Infinity;
+  function clearTurnState() {
+    parked = void 0;
+    pendingAsk = void 0;
+    lastAssistantStopReason = void 0;
+    nonterminalWake = void 0;
+  }
+  function release() {
+    if (parked === void 0 || pendingAsk || pending.size) return;
+    const frame = parked;
+    parked = void 0;
+    bridge?.emit([frame]);
+  }
+  function wake() {
+    if (scheduled || !continuation || parked === void 0) return;
+    scheduled = true;
+    setImmediate(() => {
+      scheduled = false;
+      if (parked === void 0 || !continuation?.isIdle()) return;
+      const queued = [...pending].filter(([, state]) => state === "queued");
+      if (!queued.length && !nonterminalWake) return;
+      for (const [id] of queued) pending.set(id, "redriven");
+      nonterminalWake = void 0;
+      try {
+        void Promise.resolve(continuation.triggerTurn()).catch(() => {
+        });
+      } catch {
+      }
+    });
+  }
+  return {
+    /** Reserve before asynchronous child admission, so an intervening agent_settled cannot escape. */
+    register(kind, callbackId) {
+      if (kind === "larva-subagent-result") pending.set(callbackId, "reserved");
+    },
+    delivery(callbackId, state, kind = "larva-subagent-result") {
+      if (kind !== "larva-subagent-result") {
+        if (state === "delivered") {
+          nonterminalWake = callbackId;
+          wake();
+        }
+        return;
+      }
+      if (state === "delivered" && pending.get(callbackId) === "reserved") {
+        pending.set(callbackId, "queued");
+        wake();
+      }
+      if (state === "failed" || state === "suppressed" || state === "stale") {
+        pending.delete(callbackId);
+        release();
+      }
+    },
+    unbind() {
+      continuation = void 0;
+    },
+    retire() {
+      pending.clear();
+      clearTurnState();
+    },
+    relayProgress() {
+      const time = performance.now();
+      if (!bridge || time - lastHeartbeat < 1e3) return;
+      lastHeartbeat = time;
+      bridge.emit([{ type: "larva_descendant_progress" }]);
+    },
+    bind(next, getBranch, getActivePersona, idleContinuation) {
+      bridge = next;
+      continuation = idleContinuation;
+      wake();
+      branch = getBranch;
+      next.configure((frame) => {
+        if (getActivePersona && frame.type === "response" && frame.command === "get_state" && frame.success === true && isRecord(frame.data)) {
+          return [{ ...frame, data: { ...frame.data, persona_id: getActivePersona() } }];
+        }
+        if (frame.type === "agent_start") {
+          clearTurnState();
+          return [frame];
+        }
+        if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
+          const parsed = parentStatus(frame.statusText);
+          if (!parsed) return [{ type: "larva_rpc_frame_error", error: { message: "Malformed parent uplink." } }];
+          if (parsed.mode === "report") return [{ type: "larva_child_uplink", ...parsed }];
+          pendingAsk = { uplink_id: parsed.uplink_id, message: parsed.message };
+          return [];
+        }
+        if (frame.type === "turn_start") pendingAsk = void 0;
+        if ((frame.type === "message_start" || frame.type === "message_end") && isRecord(frame.message)) {
+          if (frame.message.role === "custom" && isRecord(frame.message.details) && frame.message.details.callback_id === nonterminalWake) nonterminalWake = void 0;
+          if (frame.message.role === "user" || frame.message.role === "toolResult" && frame.message.toolName === "larva_parent" && frame.message.isError === true) pendingAsk = void 0;
+          else if (frame.type === "message_end" && frame.message.role === "assistant" && typeof frame.message.stopReason === "string") {
+            lastAssistantStopReason = frame.message.stopReason;
+          }
+          return [frame];
+        }
+        if (frame.type === "agent_end" && Array.isArray(frame.messages)) {
+          const assistant2 = frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
+          if (isRecord(assistant2) && typeof assistant2.stopReason === "string") {
+            lastAssistantStopReason = assistant2.stopReason;
+          }
+          return [frame];
+        }
+        if (pending.size && frame.type === "extension_error" && frame.extensionPath === "<runtime>" && frame.event === "send_message") {
+          pending.clear();
+          clearTurnState();
+          return [{ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message: "Could not correlate a child callback delivery error." } }];
+        }
+        if (frame.type !== "agent_settled") return [frame];
+        if (frame.aborted === true || lastAssistantStopReason === "error") {
+          pending.clear();
+          clearTurnState();
+          return [frame];
+        }
+        if (!pendingAsk && !pending.size) {
+          parked = void 0;
+          return [frame];
+        }
+        const entries = pending.size ? branch() : [];
+        let assistant = false;
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const e = entries[i];
+          if (!isRecord(e)) continue;
+          if (e.type === "message" && isRecord(e.message) && e.message.role === "assistant") assistant = true;
+          const details = e.type === "custom_message" ? e.details : e.type === "custom" ? e.data : void 0;
+          if (assistant && e.customType === "larva-subagent-result" && isRecord(details) && typeof details.callback_id === "string") pending.delete(details.callback_id);
+        }
+        if (!pendingAsk && !pending.size) {
+          parked = void 0;
+          return [frame];
+        }
+        const firstPause = !parked && pendingAsk;
+        parked = frame;
+        wake();
+        return firstPause ? [{ type: "larva_child_paused", ...firstPause }] : [];
+      });
+    }
+  };
+}
+
 // src/child-rpc-preload.ts
 var BRIDGE = /* @__PURE__ */ Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 var MAX_RECORD_BYTES = 1048576;
@@ -140,13 +305,22 @@ function install() {
     return nativeWrite(`${Buffer.byteLength(record) > MAX_RECORD_BYTES ? OVERSIZED : record}
 `, "utf8");
   }
+  childSettlementBarrier().bind({
+    configure(next) {
+      transform = next;
+    },
+    emit(frames) {
+      for (const frame of frames) writeRecord(frame);
+    }
+  }, () => []);
   function writeFrame(frame, oversized) {
     if (frame.type === "response" && frame.success === true) {
       if (frame.command === "get_state" && isRecord(frame.data)) {
         frame = { ...frame, data: { ...frame.data, larvaChildRpcFrame: CAPABILITY } };
-      } else if (frame.command === "prompt" && (!isRecord(frame.data) || frame.data.disposition !== "handled")) {
-        promptAccepted = true;
-        currentAssistant = false;
+      } else if (frame.command === "prompt" || frame.command === "steer" || frame.command === "follow_up") {
+        const disposition = isRecord(frame.data) ? frame.data.disposition : void 0;
+        if (disposition !== "handled") promptAccepted = true;
+        if (disposition === "started") currentAssistant = false;
       } else if (frame.command === "get_last_assistant_text" && isRecord(frame.data)) {
         if (!currentAssistant) frame = { ...frame, data: {} };
         else if (oversized && typeof frame.id === "string" && typeof frame.data.text === "string") {
@@ -179,7 +353,7 @@ function install() {
       }
     }
     let ready = true;
-    for (const output of transform?.(frame) ?? [frame]) ready = writeRecord(output) && ready;
+    for (const output of transform(frame)) ready = writeRecord(output) && ready;
     return ready;
   }
   Object.defineProperty(globalThis, BRIDGE, { value: Object.freeze({
