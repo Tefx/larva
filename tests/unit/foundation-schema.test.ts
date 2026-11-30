@@ -134,6 +134,17 @@ test("issued Larva errors retain their code and exit status across module realms
   }
 });
 
+test("advertised tool schemas contain no patterns or surrogate escapes", () => {
+  for (const [name, schema] of Object.entries({
+    ...commonToolSchemas, larva_parent: parentToolSchema, larva_persona_switch: personaSwitchSchema,
+    search_mentions: searchMentionsSchema, larva_subagent_panel: subagentPanelSchema,
+  })) {
+    const json = JSON.stringify(schema);
+    assert.doesNotMatch(json, /"pattern"\s*:/, name);
+    assert.doesNotMatch(json, /\\u[Dd][89ABabCDcdEFef]/, name);
+  }
+});
+
 test("shared tool schemas describe parameters and reject invalid switch, mention and slice inputs", () => {
   for (const schema of [...Object.values(commonToolSchemas), parentToolSchema, personaSwitchSchema, searchMentionsSchema, subagentPanelSchema]) {
     assert.equal(schema.additionalProperties, false);
@@ -172,7 +183,7 @@ test("subagent send admits both delivery modes and rejects missing or transport-
   }
 });
 
-test("parent uplink admission matches its advertised schema at Unicode message boundaries", () => {
+test("parent uplink schema and runtime enforce structural and code-point limits", () => {
   const validate = new Ajv2020({ strict: true }).compile(parentToolSchema);
   const admit = (input: unknown) => admitToolInput<ParentToolInput>("larva_parent", parentToolSchema, input);
   const max = "🔎".repeat(16_000);
@@ -182,10 +193,20 @@ test("parent uplink admission matches its advertised schema at Unicode message b
   }
   for (const invalid of [{ mode: "ask" }, { message: "Hello." }, { mode: "steer", message: "Hello." },
     { mode: "ask", message: "" }, { mode: "report", message: `${max}x` },
-    { mode: "report", message: "\uD800" }, { mode: "ask", message: "\uDC00\n" },
     { mode: "ask", message: "Continue?", task_id: "/tmp/other.jsonl" }]) {
     assert.equal(validate(invalid), false);
     assert.throws(() => admit(invalid), { code: "LARVA_BAD_INPUT" });
+  }
+});
+
+test("runtime admission rejects lone surrogates in tool strings, including array items", () => {
+  for (const message of ["\uD800", "\uDC00\n"]) {
+    assert.throws(() => admitToolInput("larva_parent", parentToolSchema, { mode: "report", message }),
+      { code: "LARVA_BAD_INPUT" });
+    assert.throws(() => admitToolInput("larva_subagent_send", commonToolSchemas.larva_subagent_send,
+      { task_id: "/tmp/child.jsonl", message }), { code: "LARVA_BAD_INPUT" });
+    assert.throws(() => admitToolInput("search_mentions", searchMentionsSchema, { query: "", path: [message] }),
+      { code: "LARVA_BAD_INPUT" });
   }
 });
 

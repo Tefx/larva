@@ -354,6 +354,7 @@ export type SearchMentionsToolOutput = {
 export type GcReport = {
   deleted_sessions: number;
   deleted_artifacts: number;
+  deleted_capsules: number;
   freed_bytes: number;
   remaining_bytes: number;
   protected_bytes: number;

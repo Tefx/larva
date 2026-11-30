@@ -13637,12 +13637,12 @@ function matches2(schema, value) {
   if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required);
   switch (schema.type) {
     case "string": {
-      if (typeof value !== "string" || schema.minLength && !value.length || schema.enum && !schema.enum.includes(value)) return false;
+      if (typeof value !== "string" || !value.isWellFormed() || schema.minLength && !value.length || schema.enum && !schema.enum.includes(value)) return false;
       if (schema.maxLength !== void 0) {
         let length = 0;
         for (const _ of value) if (++length > schema.maxLength) return false;
       }
-      return schema.pattern === void 0 || new RegExp(schema.pattern, "u").test(value);
+      return true;
     }
     case "boolean":
       return typeof value === "boolean";
@@ -13738,7 +13738,7 @@ var commonToolSchemas = {
 var parentToolSchema = object3({
   mode: described(choice("report", "ask"), "Report progress or ask the parent for input."),
   message: described(
-    { ...text, maxLength: 16e3, pattern: "^[^\\uD800-\\uDFFF]*$" },
+    { ...text, maxLength: 16e3 },
     "Well-formed message to the parent, up to 16,000 code points."
   )
 }, "mode", "message");

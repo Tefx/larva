@@ -176,7 +176,11 @@ test("dead spawning owners remain unreconciled until child and descendant exit e
   await writeFile(descendants, JSON.stringify({ pid: process.pid }));
   assert.equal((await runGc(gc)).protected_bytes, 83);
   await writeFile(descendants, JSON.stringify({ pid: owner.pid }));
+  const preview = await runGc({ ...gc, dry_run: true });
+  assert.equal(preview.deleted_capsules, 1);
+  assert.deepEqual(await fileNames(paths.capsules), [basename(root)]);
   const reclaimed = await runGc(gc);
+  assert.deepEqual(reclaimed, preview);
   assert.equal(reclaimed.deleted_sessions, 1);
   assert.deepEqual(reclaimed.unreconciled_capsules, []);
   assert.deepEqual(await fileNames(paths.sessions), []);
@@ -262,7 +266,10 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
     assert.deepEqual(await fileNames(paths.capsules), allCapsules);
     assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, true);
     await rm(localLink);
-    await runGc(gc);
+    const sweep = await runGc({ ...gc, dry_run: true });
+    assert.equal(sweep.deleted_capsules, 3);
+    assert.deepEqual(await fileNames(paths.capsules), allCapsules);
+    assert.deepEqual(await runGc(gc), sweep);
     assert.deepEqual(await fileNames(paths.capsules), [basename(local.root)]);
   } finally {
     leaf.kill("SIGKILL");
@@ -423,7 +430,7 @@ test("GC applies age then byte eviction oldest first without deleting protected 
   const options = { leases, capsules, max_age_days: 30, max_bytes: 3 * MIB + 17 };
   const dry = await runGc({ ...options, dry_run: true });
   assert.deepEqual(dry, {
-    deleted_sessions: 1, deleted_artifacts: 1, freed_bytes: MIB + 100, remaining_bytes: 3 * MIB + 17,
+    deleted_sessions: 1, deleted_artifacts: 1, deleted_capsules: 0, freed_bytes: MIB + 100, remaining_bytes: 3 * MIB + 17,
     protected_bytes: 2 * MIB + 17, budget_met: true, unreconciled_capsules: [],
   });
   assert.deepEqual(await fileNames(paths.artifacts), ["fresh.txt", "newer.txt", "older.txt"]);

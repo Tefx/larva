@@ -224,7 +224,7 @@ test("doctor checks the selected profile against the real Pi catalog and stays r
     const initial = await success<DoctorReport>(["doctor"], env);
     assert.deepEqual(initial, {
       ok: true, larva_home: home, profile: "default", personas_checked: 1, diagnostics: [],
-      pi: { path: await realpath(join(npmBin, "pi")), version: "1.6.1" },
+      pi: { path: await realpath(join(npmBin, "pi")), version: "1.7.0" },
     });
 
     const human = await invoke(["doctor"], env);
@@ -404,21 +404,34 @@ test("gc previews age and budget evictions then commits the same eligible deleti
     await utimes(excess, over24Hours, over24Hours);
     await writeJson(join(home, "config.json"), { gc: { max_age_days: 5 } });
     const defaults = await success<GcReport>(["gc", "--dry-run"], env);
-    assert.equal(defaults.deleted_sessions + defaults.deleted_artifacts, 0);
+    assert.equal(defaults.deleted_sessions + defaults.deleted_artifacts + defaults.deleted_capsules, 0);
+
+    const owner = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+      import { createCapsule } from ${JSON.stringify(import.meta.resolve("../../src/store/capsule.ts"))};
+      const { root } = await createCapsule({ home: process.env.LARVA_HOME,
+        pi_agent_dir: process.env.PI_CODING_AGENT_DIR, extension_sources: [] });
+      console.log(root);
+    `], { env, encoding: "utf8", timeout: 5_000 });
+    assert.ifError(owner.error);
+    assert.equal(owner.status, 0, owner.stderr);
+    const capsule = owner.stdout.trim();
     const flags = ["--max-age", "3", "--max-bytes", "1048576"];
     const preview = await success<GcReport>(["gc", ...flags, "--dry-run"], env);
     assert.deepEqual(preview, {
-      deleted_sessions: 1, deleted_artifacts: 1, freed_bytes: 1_048_579, remaining_bytes: 6, protected_bytes: 6,
+      deleted_sessions: 1, deleted_artifacts: 1, deleted_capsules: 1,
+      freed_bytes: 1_048_579, remaining_bytes: 6, protected_bytes: 6,
       budget_met: true, unreconciled_capsules: [],
     });
     const dry = await invoke(["gc", ...flags, "--dry-run"], env);
     assert.equal(dry.exit, 0);
-    assert.match(dry.stdout, /Dry run: would delete 1 session\(s\) and 1 artifact\(s\)/);
+    assert.equal(dry.stdout.split("\n")[0], "Dry run: would delete 1 session(s), 1 artifact(s), and 1 capsule(s).");
     assert.deepEqual(await readdir(sessions), ["expired.jsonl"]);
     assert.equal((await lstat(excess)).size, 1_048_576);
+    assert.ok((await lstat(capsule)).isDirectory());
     const live = await invoke(["gc", ...flags], env);
     assert.equal(live.exit, 0);
-    assert.match(live.stdout, /Cleanup applied: deleted 1 session\(s\) and 1 artifact\(s\)/);
+    assert.equal(live.stdout.split("\n")[0], "Cleanup applied: deleted 1 session(s), 1 artifact(s), and 1 capsule(s).");
+    await assert.rejects(lstat(capsule), { code: "ENOENT" });
     assert.deepEqual(await readdir(sessions), []);
     assert.deepEqual(await readdir(artifacts), ["recent.txt"]);
   });

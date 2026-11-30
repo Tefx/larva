@@ -159,7 +159,7 @@ async function gcCommand(args: string[], env: NodeJS.ProcessEnv, emit: Emit): Pr
     leases: createSessionLeaseStore(home, capsules), capsules,
   });
   emit(report, result => [
-    `${dryRun ? "Dry run: would delete" : "Cleanup applied: deleted"} ${result.deleted_sessions} session(s) and ${result.deleted_artifacts} artifact(s).`,
+    `${dryRun ? "Dry run: would delete" : "Cleanup applied: deleted"} ${result.deleted_sessions} session(s), ${result.deleted_artifacts} artifact(s), and ${result.deleted_capsules} capsule(s).`,
     `${result.freed_bytes} bytes ${dryRun ? "would be freed" : "freed"}; ${result.remaining_bytes} remaining (${result.protected_bytes} protected).`,
     `Byte budget: ${result.budget_met ? "met" : "not met"}.`,
     ...(result.unreconciled_capsules?.map(path => `Unreconciled capsule: ${path}`) ?? []),

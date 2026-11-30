@@ -60,7 +60,7 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
   const now = Date.now();
   const retention = max_bytes === undefined ? 60_000 : DAY_MS;
   const report: GcReport & { unreconciled_capsules: string[] } = {
-    deleted_sessions: 0, deleted_artifacts: 0, freed_bytes: 0, remaining_bytes: 0,
+    deleted_sessions: 0, deleted_artifacts: 0, deleted_capsules: 0, freed_bytes: 0, remaining_bytes: 0,
     protected_bytes: 0, budget_met: true, unreconciled_capsules: [],
   };
   if (!(await entry(paths.state))?.isDirectory()) return report;
@@ -126,7 +126,10 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
   // Cycles (and everything dependent on them) never reach zero incoming edges.
   const ready = [...graph.keys()].filter(root => graph.get(root)!.incoming === 0);
   for (const root of ready) {
-    if (!unknownReferences && !retained.has(root) && !dry_run) await rm(root, { recursive: true, force: true });
+    if (!unknownReferences && !retained.has(root)) {
+      if (!dry_run) await rm(root, { recursive: true, force: true });
+      report.deleted_capsules++;
+    }
     for (const link of graph.get(root)!.links) {
       const child = graph.get(link);
       if (!child) continue;

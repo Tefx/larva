@@ -7,7 +7,7 @@ type ObjectSchema = {
   additionalProperties: false; not?: Schema;
 };
 export type Schema = (
-  | { type: "string"; minLength?: 1; maxLength?: number; enum?: readonly string[]; pattern?: string }
+  | { type: "string"; minLength?: 1; maxLength?: number; enum?: readonly string[] }
   | { type: "integer"; minimum: number; maximum: number }
   | { type: "boolean" }
   | { type: "array"; items: Schema; minItems?: number; maxItems?: number; uniqueItems?: boolean }
@@ -28,13 +28,13 @@ function matches(schema: Schema, value: unknown): boolean {
   if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required);
   switch (schema.type) {
     case "string": {
-      if (typeof value !== "string" || (schema.minLength && !value.length) || (schema.enum && !schema.enum.includes(value))) return false;
+      if (typeof value !== "string" || !value.isWellFormed() || (schema.minLength && !value.length) || (schema.enum && !schema.enum.includes(value))) return false;
       if (schema.maxLength !== undefined) {
         // Count code points without making an unbounded copy of an external string.
         let length = 0;
         for (const _ of value) if (++length > schema.maxLength) return false;
       }
-      return schema.pattern === undefined || new RegExp(schema.pattern, "u").test(value);
+      return true;
     }
     case "boolean": return typeof value === "boolean";
     case "integer": return typeof value === "number" && Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum;
@@ -47,7 +47,7 @@ function matches(schema: Schema, value: unknown): boolean {
   }
 }
 
-// Validate the advertised JSON Schema before transport-specific coercion or domain checks.
+// Enforce schema constraints and Unicode well-formedness before coercion or domain checks.
 export function admitToolInput<Input>(name: string, schema: Schema, input: unknown): Input {
   if (!matches(schema, input)) throw new LarvaError("LARVA_BAD_INPUT", `Invalid arguments for ${name}.`);
   return input as Input;
@@ -129,7 +129,7 @@ export const commonToolSchemas = {
 
 export const parentToolSchema = object({
   mode: described(choice("report", "ask"), "Report progress or ask the parent for input."),
-  message: described({ ...text, maxLength: 16_000, pattern: "^[^\\uD800-\\uDFFF]*$" },
+  message: described({ ...text, maxLength: 16_000 },
     "Well-formed message to the parent, up to 16,000 code points."),
 }, "mode", "message");
 
