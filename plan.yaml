@@ -163116,7 +163116,7 @@ phases:
     agent: gate-reviewer
   - id: larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
     name: Fix model-map APFS exact-case check without readdir (P10)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163177,3 +163177,9 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:43:05.502495Z'
+    done_at: '2026-12-02T18:44:18.559465+00:00'
+    evidence: Restored O(1) APFS exact-case regular-file rejection in `src/store/model-map.ts`
+      without `readdir`, preserving contained symlink support and P10. Fast-forwarded
+      onto `v0.9` at `883fc5ad`. Verified `npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts
+      tests/unit/core-routing-policy.test.ts` (31 passed, 0 failed, 0 skipped) and
+      zero `readdir` in `src/store/model-map.ts`.
