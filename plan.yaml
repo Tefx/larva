@@ -162415,7 +162415,7 @@ phases:
   steps:
   - id: larva_0_9_native_substrate_debloat.pi_extension_session_and_prompt_debloat
     name: Pi extension, session context, and system prompt de-bloat (P1/P2/P7/P11)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162512,6 +162512,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:02:02.009110Z'
+    done_at: '2026-12-02T18:17:52.904432+00:00'
+    evidence: Completed P1/P2/P7/P11 Pi extension, session context, and system prompt
+      de-bloat (`src/pi-extension.ts`, `src/runtime/session-context.ts`, `src/runtime/persona-lease.ts`,
+      `src/runtime/system-prompt.ts`, `src/surfaces/pi-commands.ts`, `src/surfaces/pi-tools.ts`)
+      and updated `tests/unit/session-context.test.ts` + `tests/integration/pi-extension-surface.test.ts`.
+      Rebased and fast-forwarded onto `v0.9` at `27ca96ed`. Verified `node scripts/build.mjs
+      --dist-only && npm run typecheck`, `tests/unit/session-context.test.ts` + `tests/integration/pi-extension-surface.test.ts`
+      (79 passed, 0 failed, 0 skipped), `tests/e2e/pi-rpc.test.ts` (6 passed, 0 failed,
+      0 skipped), and 0 remaining deleted-symbol matches.
   - id: larva_0_9_native_substrate_debloat.store_locks_gc_personas_and_artifacts_debloat
     name: Store locks, GC, persona store, and artifact slice de-bloat (P3/P4/P6/P7/P10)
     status: done
