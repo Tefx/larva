@@ -162317,7 +162317,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.fix_legacy_disk_prompt_version_bound
     name: Restrict legacy prompt slice delegation to epoch-pinned runs and rebuild
       bundles
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162385,3 +162385,10 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T08:43:50.219451Z'
+    done_at: '2026-12-02T08:48:32.603043+00:00'
+    evidence: Restricted `legacy.readRunTextSlice(query)` delegation in `src/runtime/supervisor.ts`
+      to `source === "prompt" && run_epoch !== undefined`, added regression test in
+      `tests/unit/supervisor.test.ts`, regenerated `dist/` and `plugins/codex/dist/`,
+      and fast-forwarded onto `v0.9` at `91dfee4d`. Verified `npm run typecheck &&
+      npm run build`, `node --test tests/unit/supervisor.test.ts` (39 passed, 0 failed,
+      0 cancelled), and clean `plugins/codex/` status.
