@@ -162061,7 +162061,7 @@ phases:
       (31 passed, 0 failed, 0 skipped).
   - id: larva_0_9_pre_cutover_closure.fix_pi_activity_signal_and_rebuild
     name: Forward AbortSignal in Pi larva_subagent_activity and rebuild bundles
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162122,3 +162122,5 @@ phases:
     - src/activity/inspector.ts
     - tests/integration/pi-extension-surface.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T07:45:10.974588Z'
