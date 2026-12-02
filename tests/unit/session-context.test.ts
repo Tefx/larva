@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, type AssistantMessage, type SystemMessage } from "@earendil-works/pi-ai";
 import { transformSync } from "esbuild";
 import larvaExtension from "../../src/pi-extension.ts";
 import { parseLarvaConfig } from "../../src/core/config.ts";
@@ -26,7 +26,8 @@ const request = { persona_id: "beta", reason: "Beta owns this task." };
 const model = (name: string): ModelMapEntry => ({ provider: "test", model_id: name });
 const pair = (name: string, thinking: ThinkingLevel): NativeRoute => ({ model: model(name), thinking });
 const entry = (customType: string, data: Record<string, unknown>) => ({ type: "custom", customType, data });
-const commit = (id: string | null) => entry(COMMIT, { schema_version: 1, persona_id: id });
+const commit = (id: string | null) => entry(COMMIT, { schema_version: 1, persona_id: id,
+  spec_digest: id === null ? null : `sha256:${"1".repeat(64)}`, source: "user" });
 const solo = (): ReturnType<NonNullable<PersonaSwitchContext["toolBatch"]>> => ({
   assistantCallIds: ["switch"], activeCallIds: ["switch"], observedCallIds: ["switch"],
 });
@@ -102,7 +103,7 @@ async function fixture(t: TestContext, { recordRoute, ...options }: Pick<Constru
 
 test("native startup chooses flags, then current branch, then config; reload preserves current authority", async t => {
   const config = parseLarvaConfig({ default_persona: "gamma", switch_mode: "manual" });
-  const branch = [commit("gamma"), commit("beta"), entry(MODE, { mode: "auto" })];
+  const branch = [commit("gamma"), commit("beta"), entry(COMMIT, { ...commit("alpha").data, spec_digest: "malformed" }), entry(MODE, { mode: "auto" })];
   const explicit = await fixture(t, { flags: { persona: "alpha", mode: "free" } });
   await explicit.session.initialize(config, branch);
   assert.deepEqual(explicit.adapter.readRoute(), pair("alpha", "low"));
@@ -146,13 +147,17 @@ test("reload snapshot preserves the committed Persona value and startup authorit
   assert.deepEqual(snapshot.flags, { persona: "alpha", mode: "free" });
   assert.equal(snapshot.modeOverride, "auto");
   assert.equal(snapshot.lease, null);
-  const options = { personas: new PersonaStore(home), adapter, loadProfile: async () => assert.fail("Unexpected profile lookup") };
+  const options = { personas: new PersonaStore(home), adapter, loadProfile: async () => undefined };
   const before = writes.slice();
   const { spec_digest: _digest, ...personaInput } = committed;
   await personas.put("-", { stdinText: JSON.stringify({ ...personaInput, prompt: "Edited prompt" }) });
   const edited = SessionContext.fromReloadSnapshot(snapshot, options, config);
   assert.deepEqual(edited.activePersona, committed);
+  await edited.refreshReloadAuthority(config);
+  assert.equal(edited.activePersona?.prompt, "Edited prompt");
   await personas.rm(["alpha"]);
+  await edited.refreshReloadAuthority(config);
+  assert.equal(edited.activePersona, null);
   const degraded = SessionContext.fromReloadSnapshot(snapshot, options, undefined);
   assert.deepEqual(degraded.activePersona, committed);
   assert.deepEqual(degraded.config, config);
@@ -344,7 +349,8 @@ test("reopening an interrupted borrow from larva:none unwinds its route without 
   await f.session.initialize(config);
   assert.equal((await f.session.larva_persona_switch(request, ctx)).ok, true);
   const transcript = f.history.slice();
-  const reopen = () => new SessionContext({ adapter: f.adapter, personas: f.personas, loadProfile: async () => undefined });
+  const reopen = (native?: { model: boolean; thinking: boolean }) => new SessionContext({ adapter: f.adapter, personas: f.personas,
+    loadProfile: async () => undefined, flags: { native } });
   const restored = reopen();
   await restored.initialize(config, transcript);
   assert.equal(restored.activePersona, null);
@@ -352,6 +358,9 @@ test("reopening an interrupted borrow from larva:none unwinds its route without 
   f.userRoute(pair("explicit-cli-model", "max"));
   await reopen().initialize(config, transcript);
   assert.deepEqual(f.adapter.readRoute(), pair("explicit-cli-model", "max"));
+  f.userRoute(pair("beta", "high"));
+  await reopen({ model: true, thinking: true }).initialize(config, transcript);
+  assert.deepEqual(f.adapter.readRoute(), pair("beta", "high"), "matching replay values do not erase explicit CLI provenance");
 });
 
 test("legacy 0.8 borrow/restore audits do not outrank valid native overrides or modes", async t => {
@@ -466,7 +475,7 @@ test("explicit native persona failures exit 2; branch/config failures warn and d
   }
   const { session, faults, events, adapter } = await fixture(t);
   faults.rejectModels.add("manual");
-  for (const branch of [[commit("absent")], [commit("beta")], [{ ...commit("alpha"), data: null }]]) {
+  for (const branch of [[commit("absent")], [commit("beta")]]) {
     await session.initialize(config, [...branch, { type: "thinking_level_change", thinkingLevel: "high" },
       { type: "model_change", provider: "test", modelId: "manual" }], "tree");
     assert.equal(session.activePersona, null);
@@ -849,18 +858,29 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   assert.ok(!pi.tools().includes("write"));
   await pi.invokeSwitch();
   assert.equal(statuses.get("larva"), "🎭 beta ↩ alpha");
+  await pi.emit("agent_before_settle", { outcome: "completed" });
   await pi.emit("message_start", { message: { role: "user" } });
+  assert.equal(statuses.get("larva"), "🎭 beta ↩ alpha");
+  assert.equal(native.id, "beta");
+  await pi.emit("agent_settled");
   assert.equal(statuses.get("larva"), "🎭 alpha");
   assert.equal(await pi.emit("before_agent_start", { messageType: "user", systemPrompt: "base" }), undefined);
-  const head = { role: "system", content: "base", timestamp: 0 };
-  const delta = { role: "system", content: "native delta", timestamp: 1 };
-  const composed = await pi.emit("context_with_system", { messages: [head, delta] }) as { messages: (typeof head)[] };
-  assert.match(composed.messages[0].content, /PRIVATE PROMPT FOR alpha/);
+  const head: SystemMessage = { role: "system", content: "base", timestamp: 0 };
+  const delta: SystemMessage = { role: "system", content: "native delta", timestamp: 1 };
+  const composed = await pi.emit("context_with_system", { messages: [head, delta] }) as { messages: SystemMessage[] };
+  const prompt = getCurrentSystemPrompt(composed.messages);
+  assert.match(prompt, /PRIVATE PROMPT FOR alpha/);
   assert.equal(composed.messages[1], delta);
-  assert.deepEqual(pi.resolvePrompt(composed.messages[0].content), { status: "ok", systemPrompt: composed.messages[0].content });
-  assert.deepEqual(await pi.emit("before_provider_request", { payload: { context: { messages: [head, delta] } } }), { context: composed });
-  assert.deepEqual(await pi.emit("before_provider_request", { payload: { toolConfig: { tools: [{ toolSpec: { name: "larva_subagent" } }] } } }), {});
-  assert.deepEqual(await pi.emit("before_provider_request", { payload: { tools: [{ name: "__pi_deferred_placeholder__", defer_loading: true }] } }), {});
+  assert.deepEqual(pi.resolvePrompt(prompt), { status: "ok", systemPrompt: prompt });
+  assert.equal(await pi.emit("before_provider_request", { payload: { context: composed } }), undefined);
+  const empty = await pi.emit("before_provider_request", { payload: { systemPrompt: "" } });
+  assert.match(JSON.stringify(empty), /PRIVATE PROMPT FOR alpha/);
+  assert.equal(await pi.emit("before_provider_request", { payload: empty }), undefined);
+  assert.equal(await pi.emit("cache_warming_decision"), undefined);
+  const visible = pi.tools();
+  pi.setTools(visible.filter(name => name !== "read"));
+  assert.deepEqual(await pi.emit("cache_warming_decision"), { action: "stop" });
+  pi.setTools(visible);
 
   idle = false;
   await pi.command("larva-persona", "beta");
@@ -874,6 +894,12 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   const blocked = await pi.emit("tool_call", { toolName: "read" });
   assert.match(JSON.stringify(blocked), /LARVA_ROUTE_UNCERTAIN/);
   branch.push({ id: "native-same-model", type: "model_change", provider: native.provider, modelId: native.id });
+  idle = false;
+  assert.match(JSON.stringify(await pi.emit("tool_call", { toolName: "read" })), /LARVA_ROUTE_UNCERTAIN/);
+  await pi.emit("agent_settled");
+  idle = true;
+  assert.match(JSON.stringify(await pi.emit("tool_call", { toolName: "read" })), /LARVA_ROUTE_UNCERTAIN/);
+  branch.push({ id: "idle-same-model", type: "model_change", provider: native.provider, modelId: native.id });
   assert.equal(await pi.emit("tool_call", { toolName: "read" }), undefined);
   assert.equal(statuses.get("larva"), "🎭 alpha");
   breakRoute = false;
@@ -907,9 +933,11 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   await pi.command("larva-mode", "free");
   assert.ok(!pi.tools().includes("larva_persona_switch"));
   await writeFile(configPath, JSON.stringify({ default_persona: "alpha", switch_mode: "auto" }));
+  await writeFile(join(home, "model-map.alt.json"), JSON.stringify({ models: { "test/alpha": model("reloaded-alpha") } }));
   await pi.emit("session_shutdown", { reason: "reload" });
   pi = load();
   await pi.emit("session_start", { reason: "reload" });
+  assert.equal(native.id, "reloaded-alpha", "reload must re-read and apply the selected disk profile");
   assert.ok(pi.tools().includes("larva_persona_switch"));
   assert.match(JSON.stringify(pi.resolvePrompt("base")), /Switches persist/, "restore the explicit session override after valid reload");
   await pi.emit("session_shutdown", { reason: "new" });
@@ -922,7 +950,9 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   assert.equal(native.id, "alpha");
   assert.equal(statuses.get("larva"), "🎭 alpha");
 
-  const branchA = branch.slice(); // 'write' was removed by Larva on this branch.
+  const legacy = entry("larva-tool-declarations", { selected: ["read", "write"], applied: ["read"] });
+  const legacyBefore = structuredClone(legacy);
+  const branchA = [...branch, legacy]; // The latest baseline is from Larva 0.8.x.
   branch.splice(0, branch.length, commit("beta"), { type: "message", message: head });
   pi.setTools(["read"]); // Pi's own loadout on B does not include 'write'.
   await pi.emit("session_tree");
@@ -932,6 +962,7 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   await pi.emit("session_tree");
   await pi.command("larva-persona", "beta");
   assert.ok(pi.tools().includes("write"));
+  assert.deepEqual(legacy, legacyBefore);
   branch.splice(0, branch.length, ...branchB);
   pi.setTools(["read"]);
   await pi.emit("session_tree");
@@ -945,7 +976,7 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   assert.equal(statuses.get("larva"), "🎭 ⚠️ none (LARVA_MODEL_MAP_INVALID)");
   await pi.command("larva-model-map", "alt");
   await pi.command("larva-persona", "alpha");
-  assert.equal(native.id, "mapped-alpha");
+  assert.equal(native.id, "reloaded-alpha");
   assert.equal(statuses.get("larva"), "🎭 alpha");
 });
 

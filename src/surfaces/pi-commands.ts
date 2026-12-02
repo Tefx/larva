@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readdir } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
-import { isLarvaError, LarvaError, toErrorEnvelope } from "../core/errors.ts";
+import { isCanonicalSessionPathSyntax } from "../core/paths.ts";
+import { isLarvaError, LarvaError, normalizeLegacyLarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
 import { modelMapProfilePath } from "../core/paths.ts";
 import type { ModelMapOutcome, SessionContext } from "../runtime/session-context.ts";
@@ -20,13 +20,13 @@ export function reportPiOutcome(ctx: ExtensionContext, action: string, data: unk
     ctx.ui.setStatus("larva-outcome", JSON.stringify(outcome));
     return;
   }
-  const info = data as { warning?: { message: string }; error?: { message: string }; isError?: boolean };
+  const info = data as { message?: string; warning?: { message: string }; error?: { message: string }; isError?: boolean };
   const level = info.error || info.isError || action === "restore_failed" || action === "route_uncertain" ? "error" : info.warning ? "warning" : "info";
   const d = data as { persona_id?: string | null; mode?: string; profile?: string; generation?: number; status?: string;
     children?: Record<string, number>; child_notification_error?: { message: string };
     results?: { outcome: string }[]; runs?: unknown[]; disk_sessions?: unknown[] };
   const status = d.status?.replaceAll("_", " ");
-  const headline = info.error?.message ?? info.warning?.message ?? (d.profile !== undefined
+  const headline = info.error?.message ?? info.warning?.message ?? info.message ?? (d.profile !== undefined
     ? `Profile ${d.profile} (generation ${d.generation})${status === "inspect" ? "" : ` — ${status}`}${d.children ? `; ${Object.entries(d.children).map(([name, count]) => `${count} ${name.replaceAll("_", " ")}`).join(", ")}` : ""}${d.child_notification_error ? `; ${d.child_notification_error.message}` : ""}`
     : d.persona_id !== undefined ? `Active persona: ${d.persona_id ?? "None"}`
     : d.mode ? `Switch mode: ${d.mode}` : d.results ? d.results.map(row => row.outcome.replaceAll("_", " ")).join(", ")
@@ -55,6 +55,11 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
       return true;
     };
   };
+  // Modern contexts report these failures before rejecting. Old contexts can
+  // reject an unbranded LarvaError that their replacement cannot recognize.
+  const reportLegacyFailure = (ctx: ExtensionContext, action: string, session: SessionContext, error: unknown) => {
+    if (typeof session.exportReloadSnapshot !== "function") reportPiOutcome(ctx, action, toErrorEnvelope(normalizeLegacyLarvaError(error)));
+  };
   const choosePersona = handle("larva-persona", async (id, ctx) => {
     const state = current(), { session, personas } = state;
     const active = session.activePersona?.id ?? null;
@@ -63,11 +68,15 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
     check();
     const selected = id || await selectPersona(ctx, await personas.list(), active);
     if (selected === undefined) reportPiOutcome(ctx, "larva-persona", { status: "dismissed" });
-    else await session.selectPersona(selected, check).catch(() => { /* SessionContext already reported the failure. */ });
+    else await session.selectPersona(selected, check).catch(error => reportLegacyFailure(ctx, "larva-persona", session, error));
   });
   pi.registerCommand("larva-persona", {
     description: "Select or inspect the active Larva persona",
-    getArgumentCompletions: query => query.startsWith("-") ? completions(["--status"], query) : current().session.personaCandidates(query, "command"),
+    async getArgumentCompletions(query) {
+      if (query.startsWith("-")) return completions(["--status"], query);
+      return (await current().session.personaCandidates(query, "command"))
+        .map(item => ({ ...item, description: terminalText(item.description) }));
+    },
     handler: choosePersona,
   });
   pi.registerShortcut("ctrl+alt+p", { description: "Open the Larva persona selector", handler: ctx => choosePersona("", ctx) });
@@ -83,7 +92,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
     getArgumentCompletions: query => completions(query.startsWith("-") ? ["--status"] : modes, query),
     handler: handle("larva-mode", async (args, ctx) => {
       const state = current(), { session } = state;
-      if (inspect(args, ctx)) { await session.setMode(); return; }
+      if (inspect(args, ctx)) return reportPiOutcome(ctx, "larva-mode", { mode: session.switchMode });
       if (!args) {
         const check = guard(state, ctx);
         check();
@@ -95,7 +104,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
         check();
         args = choice;
       }
-      await session.setMode(args).catch(() => { /* Already reported. */ });
+      await session.setMode(args).catch(error => reportLegacyFailure(ctx, "larva-mode", session, error));
     }),
   });
   const profiles = async (home: string) => {
@@ -149,8 +158,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
       const { supervisor } = current();
       const cancel = /^--cancel(?:\s|$)/.test(args);
       const taskId = (cancel ? args.slice("--cancel".length).trimStart() : args) || undefined;
-      if ((cancel || taskId !== undefined) && (!taskId || !isAbsolute(taskId) || taskId !== resolve(taskId)
-          || !taskId.endsWith(".jsonl") || taskId.includes("\0"))) {
+      if ((cancel || taskId !== undefined) && !isCanonicalSessionPathSyntax(taskId)) {
         throw new LarvaError("LARVA_BAD_INPUT", "Expected an exact absolute .jsonl task ID.");
       }
       let data: unknown;

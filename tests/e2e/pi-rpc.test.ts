@@ -22,6 +22,7 @@ test("Pi RPC startup: explicit flags, restored branch, config, and fail-closed i
     const exit = await pi.exited();
     assert.equal(exit.code, 2, exit.stderr);
     assert.match(exit.stderr, new RegExp(code));
+    assert.ok(exit.stderr.trimEnd().split("\n").every((line: string) => Buffer.byteLength(line) + 1 <= 4096));
     assert.ok(!pi.frames.some(e => e.type === "agent_start"));
     assert.equal(f.requests.length, before);
   }
@@ -98,6 +99,28 @@ test("installed Pi restores the genuine route override from a legacy 0.8.x borro
   assert.deepEqual(await restored.outcome(0, "startup"), identity("parent", "confirm"));
   assert.deepEqual(await restored.route(), ["fixture", "native", "high"], "legacy worker/off is not a genuine user override");
 }));
+
+test("installed Pi accepts the non-reasoning medium default and preserves native tool exclusions", { timeout: 20_000 }, () => fixture(async f => {
+  const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));
+  catalog.providers.fixture.models.find((model: { id: string }) => model.id === "parent").reasoning = false;
+  await writeFile(f.modelCatalog, JSON.stringify(catalog));
+  const parent = JSON.parse(await readFile(f.personaFile("parent"), "utf8"));
+  delete parent.thinking;
+  await writeFile(f.personaFile("parent"), JSON.stringify({ ...parent, tools: { deny: ["read"] } }));
+  for (const [flags, names] of [[["--no-tools"], []], [["--tools", "read"], ["read"]]] as const) {
+    const pi = f.pi(["--larva-persona", "parent", ...flags]);
+    assert.deepEqual(await pi.outcome(0, "startup"), identity("parent", "confirm"));
+    assert.deepEqual(await pi.route(), ["fixture", "parent", "off"]);
+    await pi.command("/larva-persona worker");
+    const requests = f.requests.length;
+    const from = await pi.prompt("check native exclusions");
+    const request = await f.provider(requests, "check native exclusions");
+    assert.deepEqual((request.payload.tools ?? []).map((item: { function?: { name: string } }) => item.function?.name), names);
+    request.reply("Native exclusions retained");
+    await pi.settled(from);
+    assert.equal((await pi.close()).code, 0);
+  }
+}, { modelsOnly: true }));
 
 test("Pi RPC tree restores larva:none route overrides and retains explicit launch mode across reload", { timeout: 30_000 }, () => fixture(async f => {
   await f.config({ default_persona: null, switch_mode: "free" });
@@ -301,7 +324,9 @@ test("Pi RPC PersonaLease: headless confirm, mixed batch rejection, named rebase
   assert.deepEqual(commits, ["parent", "worker", "leaf"], "only startup, manual recovery and free switch persist");
 }));
 
-test("Pi RPC PersonaLease restores the exact native route for a null origin despite a profile switch", { timeout: 20_000 }, () => fixture(async f => {
+test("Pi RPC keeps the borrowed route and tools through queued steer/follow-up, then restores the null origin", { timeout: 20_000 }, () => fixture(async f => {
+  const worker = JSON.parse(await readFile(f.personaFile("worker"), "utf8"));
+  await writeFile(f.personaFile("worker"), JSON.stringify({ ...worker, tools: { deny: ["read"] } }));
   const pi = f.pi(["--larva-mode", "auto", "--thinking", "high"]);
   assert.deepEqual(await pi.outcome(0, "startup"), identity(null, "auto"));
   const native = ["fixture", "native", "high"];
@@ -318,10 +343,28 @@ test("Pi RPC PersonaLease restores the exact native route for a null origin desp
   assert.equal(next.payload.model, "mapped-worker");
   assert.match(JSON.stringify(next.payload.messages[0]), /E2E identity worker/);
   assert.doesNotMatch(JSON.stringify(next.payload.messages[0]), /larva:persona-switch-continuation/);
-  next.reply("Done borrowing");
+  const toolNames = (request: typeof next) => request.payload.tools?.map((item: { function?: { name: string } }) => item.function?.name) ?? [];
+  assert.ok(!toolNames(next).includes("read"));
+  assert.equal((await pi.rpc("prompt", { message: "queued steering", streamingBehavior: "steer" })).disposition, "queued");
+  next.reply("Ready for steering");
+  const steer = await f.provider(3, "queued steering");
+  assert.equal(steer.payload.model, "mapped-worker");
+  assert.deepEqual(toolNames(steer), toolNames(next));
+  assert.equal((await pi.rpc("prompt", { message: "queued follow-up", streamingBehavior: "followUp" })).disposition, "queued");
+  steer.reply("Ready for the follow-up");
+  const follow = await f.provider(4, "queued follow-up");
+  assert.equal(follow.payload.model, "mapped-worker");
+  assert.deepEqual(toolNames(follow), toolNames(next));
+  follow.reply("Done borrowing");
   await pi.settled(from);
   assert.deepEqual(await pi.command("/larva-persona"), { persona_id: null });
   assert.deepEqual(await pi.route(), native);
+  const after = await pi.prompt("origin restored");
+  const restored = await f.provider(5, "origin restored");
+  assert.equal(restored.payload.model, "native");
+  assert.ok(toolNames(restored).includes("read"));
+  restored.reply("Restored");
+  await pi.settled(after);
   assert.deepEqual(await pi.command("/larva-model-map"), { status: "inspect", profile: "mapped", generation: 1 });
   await pi.command("/larva-persona worker");
   assert.deepEqual(await pi.route(), ["fixture", "mapped-worker", "off"]);

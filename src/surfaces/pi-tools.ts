@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { piActivityResult, inspectSubagentActivity } from "../activity/inspector.ts";
-import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
+import { normalizeLegacyLarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { isRecord } from "../core/predicates.ts";
 import type { ActivityQuery, ParentToolInput, PersonasToolInput, SubagentCancelToolInput, SubagentSendToolInput, SubagentStatusToolInput, SubagentToolInput, SubagentWaitToolInput } from "../core/types.ts";
-import type { PersonaSwitchContext } from "../runtime/persona-lease.ts";
+import { assertSoloCall, type PersonaSwitchContext } from "../runtime/persona-lease.ts";
 import { PARENT_UPLINK_STATUS_KEY } from "../runtime/settlement-barrier.ts";
 import type { SessionContext } from "../runtime/session-context.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
@@ -62,7 +62,8 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       async execute(toolCallId, params, signal, update, ctx) {
         try {
           await bindings.authorize(name);
-          const data = await run(admit(params), bindings.current(), ctx, toolCallId, signal, update);
+          // Both native and nested Pi calls execute the exact value returned by prepareArguments.
+          const data = await run(params as Input, bindings.current(), ctx, toolCallId, signal, update);
           if (name === "larva_subagent_activity") return piActivityResult(data as Awaited<ReturnType<typeof inspectSubagentActivity>>);
           const flags = data as { terminate?: boolean; isError?: boolean; ok?: boolean; status?: string };
           const guidance = flags.status === "accepted" ? acceptedGuidance : undefined;
@@ -92,9 +93,10 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       };
       const outcome = await session.larva_persona_switch(input, request);
       if (outcome.ok) return outcome;
-      const envelope = toErrorEnvelope(outcome.error);
-      const confirmation = /^Persona switch confirmation: (deny|dismissed|timeout)\.$/.exec(envelope.error.message)?.[1];
-      if (confirmation && ctx.mode === "tui") {
+      const envelope = toErrorEnvelope(typeof session.exportReloadSnapshot === "function" ? outcome.error : normalizeLegacyLarvaError(outcome.error));
+      const details = envelope.error.details;
+      const confirmation = isRecord(details) ? details.denial : undefined;
+      if ((confirmation === "deny" || confirmation === "dismissed" || confirmation === "timeout") && ctx.mode === "tui") {
         const message = confirmation === "deny" ? "Persona switch denied" : confirmation === "timeout" ? "Persona switch timed out" : "Persona switch dismissed";
         ctx.ui.notify(`${message}. The persona is unchanged. Do not retry without a new user request.`, "warning");
         envelope.error.message += " Do not retry without a new user request.";
@@ -102,20 +104,15 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       return envelope;
     });
   register<SubagentToolInput>("larva_subagent", "Start or resume an isolated Pi subagent. An accepted receipt is not a result.",
-    commonToolSchemas.larva_subagent, (input, { supervisor, session, key }, ctx) => supervisor.spawn(input, {
-      surface: "pi", cwd: ctx.cwd, sessionKey: key, activePersona: session.activePersona, selfTaskId: ctx.sessionManager.getSessionFile(),
+    commonToolSchemas.larva_subagent, (input, { supervisor, session, key }, ctx, _id, signal) => supervisor.spawn(input, {
+      surface: "pi", cwd: ctx.cwd, sessionKey: key, activePersona: session.activePersona, selfTaskId: ctx.sessionManager.getSessionFile(), signal,
     }), "Accepted, not finished. Continue independent work; Pi will push a larva-subagent-result callback. Do not sleep-poll. Reuse the exact task_id with larva_subagent_wait for bounded readiness checks, larva_subagent_status for state, or larva_subagent_activity for recorded tool activity.");
   register<SubagentSendToolInput>("larva_subagent_send", "Steer an active child, queue a follow-up, or reply to its pending question.",
     commonToolSchemas.larva_subagent_send, (input, { supervisor }, _ctx, _id, signal) => supervisor.send(input, "pi", signal));
   if (launchedChild) register<ParentToolInput>("larva_parent", "Report progress or ask your parent for input. An ask must be the only tool call in the assistant turn.",
     parentToolSchema, ({ mode, message }, _state, ctx, id, signal) => {
-      if (mode === "ask") {
-        const { assistantCallIds, activeCallIds, observedCallIds } = toolBatch(ctx);
-        if (assistantCallIds.length !== 1 || assistantCallIds[0] !== id
-            || activeCallIds.some(other => other !== id) || observedCallIds.some(other => other !== id)) {
-          throw new LarvaError("LARVA_BAD_INPUT", "larva_parent ask requires a solo tool call in the assistant turn.");
-        }
-      }
+      assertSoloCall(mode === "ask", { mode: ctx.mode === "json" ? "print" : ctx.mode, toolCallId: id, toolBatch: () => toolBatch(ctx) },
+        "larva_parent ask requires a solo tool call in the assistant turn.");
       signal?.throwIfAborted();
       const uplink_id = randomUUID();
       ctx.ui.setStatus(PARENT_UPLINK_STATUS_KEY, JSON.stringify({ mode, uplink_id, message }));

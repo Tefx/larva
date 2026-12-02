@@ -85,6 +85,8 @@ function tuiHost(workspace: string) {
   let thinking = "off";
   let autocomplete: any;
   let autocompleteInstalls = 0;
+  let aborts = 0;
+  let rejectBaseline = false;
   let idle = true;
   let dialog: any;
   let mouseMode: "fullscreen" | "regular" = "fullscreen";
@@ -93,7 +95,7 @@ function tuiHost(workspace: string) {
   const terminal = { get rows() { return height; }, write: (data: string) => writes.push(data) };
   const render = (width = 80) => dialog?.render(width);
   const ctx = {
-    cwd: workspace, mode: "tui", hasUI: true, isIdle: () => idle, get model() { return selectedModel; },
+    cwd: workspace, mode: "tui", hasUI: true, isIdle: () => idle, abort: () => { aborts++; }, get model() { return selectedModel; },
     modelRegistry: { find: (provider: string, id: string) => ({ provider, id, api: "openai-completions" }) },
     sessionManager: { getSessionId: () => "test-session", getSessionFile: () => undefined, getBranch: () => entries },
     ui: {
@@ -136,7 +138,10 @@ function tuiHost(workspace: string) {
     getActiveTools: () => [...active], setActiveTools: (names: string[]) => { active = [...names]; },
     setModel: async (model: typeof selectedModel) => { selectedModel = model; return true; },
     setThinkingLevel: (level: string) => { thinking = level; }, getThinkingLevel: () => thinking,
-    appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+    appendEntry: (customType: string, data: unknown) => {
+      if (rejectBaseline && customType === "larva-tool-baseline") throw new Error("Baseline append refused");
+      entries.push({ type: "custom", customType, data });
+    },
     sendMessage: (message: unknown) => { events.emit("steer", message); },
   } as unknown as ExtensionAPI;
   const emit = async (event: string, payload: unknown = {}) => {
@@ -147,7 +152,7 @@ function tuiHost(workspace: string) {
   return { pi, ctx, commands, shortcuts, tools, renderers, events, emit, entries, notifications, statuses, writes, render,
     setHeight: (value: number) => { height = value; }, dialog: () => dialog, autocomplete: () => autocomplete, autocompleteInstalls: () => autocompleteInstalls,
     setIdle: (next: boolean) => { idle = next; }, setMouseMode: (mode: typeof mouseMode) => { mouseMode = mode; },
-    setApi: (api: string) => { selectedModel = { ...selectedModel, api }; } };
+    aborts: () => aborts, refuseBaselineWrites: () => { rejectBaseline = true; } };
 }
 
 test("eight closed root Pi tools, visibility and stale invocation checks, native-first completion and Ctrl+Alt+P", async t => {
@@ -163,7 +168,7 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.ok(!f.pi.getActiveTools().includes("larva_subagent"));
     const execute = (name: string, input: unknown, id = "c1", signal?: AbortSignal) => f.tools.get(name).execute(id, input, signal, undefined, f.ctx);
     assert.equal((await execute("larva_subagent", { persona_id: "alice", task: "test" })).details.error.code, "LARVA_NO_ACTIVE_PERSONA");
-    assert.equal((await execute("larva_personas", { limit: "2" })).details.error.code, "LARVA_BAD_INPUT");
+    assert.throws(() => f.tools.get("larva_personas").prepareArguments({ limit: "2" }), /Invalid arguments for larva_personas/);
     assert.equal((await execute("larva_personas", {})).details.some((persona: object) => "prompt" in persona), false);
     await f.commands.get("larva-persona").handler("alice", f.ctx);
     assert.ok(f.pi.getActiveTools().includes("larva_subagent"));
@@ -197,7 +202,7 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
       /Borrow once|Deny|Auto-borrow for this session|Switch persistently/.test(line)),
     ["› Borrow once", "Deny", "Auto-borrow for this session", "Switch persistently"]);
     f.dialog().handleInput("\x1b");
-    assert.equal((await pending).details.error.code, "LARVA_BAD_INPUT");
+    assert.equal((await pending).details.error.details.denial, "dismissed");
     const abort = new AbortController();
     const reason = Array.from({ length: 8 }, (_, i) => `Reason line ${i + 1}`).join("\n");
     const { result: aborted } = await openConfirmation({ ...input, reason }, abort.signal);
@@ -208,7 +213,7 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.match(plain(f.render().join("\n")), /› Borrow once/);
     abort.abort();
     f.dialog().handleInput("\r"); // An Enter after abort cannot settle again.
-    assert.equal((await aborted).details.error.code, "LARVA_BAD_INPUT");
+    assert.equal((await aborted).details.error.details.denial, "cancelled");
     assert.equal(f.statuses.get("larva"), "🎭 alice");
     const { result: borrowed } = await openConfirmation();
     f.dialog().handleInput("\r");
@@ -222,7 +227,9 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     const next = await f.emit("before_provider_request", { payload: continued }) as { system: string };
     assert.doesNotMatch(next.system, /larva:persona-switch-continuation/);
     assert.match(next.system, /private prompt bob/);
-    await f.emit("agent_before_settle");
+    await f.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(f.statuses.get("larva"), "🎭 bob ↩ alice");
+    await f.emit("agent_settled");
     assert.equal(f.statuses.get("larva"), "🎭 alice");
     await f.commands.get("larva-mode").handler("manual", f.ctx);
     assert.ok(!f.pi.getActiveTools().includes("larva_persona_switch"));
@@ -348,6 +355,10 @@ test("autocomplete remains single-wrapped across session starts and supports per
     assert.equal(suggestions.items.length, 51);
     const completed = f.autocomplete().applyCompletion([text], 0, col, suggestions.items[0], suggestions.prefix);
     assert.equal(completed.lines[0], `Use (${suggestions.items[0].value}) then continue`);
+    const middle = "Use (@persona:worker-9) then continue", middleCol = middle.indexOf("ona:");
+    const partial = await f.autocomplete().getSuggestions([middle], 0, middleCol, { force: true, signal: AbortSignal.timeout(1000) });
+    const whole = f.autocomplete().applyCompletion([middle], 0, middleCol, partial.items[0], partial.prefix);
+    assert.equal(whole.lines[0], `Use (${partial.items[0].value}) then continue`);
     for (const reason of ["new", "resume"]) {
       await f.emit("session_shutdown", { reason });
       await f.emit("session_start", { reason });
@@ -869,124 +880,41 @@ test("stall alerts name the persona and distinguish a silence episode from a ter
     .includes(`error: ${JSON.stringify(error)}`));
 });
 
-test("provider request reconciliation narrows native tool shapes and composes only existing prompt slots", async t => {
+test("provider admission rejects stale catalogs without rewriting and composes only existing fallback slots", async t => {
   const { home, workspace } = await fixture(t);
   t.after(isolateLarvaHome(home));
   const f = tuiHost(workspace);
   larvaExtension(f.pi);
   const peer = { name: "larva_subagent_peer_grammar", description: "Peer declaration", parameters: { type: "object" } };
-  const chat = (tool: typeof peer) => ({ type: "function", function: tool });
-  const responses = (tool: typeof peer) => ({ type: "function", ...tool, strict: false });
-  const anthropic = ({ name, description, parameters }: typeof peer) => ({ name, description, input_schema: parameters });
-  const google = ({ name, description, parameters }: typeof peer) => ({ name, description, parametersJsonSchema: parameters });
-  const bedrock = ({ name, description, parameters }: typeof peer) => ({ toolSpec: { name, description, inputSchema: { json: parameters } } });
-  type CatalogPayload = { tools?: object[]; config?: { tools: { functionDeclarations?: object[] }[] }; toolConfig?: { tools: object[] } };
-  const wrapTools = (tools: object[]) => ({ tools });
-  const readTools = (payload: CatalogPayload) => payload.tools;
-  const cases: { apis: string[]; encode(tool: typeof peer): object; peer: object;
-    wrap?(tools: object[]): object; read?(payload: CatalogPayload): object[] | undefined }[] = [
-    { apis: ["openai-completions", "mistral-conversations"], encode: chat, peer: { type: "custom", custom: peer } },
-    { apis: ["openai-responses", "azure-openai-responses", "openai-codex-responses"], encode: responses, peer: { type: "custom", ...peer } },
-    { apis: ["anthropic-messages"], encode: anthropic, peer: anthropic(peer) },
-    { apis: ["google-generative-ai", "google-vertex"], encode: google, peer: google(peer),
-      wrap: (tools: object[]) => ({ config: { tools: [{ googleSearch: {} }, { functionDeclarations: tools }] } }),
-      read: payload => payload.config?.tools[1]?.functionDeclarations },
-    { apis: ["bedrock-converse-stream"], encode: bedrock, peer: bedrock(peer),
-      wrap: tools => ({ toolConfig: { tools } }), read: payload => payload.toolConfig?.tools },
-  ];
+  const request = (payload: object) => f.emit("before_provider_request", { payload });
   try {
     await f.emit("session_start", { reason: "startup" });
-    const definitions: (typeof peer)[] = [...SPAWN_TOOLS].map(name => {
-      const { description, parameters } = f.tools.get(name);
-      return { name, description, parameters };
-    });
-    const request = (api: string, payload: object) => {
-      f.setApi(api);
-      return f.emit("before_provider_request", { payload });
-    };
-    for (const { apis, encode, peer, wrap = wrapTools, read = readTools } of cases) {
-      for (const api of [...apis, "pi-virtual"]) {
-        const patched = await request(api, wrap([encode(definitions[0]), peer])) as CatalogPayload;
-        const retained = read(patched);
-        assert.deepEqual(retained, [peer], api);
-        assert.equal(retained?.[0], peer, api);
-      }
+    const name = "larva_subagent";
+    const disallowed = Object.freeze({ ...peer, name, type: "function", strict: false });
+    const tools = Object.freeze([disallowed]);
+    for (const payload of [
+      { tools: [{ type: "function", function: disallowed }] },
+      { config: { tools: [{ functionDeclarations: tools }] } },
+      { toolConfig: { tools: [{ toolSpec: disallowed }] } },
+      { input: [{ type: "tool_search_output", tools }] },
+      { messages: [{ role: "system", content: [{ type: "tool_definition", definition: disallowed }] }] },
+    ]) {
+      const aborts = f.aborts();
+      assert.equal(await request(Object.freeze(payload)), undefined);
+      assert.equal(f.aborts(), aborts + 1);
     }
-    const tools = [chat(definitions[0])];
-    assert.deepEqual(await request("openai-completions", { tools }), {});
-    const messages = [{ role: "assistant", tool_calls: [{ id: "previous" }] }];
-    assert.deepEqual(await request("openai-completions", { tools, messages }), { tools: [], messages });
-    assert.equal(await request("openai-completions", { tools: [] }), undefined);
-    assert.deepEqual(await request("mistral-conversations", { tools }), { tools: [] });
-    assert.deepEqual(await request("pi-virtual", { tools }), {});
-    assert.deepEqual(await request("pi-virtual", { tools, messages }), { tools: [], messages });
-    const results = [{ role: "tool", tool_call_id: "previous", content: "Tool result" }];
-    assert.deepEqual(await request("pi-virtual", { tools, messages: results }), { tools: [], messages: results });
-    const previous_response_id = "previous";
-    assert.deepEqual(await request("openai-codex-responses", { previous_response_id, tools: [responses(definitions[0])] }),
-      { previous_response_id, tools: [] });
-    const transcript = [{ role: "system", content: "", timestamp: 0, toolsAdded: [peer, definitions[0]] }];
-    const revoked = await request("pi-virtual", { context: { messages: transcript } }) as { context: { messages: { timestamp: number }[] } };
-    assert.equal(await request("pi-virtual", revoked), undefined, "a removal delta is a fixed point");
-    assert.equal(revoked.context.messages[0], transcript[0]);
-    const delta = revoked.context.messages[1];
-    assert.ok(delta.timestamp > 0);
-    assert.deepEqual(delta, { role: "system", content: "", timestamp: delta.timestamp, toolsRemoved: [{ name: definitions[0].name }] });
-
-    const spawn = responses(definitions[0]);
-    const additional = { type: "additional_tools", role: "developer", tools: [spawn] };
-    const searchCall = (call_id: string) => ({ type: "tool_search_call", call_id });
-    const searchOutput = (call_id: string, tools: object[]) => ({ type: "tool_search_output", call_id, tools });
-    const peerResponse = responses(peer);
-    const mixedSearch = searchOutput("mixed", [spawn, peerResponse]);
-    for (const api of [...cases[1].apis, "pi-virtual"]) {
-      const input = [additional, searchCall("removed"), searchCall("mixed"), searchOutput("removed", [spawn]), mixedSearch];
-      assert.deepEqual(await request(api, { tools: [spawn], input }), {
-        tools: [], input: [searchCall("mixed"), { ...mixedSearch, tools: [peerResponse] }],
-      });
-    }
-    const text = { type: "text", text: "Preserve the peer's system message." };
-    const toolAddition = (tool: typeof peer) => ({ type: "tool_addition", tool: { type: "tool_definition", definition: anthropic(tool) } });
-    assert.deepEqual(await request("pi-virtual", { messages: [
-      { role: "system", content: [toolAddition(definitions[0])] },
-      { role: "system", content: [text, toolAddition(definitions[0]).tool, toolAddition(peer)] },
-    ] }), { messages: [{ role: "system", content: [text, toolAddition(peer)] }] });
-    assert.deepEqual(await request("pi-virtual", { messages: [
-      { role: "system", tools, content: [toolAddition(definitions[0])] },
-      { role: "system", tools, output_config: { effort: "low" } },
-    ] }), { messages: [{ role: "system", tools: [], output_config: { effort: "low" } }] });
-
-    const googleGroups = [{ functionDeclarations: [google(definitions[0])] }, { googleSearch: {} },
-      { functionDeclarations: [google(definitions[0])], urlContext: {} }];
-    assert.deepEqual(await request("pi-virtual", { tools: [googleGroups[0]] }), { tools: [] });
-    assert.deepEqual(await request("pi-virtual", { tools: googleGroups, config: { tools: googleGroups } }), {
-      tools: [{ googleSearch: {} }, { urlContext: {} }], config: { tools: [{ googleSearch: {} }, { urlContext: {} }] },
-    });
-    const bedrockTools = [bedrock(definitions[0]), bedrock(peer)];
-    assert.deepEqual(await request("pi-virtual", { tools: [...tools, spawn, ...bedrockTools, ...googleGroups], toolConfig: { tools: bedrockTools } }), {
-      tools: [bedrock(peer), { googleSearch: {} }, { urlContext: {} }], toolConfig: { tools: [bedrock(peer)] },
-    });
-
     await f.commands.get("larva-persona").handler("alice", f.ctx);
-    for (const { apis, peer, wrap = wrapTools } of cases) {
-      for (const api of [...apis, "pi-virtual"]) {
-        assert.equal(await request(api, wrap([peer])), undefined, `${api}: a grant must not change the frozen catalog`);
-      }
-    }
-    const recomposed = await request("pi-messages", revoked) as typeof revoked;
-    assert.equal(recomposed.context.messages[1], delta, "a native removal never produces a synthetic regrant");
-    const historical = await f.emit("context_with_system", { messages: revoked.context.messages }) as { messages: unknown[] };
-    assert.deepEqual((historical.messages[0] as { toolsAdded: unknown[] }).toolsAdded, [peer]);
-    assert.equal(historical.messages[1], delta, "keep native removal markers; never replay a removed definition");
+    assert.equal(await request({ tools }), undefined, "a grant does not rewrite a frozen catalog");
+    assert.equal(f.aborts(), 5);
 
     const base = "Late system prompt";
     assert.equal(await f.emit("before_agent_start", { messageType: "user", systemPrompt: base }), undefined);
-    const { system: systemPrompt } = await request("pi-virtual", { system: base }) as { system: string };
+    const { system: systemPrompt } = await request({ system: base }) as { system: string };
     assert.match(systemPrompt, /private prompt alice/);
     const claudeCode = { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." };
     const message = (content: string) => ({ role: "system", content });
     const later = message("Do not recompose this sibling");
-    const inputTool = { type: "additional_tools", role: "developer", tools: [spawn] };
+    const inputTool = { type: "additional_tools", role: "developer", tools };
     const textPart = (text: string) => ({ type: "input_text", text });
     const developer = (...texts: string[]) => ({ role: "developer", content: texts.map(textPart) });
     const contaminated = (text: string) => `${text}\n\n${systemPrompt.slice(base.length + 2)}`;
@@ -1013,11 +941,11 @@ test("provider request reconciliation narrows native tool shapes and composes on
     ];
     for (const [payload, expected] of promptCases) {
       const original = structuredClone(payload);
-      assert.deepEqual(await request("pi-virtual", payload), expected);
+      assert.deepEqual(await request(Object.freeze(payload)), expected);
       assert.deepEqual(payload, original);
-      assert.equal(await request("pi-virtual", expected), undefined);
+      assert.equal(await request(expected), undefined);
     }
-    assert.equal(await request("pi-virtual", { input: [], previous_response_id }), undefined, "incremental frames do not gain a prompt");
+    assert.equal(await request({ input: [], previous_response_id: "previous" }), undefined, "incremental frames do not gain a prompt");
   } finally {
     await f.emit("session_shutdown", { reason: "quit" });
   }
@@ -1052,30 +980,46 @@ test("structured prompt projection preserves native section replay and a single 
       }));
       const original = structuredClone(contaminated);
       const expected = resolve(getCurrentSystemPrompt(native));
-      for (const surface of ["context", "provider"]) {
-        const apply = async (messages: SystemMessage[]) => surface === "context"
-          ? (await f.emit("context_with_system", { messages }) as { messages: SystemMessage[] } | undefined)?.messages
-          : (await f.emit("before_provider_request", { payload: { context: { messages } } }) as
-              { context: { messages: SystemMessage[] } } | undefined)?.context.messages;
-        const projected = await apply(contaminated);
-        assert.ok(projected);
-        const rendered = getCurrentSystemPrompt(projected);
-        assert.equal(rendered, expected);
-        assert.equal(resolve(rendered), rendered);
-        assert.equal(rendered.match(/larva:active-persona:begin/g)?.length, 1);
-        assert.deepEqual(contaminated, original);
-        assert.deepEqual(projected.map(message => message.toolsRemoved), native.map(message => message.toolsRemoved));
-        if (rest.length <= 1) {
-          assert.equal(Object.keys(projected[0].sections!).at(-1), "larva_persona");
-          if (rest.length) assert.deepEqual(projected[1], delta);
-        }
-        assert.equal(await apply(projected), undefined);
+      const apply = async (messages: SystemMessage[]) =>
+        (await f.emit("context_with_system", { messages }) as { messages: SystemMessage[] } | undefined)?.messages;
+      const projected = await apply(contaminated);
+      assert.ok(projected);
+      const rendered = getCurrentSystemPrompt(projected);
+      assert.equal(rendered, expected);
+      assert.equal(resolve(rendered), rendered);
+      assert.equal(rendered.match(/larva:active-persona:begin/g)?.length, 1);
+      assert.deepEqual(contaminated, original);
+      assert.deepEqual(projected.map(message => message.toolsRemoved), native.map(message => message.toolsRemoved));
+      if (rest.length <= 1) {
+        assert.equal(Object.keys(projected[0].sections!).at(-1), "larva_persona");
+        if (rest.length) assert.deepEqual(projected[1], delta);
       }
+      assert.equal(await apply(projected), undefined);
+      const replies: unknown[] = [];
+      f.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt: rendered,
+        messages: contaminated, reply: (value: unknown) => replies.push(value) });
+      assert.deepEqual(replies, [{ status: "ok", systemPrompt: rendered, messages: projected }]);
     }
-    f.pi.appendEntry("larva-active-persona-commit", { schema_version: 1, persona_id: null });
+    f.pi.appendEntry("larva-active-persona-commit", { schema_version: 1, persona_id: null, spec_digest: null, source: "user" });
     await f.emit("session_tree");
     const stripped = await f.emit("context_with_system", { messages: [{ ...head, sections: { ...head.sections, larva_persona: stale } }] });
     assert.deepEqual(stripped, { messages: [head] });
+
+    await writeFile(join(home, "personas", "alice.json"), JSON.stringify(spec("alice", { tools: { allow: ["read", "write"], deny: ["write"] } })));
+    f.refuseBaselineWrites();
+    await f.commands.get("larva-persona").handler("alice", f.ctx);
+    const tool = (name: string, description = name) => ({ name, description, parameters: { type: "object" as const, properties: {} } });
+    const winning = tool("read", "winning declaration");
+    const messages = [
+      { ...head, toolsAdded: [tool("read", "stale declaration"), tool("write"), tool("larva_parent"), tool("larva_subagent"), tool("larva_persona_switch")] },
+      { ...delta, toolsAdded: [winning, winning] },
+    ];
+    const projected = await f.emit("context_with_system", { messages }) as { messages: SystemMessage[] };
+    assert.deepEqual(projected.messages.flatMap(message => message.toolsAdded ?? []), [winning]);
+    assert.deepEqual(projected.messages.at(-1)?.toolsRemoved?.map(({ name }) => name), ["write", "larva_parent", "larva_subagent", "larva_persona_switch"]);
+    assert.equal(await f.emit("context_with_system", projected), undefined);
+    assert.equal(await f.emit("before_provider_request", { payload: { tools: [tool("write")] } }), undefined);
+    assert.equal(f.aborts(), 1, "baseline persistence failure must not suppress admission");
   } finally { await f.emit("session_shutdown", { reason: "quit" }); }
 });
 
@@ -1329,9 +1273,9 @@ export default pi => {
   assert.ok(second.messages.slice(1).some(message => message.role === "system" && message.content?.includes(extra)));
   const markers = /<!-- larva:(identity-policy|active-persona):begin -->/g;
   const blocks = (text: string) => [...text.matchAll(markers)].map(match => match[1]);
-  assert.deepEqual(blocks(second.messages[0].content ?? ""), ["identity-policy", "active-persona"]);
   assert.deepEqual(blocks(bodies[1]), ["identity-policy", "active-persona"], "no duplicate blocks anywhere in the turn-two request");
-  assert.match(second.messages[0].content ?? "", /private prompt alice/);
+  const appended = second.messages.find(message => message.role === "system" && message.content?.includes(extra));
+  assert.match(appended?.content ?? "", /private prompt alice/);
   const sessionFiles = await readdir(sessions);
   assert.equal(sessionFiles.length, 1);
   const events = stdout.trim().split("\n").map(line => JSON.parse(line));
@@ -1348,11 +1292,12 @@ export default pi => {
   assert.deepEqual(blocks(JSON.stringify(persisted)), [], "wire-only Larva blocks must never enter the native transcript");
 });
 
-for (const [api, phase, hideStatus, virtual = false] of [
+for (const [api, phase, hideStatus, virtual = false, late = false] of [
   ["openai-responses", "turn_end", false], ["openai-responses", "context", false], ["openai-responses", "context_with_system", false],
   ["openai-responses", "context_with_system", true], ["openai-completions", "context_with_system", true],
   ["openai-responses", "context_with_system", false, true], ["openai-completions", "context_with_system", false, true],
-] as const) test(`installed Pi ${virtual ? "virtual → " : ""}${api} ${phase} revoke/regrant (${hideStatus ? "initially revoked, hidden status" : "all tools visible"})`,
+  ["openai-responses", "context_with_system", false, false, true], ["openai-completions", "context_with_system", false, false, true],
+] as const) test(`installed Pi ${virtual ? "virtual → " : ""}${api} ${phase} ${late ? "fails closed after projection" : `revoke/regrant (${hideStatus ? "hidden status" : "all tools visible"})`}`,
   { timeout: 15_000 }, async t => {
     const { workspace, home, agent, onCleanup } = await fixture(t);
     const cli = await realpath(join(root, "node_modules", ".bin", "pi"));
@@ -1412,16 +1357,19 @@ export default pi => {
     pi.registerVirtualModel({ provider: 'router', id: 'auto', name: 'Auto',
       route: (_, ctx) => ({ model: ctx.modelRegistry.find('surface', 'alice'), thinkingLevel: 'off' }),
     });
-    // Replace the wire prompt after Pi has applied its before_agent_start override.
-    pi.on('before_provider_request', ({ payload }) => {
-      const key = ${JSON.stringify(api === "openai-responses" ? "input" : "messages")};
-      const index = payload[key].findIndex(message =>
-        (message.role === 'system' || message.role === 'developer') && typeof message.content === 'string');
-      if (index === -1) throw new Error('Missing leading wire prompt');
-      return { ...payload, [key]: payload[key].with(index, { ...payload[key][index], content: ${JSON.stringify(latePrompt)} }) };
-    });
+    pi.on('before_agent_start', event => { event.systemPromptOptions.sections.peer = ${JSON.stringify(latePrompt)}; });
   }
-  larva(pi);
+  let frozen, encoded;
+  const freeze = object => {
+    if (!object || typeof object !== 'object' || Object.isFrozen(object)) return;
+    Object.values(object).forEach(freeze);
+    Object.freeze(object);
+  };
+  pi.on('before_provider_request', ({ payload }) => {
+    freeze(payload);
+    frozen = payload;
+    encoded = JSON.stringify(payload);
+  });
   if (${virtual}) pi.registerTool({ name: ${JSON.stringify(peerName)}, label: 'Peer', description: 'A peer tool',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     execute: async () => ({ content: [], details: {} }),
@@ -1444,9 +1392,11 @@ export default pi => {
     toggle = event.toolResults.some(result => result.toolName === 'read' && !result.isError);
     if (phase === 'turn_end') await flip();
   });
-  if (phase !== 'turn_end') pi.on(phase, flip);
-  pi.on('before_provider_request', (_, ctx) => appendFile(${JSON.stringify(activeSnapshots)},
-    JSON.stringify({ api: ctx.model?.api, tools: pi.getActiveTools() }) + '\\n'));
+  if (!${late} && phase !== 'turn_end') pi.on(phase, flip);
+  larva(pi);
+  if (${late}) pi.on(phase, flip);
+  pi.on('before_provider_request', ({ payload }, ctx) => appendFile(${JSON.stringify(activeSnapshots)},
+    JSON.stringify({ api: ctx.model?.api, tools: pi.getActiveTools(), unchanged: payload === frozen && JSON.stringify(payload) === encoded }) + '\\n'));
 };`);
     await writeFile(join(agent, "settings.json"), '{"defaultProjectTrust":"decline","providerRetry":{"maxRetries":0}}');
     const child = spawn(process.execPath, [cli, "--mode", "json", "--no-extensions", "-e", driver,
@@ -1465,6 +1415,16 @@ export default pi => {
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
     const [code, signal] = await closed;
     assert.equal(code, 0, `${signal ?? ""} ${stderr}`);
+    const snapshots = (await readFile(activeSnapshots, "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as { api: string; tools: string[]; unchanged: boolean });
+    assert.ok(snapshots.every(snapshot => snapshot.unchanged), "Larva does not replace a Pi-serialized payload");
+    if (late) {
+      assert.deepEqual(grants, [true, false, true, true], "the denied request never reaches the transport");
+      assert.equal(snapshots.length, requests.length + 1);
+      assert.match(stdout, /"stopReason":"aborted"/);
+      assert.doesNotMatch(stdout, /Authority turn finished/);
+      return;
+    }
     assert.deepEqual(grants, hideStatus ? [false, true, true, true, false, false, true, true, true]
       : [true, false, true, true, false, false, true, true, true], stderr || stdout.slice(-4000));
     const spawnTools = (tools: WireTool[] = []) => tools.map(tool => tool.function ?? tool)
@@ -1476,11 +1436,9 @@ export default pi => {
       return spawnTools(input?.flatMap(item => item.type === "additional_tools" ? item.tools ?? [] : []));
     });
     assert.deepEqual(declarations.map(tools => [...new Set(tools.map(tool => tool.name))].sort()),
-      [hideStatus ? [] : names, [], names, names, [], [], [], names, names]);
+      [hideStatus ? [] : names, [], names, names, [], [], phase === "turn_end" ? names : [], names, names]);
     assert.ok(declarations.flat().every(tool => tool.strict === false));
     assert.equal(declarations[2].length, names.length, "first restored snapshot has exactly the native declarations");
-    const snapshots = (await readFile(activeSnapshots, "utf8")).trim().split("\n")
-      .map(line => JSON.parse(line) as { api: string; tools: string[] });
     assert.deepEqual(snapshots.map(({ tools }) => tools.filter(name => SPAWN_TOOLS.has(name)).length),
       grants.map(granted => granted ? SPAWN_TOOLS.size : 0), "live tools refresh before send, even when the request is frozen");
     if (virtual) {
@@ -1506,10 +1464,40 @@ export default pi => {
     const results = stdout.trim().split("\n").map(line => JSON.parse(line))
       .filter(event => event.type === "tool_execution_end" && event.toolName === status.name);
     assert.deepEqual(results.map(event => event.isError), [false, true, false], JSON.stringify(results.map(event => event.result)));
-    assert.match(JSON.stringify(results[1].result), /LARVA_SPAWN_NOT_ALLOWED/);
-    assert.doesNotMatch(stdout, /Tool larva_\w+ not found/);
+    if (phase === "turn_end") assert.match(JSON.stringify(results[1].result), /Tool larva_subagent_status not found/);
+    else {
+      assert.match(JSON.stringify(results[1].result), /LARVA_SPAWN_NOT_ALLOWED/);
+      assert.doesNotMatch(stdout, /Tool larva_\w+ not found/);
+    }
     assert.match(stdout, /Authority turn finished/);
   });
+
+test("0.8 reload stash clears pending handoff and reaps a residual child on exit", async t => {
+  const { workspace, home } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd: workspace, stdio: "pipe" });
+  const closed = once(child, "close");
+  const key = Symbol.for("larva.pi.subagent.shared-state.v1");
+  const stash = { reloadPendingHandoff: true, activeSubagentRuns: new Map([["old", { status: "running" }]]),
+    activeSubagentChildren: new Set([{ child }]) };
+  Reflect.set(globalThis, key, stash);
+  const f = tuiHost(workspace);
+  larvaExtension(f.pi);
+  try {
+    await once(child, "spawn");
+    await f.emit("session_start", { reason: "reload" });
+    assert.equal(stash.reloadPendingHandoff, false);
+    assert.equal(child.exitCode, null);
+    assert.match(f.notifications.join("\n"), /0\.8 subagent runs cannot transfer/);
+    await f.emit("session_shutdown", { reason: "quit" });
+    assert.equal(stash.activeSubagentChildren.size, 0);
+    await closed;
+  } finally {
+    Reflect.deleteProperty(globalThis, key);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+  }
+});
 
 test("unversioned Pi reload carries the legacy drain and candidate children through a second reload", { timeout: 30_000 }, async t => {
   const { workspace, home, agent, onCleanup } = await fixture(t);
@@ -1705,7 +1693,7 @@ test("installed Pi refreshes live child authority before native reload and rebin
   let held: { response: ServerResponse; payload: any } | undefined;
   let retirementRequests = 0;
   const bob = join(home, "personas", "bob.json"), conflict = join(home, "personas", "bob.md");
-  const bobContents = (can_spawn: boolean) => JSON.stringify(spec("bob", { can_spawn, tools: { allow: [], deny: ["bash"] } }));
+  const bobContents = (can_spawn: boolean) => JSON.stringify(spec("bob", { can_spawn, thinking: "medium", tools: { allow: [], deny: ["bash"] } }));
   const writeBob = (canSpawn: boolean) => writeFile(bob, bobContents(canSpawn));
   await writeBob(true);
   const nativeWrites = [bobContents(false), bobContents(true)];
@@ -1726,7 +1714,7 @@ test("installed Pi refreshes live child authority before native reload and rebin
     { name: "larva_subagent_cancel", input: { task_ids: [probeId], reason: "must not be admitted" } },
   ];
   const readBob = { name: "read", input: { path: bob } };
-  const phases = ["turn_end", "context", "context_with_system"] as const;
+  const phases = ["turn_end", "context"] as const;
   const peerCalls = phases.flatMap(() => [readBob, deniedCalls[2], readBob, { name: "larva_personas", input: {} }, deniedCalls[2]]);
   const grammarName = "larva_subagent_peer_grammar", grammar = "[A-Z]{2}";
   const peerWriteReadbacks: string[] = [];
@@ -2074,8 +2062,10 @@ export default function(pi) {
   assert.ok(!providerRequests.at(-1).tools.some((item: any) => item.function?.name === "larva_persona_switch"));
   await rm(activePath);
   await writeFile(configPath, originalConfig);
-  assert.deepEqual(await outcome(await command("/surface-reload"), "reload"), { persona_id: "alice", switch_mode: "free" });
+  assert.deepEqual(await outcome(await command("/surface-reload"), "reload"), { persona_id: null, switch_mode: "free" });
   assert.equal((await outcome(await command("/larva-persona alice"), "larva-persona")).error.code, "LARVA_PERSONA_NOT_FOUND");
+  await writeFile(activePath, JSON.stringify(spec("alice", { prompt: "Edited Alice prompt" })));
+  assert.deepEqual(await outcome(await command("/larva-persona alice"), "larva-persona"), { persona_id: "alice" });
   assert.equal((await outcome(await command(`/larva-subagent ${task_id}`), "larva-subagent")).runs[0].run_epoch, run_epoch);
   const completion = events.length;
   const output = "live child finished after reload\n```\nText with ```` backticks\n" + "x".repeat(36_001);

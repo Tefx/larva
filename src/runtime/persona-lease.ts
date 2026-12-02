@@ -52,13 +52,14 @@ function parseSwitch(input: unknown): PersonaSwitchToolInput {
   return { persona_id, reason, continue_task: "continue_task" in input && input.continue_task === true };
 }
 
-export function assertSoloCall(input: PersonaSwitchToolInput, ctx: PersonaSwitchContext): void {
-  if (!input.continue_task) return;
+export function assertSoloCall(required: boolean | undefined, ctx: PersonaSwitchContext,
+  message = "continue_task requires a solo tool call in the assistant turn."): void {
+  if (!required) return;
   const batch = ctx.toolBatch?.();
   const id = ctx.toolCallId;
   if (!id || !batch || batch.assistantCallIds.length !== 1 || batch.assistantCallIds[0] !== id
       || batch.activeCallIds.some(other => other !== id) || batch.observedCallIds.some(other => other !== id)) {
-    throw badInput("continue_task requires a solo tool call in the assistant turn.");
+    throw badInput(message);
   }
 }
 
@@ -69,7 +70,7 @@ export async function larva_persona_switch(
 ): Promise<PersonaSwitchOutcome> {
   try {
     const request = parseSwitch(input);
-    assertSoloCall(request, ctx);
+    assertSoloCall(request.continue_task, ctx);
     return await execute(request);
   } catch (error) {
     return { ok: false, error: isLarvaError(error) ? error : new LarvaError("LARVA_INTERNAL_ERROR", "Persona switch failed.") };
@@ -103,7 +104,8 @@ export async function confirmSwitch(
     signal.addEventListener("abort", abort, { once: true });
     if (timeoutMs !== 0) timer = setTimeout(() => finish("timeout"), timeoutMs);
     try {
-      const respond = (value: SwitchConfirmationChoice | null) => finish(performance.now() < deadline ? value ?? "dismissed" : "timeout");
+      const respond = (value: SwitchConfirmationChoice | null) => finish(signal.aborted ? "cancelled"
+        : performance.now() < deadline ? value ?? "dismissed" : "timeout");
       void Promise.resolve(confirm({ ...request, choices: CHOICES, signal: dialog.signal, respond })).catch(unavailable);
     } catch { unavailable(); }
   });

@@ -9,14 +9,15 @@ import {
   assertSoloCall, confirmSwitch, larva_persona_switch, PERSONA_SWITCH_AUDIT, PersonaLeaseState,
   type Continuation, type PersonaSwitchContext, type PersonaSwitchOutcome,
 } from "./persona-lease.ts";
-import { composeSystemPrompt, replyToSystemPrompt, type SwitchContinuation } from "./system-prompt.ts";
+import { composeSystemPrompt, projectTranscript, replyToSystemPrompt, type SwitchContinuation } from "./system-prompt.ts";
 
 const PERSONA_COMMIT = "larva-active-persona-commit";
 const MODE_OVERRIDE = "larva-agent-persona-switch-mode";
 const ROUTE_ATTRIBUTION = "larva-native-route-attribution";
 
 type Awaitable<T> = T | Promise<T>;
-export type NativeRoute = { model: ModelMapEntry | null; thinking: ThinkingLevel };
+export type NativeRoute = { model: ModelMapEntry | null; thinking: ThinkingLevel; reasoning?: boolean };
+type StartupOverrides = { model?: boolean; thinking?: boolean };
 type RouteTarget = Partial<NativeRoute> & { preserveThinking?: ThinkingLevel };
 export type ModelMapProfile = { name: string; generation: number; map?: ModelMapDoc };
 export type ChildProfileReport = Record<
@@ -50,11 +51,14 @@ type SessionOptions = {
   /** Use core loadModelMap with the host's contained reader. Missing default is literal routing. */
   loadProfile: (name: string) => Promise<ModelMapDoc | undefined>;
   adapter: SessionAdapter;
-  flags?: { persona?: string; mode?: string };
+  flags?: { persona?: string; mode?: string; native?: StartupOverrides };
   env?: Partial<Pick<NodeJS.ProcessEnv, "LARVA_PI_LAUNCHED" | "LARVA_PI_INITIAL_PERSONA_ID" | "LARVA_PI_MODEL_MAP_PROFILE">>;
 };
 
 type ReloadError = Pick<LarvaError, "code" | "message" | "details" | "exitCode">;
+// A failed restore can remain latched after a separately unverified route is reconciled.
+type SessionFault = { kind: "restore_failed"; error: LarvaError }
+  | { kind: "route_uncertain"; error: LarvaError; restoreFailed?: LarvaError };
 
 export type SessionReloadSnapshot = {
   schema_version: 1;
@@ -100,8 +104,12 @@ function routeEntry(entry: unknown): RouteTarget | undefined {
   if (entry.type === "thinking_level_change" && isThinkingLevel(entry.thinkingLevel)) return { thinking: entry.thinkingLevel };
 }
 
-function routeEntryIds(entries: readonly unknown[]): string[] {
-  return entries.flatMap(entry => isRecord(entry) && typeof entry.id === "string" && routeEntry(entry) ? [entry.id] : []);
+function personaCommit(entry: unknown) {
+  const data = entryData(entry, PERSONA_COMMIT);
+  if (data?.schema_version === 1 && Object.keys(data).length === 4 &&
+    (data.source === "user" || data.source === "tool" || data.source === "startup") &&
+    (data.persona_id === null ? data.spec_digest === null : isValidPersonaId(data.persona_id) &&
+      typeof data.spec_digest === "string" && /^sha256:[0-9a-f]{64}$/.test(data.spec_digest))) return data;
 }
 
 function routeAttributions(entries: readonly unknown[]): Map<string, RouteTarget> {
@@ -118,7 +126,7 @@ function routeAttributions(entries: readonly unknown[]): Map<string, RouteTarget
 }
 
 function userRouteOverrides(branch: readonly unknown[], history: readonly unknown[], after: number,
-  persona: PersonaSpec | null, startupRoute?: NativeRoute): RouteTarget {
+  persona: PersonaSpec | null, startupRoute?: NativeRoute, explicit?: StartupOverrides): RouteTarget {
   const attributed = routeAttributions(history);
   const overrides: RouteTarget = {};
   const origin: RouteTarget = {};
@@ -178,10 +186,10 @@ function userRouteOverrides(branch: readonly unknown[], history: readonly unknow
   // component Pi actually replayed from a Larva transition, e.g. an interrupted
   // borrow from larva:none. Tree has no CLI route to preserve.
   const target = startupRoute ? {} : overrides;
-  if (latestAttributed.model !== undefined && (!startupRoute || sameModel(startupRoute.model, latestAttributed.model))) {
+  if (!explicit?.model && latestAttributed.model !== undefined && (!startupRoute || sameModel(startupRoute.model, latestAttributed.model))) {
     target.model = overrides.model === undefined ? origin.model : overrides.model;
   }
-  if (latestAttributed.thinking !== undefined && (!startupRoute || startupRoute.thinking === latestAttributed.thinking)) {
+  if (!explicit?.thinking && latestAttributed.thinking !== undefined && (!startupRoute || startupRoute.thinking === latestAttributed.thinking)) {
     target.thinking = overrides.thinking ?? origin.thinking;
   }
   return target;
@@ -201,7 +209,7 @@ function modelUnavailable(): LarvaError {
 }
 
 function assertNotCancelled(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new LarvaError("LARVA_BAD_INPUT", "Persona switch was cancelled.");
+  if (signal?.aborted) throw new LarvaError("LARVA_BAD_INPUT", "Persona switch was cancelled.", { denial: "cancelled" });
 }
 
 /** One live context per Pi session and module epoch. */
@@ -217,8 +225,13 @@ export class SessionContext {
   #modeOverride?: SwitchMode;
   #startupWarning?: ErrorInfo;
   #continuation?: SwitchContinuation;
-  #restoreFailed?: LarvaError;
-  #routeUncertain?: LarvaError;
+  #fault?: SessionFault;
+  get #restoreFailed(): LarvaError | undefined {
+    return this.#fault?.kind === "restore_failed" ? this.#fault.error : this.#fault?.restoreFailed;
+  }
+  get #routeUncertain(): LarvaError | undefined {
+    return this.#fault?.kind === "route_uncertain" ? this.#fault.error : undefined;
+  }
   #request?: { controller: AbortController; settled: Promise<void> };
   #queue: Promise<unknown> = Promise.resolve();
   #transition = false;
@@ -243,8 +256,9 @@ export class SessionContext {
     session.#lease = new PersonaLeaseState(saved.lease, saved.autonomousChain);
     session.#profile = { ...saved.profile, error: reloadError(saved.profile.error) };
     session.#startupWarning = saved.startupWarning;
-    session.#restoreFailed = reloadError(saved.restoreFailed);
-    session.#routeUncertain = reloadError(saved.routeUncertain);
+    const restoreFailed = reloadError(saved.restoreFailed), routeUncertain = reloadError(saved.routeUncertain);
+    if (routeUncertain) session.#fault = { kind: "route_uncertain", error: routeUncertain, restoreFailed };
+    else if (restoreFailed) session.#fault = { kind: "restore_failed", error: restoreFailed };
     return session;
   }
 
@@ -297,11 +311,11 @@ export class SessionContext {
     this.#modeOverride = mode;
   }
 
-  #preempt(): void {
+  #preempt(routeVerified = true): void {
     this.#lease.clearLease();
     this.endContinuationTurn();
-    this.#restoreFailed = undefined;
-    this.#routeUncertain = undefined;
+    this.#fault = !routeVerified && this.#fault?.kind === "route_uncertain"
+      ? { kind: "route_uncertain", error: this.#fault.error } : undefined;
     this.#startupWarning = undefined;
     this.#request?.controller.abort();
   }
@@ -316,9 +330,40 @@ export class SessionContext {
     return { model: model && { ...model }, thinking };
   }
 
-  #routeMatches({ model, thinking }: RouteTarget): boolean {
+  #routeMatches({ model, thinking }: RouteTarget, allowClamp = false): boolean {
     const current = this.#adapter.readRoute();
-    return (model === undefined || sameModel(current.model, model)) && (thinking === undefined || current.thinking === thinking);
+    return (model === undefined || sameModel(current.model, model)) && (thinking === undefined || current.thinking === thinking ||
+      (allowClamp && thinking === "medium" && current.reasoning === false && current.thinking === "off"));
+  }
+
+  async #writeRoute<T>(component: "model" | "thinking", target: RouteTarget, write: () => Awaitable<T>): Promise<T> {
+    const readBranch = this.#adapter.readBranch;
+    if (!readBranch) return write();
+    const previous = readBranch().at(-1);
+    const before = this.#readRoute();
+    try {
+      const result = write();
+      // Pi writes explicit thinking changes synchronously. Capture before yielding to peer handlers.
+      if (result instanceof Promise) return await result;
+      return result;
+    } finally {
+      const entries = readBranch();
+      const index = previous === undefined ? -1 : entries.findLastIndex(entry => entry === previous ||
+        isRecord(entry) && isRecord(previous) && typeof entry.id === "string" && entry.id === previous.id);
+      if (index !== -1 || previous === undefined) {
+        // Model selection writes its route entry followed, if clamped/reset, by its thinking entry.
+        const start = entries.findIndex((entry, i) => {
+          if (i <= index) return false;
+          const route = routeEntry(entry);
+          return component === "model" ? route?.model !== undefined && sameModel(route.model, target.model ?? null)
+            : route?.thinking !== undefined && route.thinking === target.thinking;
+        });
+        const written = start < 0 ? [] : [entries[start]];
+        if (start >= 0 && component === "model" && routeEntry(entries[start + 1])?.thinking !== undefined) written.push(entries[start + 1]);
+        const entry_ids = written.flatMap(entry => isRecord(entry) && typeof entry.id === "string" ? [entry.id] : []);
+        if (entry_ids.length) this.#adapter.appendEntry(ROUTE_ATTRIBUTION, { entry_ids, before });
+      }
+    }
   }
 
   async #applyRoute(target: RouteTarget, operation: "activate" | "restore" | "rollback"): Promise<void> {
@@ -327,11 +372,11 @@ export class SessionContext {
       // Pi's model setter is also the native availability/auth check. A model
       // already selected in Pi isn't evidence that a new activation can use it.
       if (model !== undefined && ((operation === "activate" && model !== null) || !sameModel(this.#adapter.readRoute().model, model))
-          && !await this.#adapter.setModel(model)) throw modelUnavailable();
+          && !await this.#writeRoute("model", { model }, () => this.#adapter.setModel(model))) throw modelUnavailable();
     } catch {
       if (operation === "rollback" && thinking !== undefined) {
         // A rejected model rollback should not prevent best-effort thinking restoration.
-        try { await this.#adapter.setThinking(thinking); } catch { /* Report the unverified pair. */ }
+        try { await this.#writeRoute("thinking", { thinking }, () => this.#adapter.setThinking(thinking)); } catch { /* Report the unverified pair. */ }
       }
       throw modelUnavailable();
     }
@@ -339,40 +384,24 @@ export class SessionContext {
       const desiredThinking = thinking ?? preserveThinking;
       if (desiredThinking !== undefined && (thinking !== undefined || this.#routeMatches({ model }))
           && this.#adapter.readRoute().thinking !== desiredThinking) {
-        try { await this.#adapter.setThinking(desiredThinking); }
+        try { await this.#writeRoute("thinking", { thinking: desiredThinking }, () => this.#adapter.setThinking(desiredThinking)); }
         catch (error) { if (thinking !== undefined) throw error; }
       }
-      if (!this.#routeMatches(target)) throw modelUnavailable();
+      if (!this.#routeMatches(target, operation !== "rollback")) throw modelUnavailable();
     } catch { throw modelUnavailable(); }
   }
 
   async #moveRoute(target: RouteTarget, before: NativeRoute, options?: { commit?: () => void; restoreExact?: boolean }): Promise<void> {
-    const apply = async (route: RouteTarget, operation: "activate" | "restore" | "rollback") => {
-      const readBranch = this.#adapter.readBranch;
-      const previous = readBranch?.().at(-1);
-      const preImage = this.#readRoute();
-      try { await this.#applyRoute(route, operation); }
-      finally {
-        if (readBranch) {
-          const entries = readBranch();
-          const index = previous === undefined ? -1 : entries.findLastIndex(entry => entry === previous ||
-            isRecord(entry) && isRecord(previous) && typeof entry.id === "string" && entry.id === previous.id);
-          if (index !== -1 || previous === undefined) {
-            const entry_ids = routeEntryIds(entries.slice(index + 1));
-            if (entry_ids.length) this.#adapter.appendEntry(ROUTE_ATTRIBUTION, { entry_ids, before: preImage });
-          }
-        }
-      }
-    };
     try {
-      await apply(target, options?.restoreExact ? "restore" : "activate");
+      await this.#applyRoute(target, options?.restoreExact ? "restore" : "activate");
       options?.commit?.();
     } catch (error) {
-      try { await apply(before, "rollback"); }
+      try { await this.#applyRoute(before, "rollback"); }
       catch {
-        this.#routeUncertain = new LarvaError("LARVA_ROUTE_UNCERTAIN", "Could not verify Pi route rollback; reconcile with /model or /larva-persona.");
-        this.#report("route_uncertain", toErrorEnvelope(this.#routeUncertain).error);
-        throw this.#routeUncertain;
+        const uncertain = new LarvaError("LARVA_ROUTE_UNCERTAIN", "Could not verify Pi route rollback; reconcile with /model or /larva-persona.");
+        this.#fault = { kind: "route_uncertain", error: uncertain, restoreFailed: this.#restoreFailed };
+        this.#report("route_uncertain", toErrorEnvelope(uncertain).error);
+        throw uncertain;
       }
       throw error;
     }
@@ -401,9 +430,8 @@ export class SessionContext {
         this.#modeOverride = isSwitchMode(override) ? override : undefined;
         return; // Branch navigation is not explicit recovery of an unverified route.
       }
-      const commitIndex = this.#child || explicit !== undefined ? -1 : branch.findLastIndex(entry =>
-        isRecord(entry) && entry.type === "custom" && entry.customType === PERSONA_COMMIT);
-      const stored = entryData(branch[commitIndex], PERSONA_COMMIT);
+      const commitIndex = this.#child || explicit !== undefined ? -1 : branch.findLastIndex(entry => !!personaCommit(entry));
+      const stored = personaCommit(branch[commitIndex]);
       const id = explicit ?? (commitIndex === -1 ? config.default_persona : stored?.persona_id);
       if (!this.#config) {
         const name = this.#child ? this.#options.env?.LARVA_PI_MODEL_MAP_PROFILE ?? "default" : "default";
@@ -416,7 +444,7 @@ export class SessionContext {
       let persona: PersonaSpec | null = null;
       let warning: ErrorInfo | undefined;
       try {
-        if ((commitIndex !== -1 && stored?.schema_version !== 1) || (id !== null && !isValidPersonaId(id))) {
+        if (id !== null && !isValidPersonaId(id)) {
           throw new LarvaError("LARVA_BAD_INPUT", "Invalid startup persona selection.");
         }
         if (id !== null) persona = await this.#options.personas.get(id);
@@ -425,8 +453,10 @@ export class SessionContext {
         };
         if (!this.#child && this.#profile.error) throw this.#profile.error;
         const before = this.#readRoute();
+        const native = source === "startup" ? this.#options.flags?.native : undefined;
         const overrides = !this.#child && explicit === undefined && (!persona || commitIndex !== -1)
-          ? userRouteOverrides(branch, this.#adapter.readHistory?.() ?? branch, commitIndex, persona, source === "startup" && !persona ? before : undefined) : {};
+          ? userRouteOverrides(branch, this.#adapter.readHistory?.() ?? branch, commitIndex, persona,
+            source === "startup" ? before : undefined, native) : {};
         if (!this.#child && (persona || overrides.model !== undefined || overrides.thinking)) {
           const target: RouteTarget = { ...(persona && this.#routeFor(persona)), ...overrides };
           // A model switch can reset thinking to a Pi default. Carry it over
@@ -444,8 +474,7 @@ export class SessionContext {
       }
       // Preserve a new rollback-uncertain latch when startup degraded after a failed transition.
       this.#lease.clearLease();
-      this.#restoreFailed = undefined;
-      if (warning?.code !== "LARVA_ROUTE_UNCERTAIN") this.#routeUncertain = undefined;
+      if (warning?.code !== "LARVA_ROUTE_UNCERTAIN") this.#fault = undefined;
       this.#config = config;
       this.#modeOverride = isSwitchMode(override) ? override : undefined;
       this.#startupWarning = warning;
@@ -486,6 +515,44 @@ export class SessionContext {
     if (config !== undefined) this.#config = structuredClone(config);
   }
 
+  /** Reopen disk authority after hydration; preserve native overrides when the declared route did not change. */
+  async refreshReloadAuthority(config: LarvaConfig | undefined): Promise<void> {
+    if (!config) return;
+    await this.#exclusive(async () => {
+      const { name, generation } = this.#profile;
+      const previous = this.#persona;
+      let persona: PersonaSpec | null = previous;
+      try {
+        if (previous) persona = await this.#options.personas.get(previous.id);
+      } catch (error) {
+        persona = null;
+        this.#startupWarning = { ...toErrorEnvelope(error).error, message: "The active Persona is unavailable after reload; using larva:none." };
+        this.#report("reload-persona", { warning: this.#startupWarning });
+      }
+      this.#persona = persona;
+      try {
+        const map = await this.#options.loadProfile(name);
+        if (!map && name !== "default") throw new LarvaError("LARVA_MODEL_MAP_INVALID", "The active model-map profile is missing.");
+        const next = { name, map, generation: generation + Number(JSON.stringify(map) !== JSON.stringify(this.#profile.map)) };
+        if (persona && !this.#child && !this.#routeUncertain && !this.#restoreFailed) {
+          const target = this.#routeFor(persona, next);
+          const old = previous && !this.#profile.error ? this.#routeFor(previous) : null;
+          if (!old || !sameModel(target.model, old.model) || target.thinking !== old.thinking) {
+            await this.#moveRoute(target, this.#readRoute());
+          }
+        }
+        if (this.#profile.error && persona) this.#startupWarning = undefined;
+        this.#profile = next;
+      } catch (error) {
+        const failure = isLarvaError(error) ? error : new LarvaError("LARVA_INTERNAL_ERROR", toErrorEnvelope(error).error.message);
+        this.#profile = { ...this.#profile, error: failure };
+        this.#persona = null;
+        this.#startupWarning = toErrorEnvelope(failure).error;
+        this.#report("reload-profile", { warning: this.#startupWarning });
+      }
+    });
+  }
+
   /** Rebind for the legacy caller; only admitted config can restore autonomous switching. */
   async reload(config: LarvaConfig | undefined, adapter = this.#adapter): Promise<void> {
     await this.detach();
@@ -501,9 +568,10 @@ export class SessionContext {
   }
 
   /** Bind this handler to larva:resolve-system-prompt:v1; no prompt data in unavailable replies. */
-  resolveSystemPrompt(request: unknown): void {
+  resolveSystemPrompt(request: unknown, allows?: (name: string) => boolean): void {
+    const compose = (base: string) => this.composeSystemPrompt(base);
     replyToSystemPrompt(request, this.#detached || this.#transition || !this.#config || this.#routeUncertain
-      ? undefined : base => this.composeSystemPrompt(base));
+      ? undefined : compose, context => projectTranscript(context, compose(""), allows));
   }
 
   async personaCandidates(query = "", surface: "mention" | "command" = "mention") {
@@ -547,7 +615,7 @@ export class SessionContext {
         if (persona) await this.#moveRoute(this.#routeFor(persona), this.#readRoute(), { commit });
         else commit();
         this.#persona = persona;
-        this.#preempt();
+        this.#preempt(persona !== null);
         this.#report("larva-persona", { persona_id: persona?.id ?? null });
       } catch (error) {
         this.#report("larva-persona", toErrorEnvelope(error));
@@ -557,10 +625,11 @@ export class SessionContext {
   }
 
   /** Call only for a successfully committed explicit /model selection, never thinking or programmatic route events. */
-  async reconcileManualModel(): Promise<void> {
+  async reconcileManualModel(verify = () => true): Promise<void> {
     await this.#exclusive(() => {
-      if (!this.#routeUncertain) return;
-      this.#routeUncertain = undefined;
+      if (!this.#routeUncertain || !verify()) return;
+      const restoreFailed = this.#restoreFailed;
+      this.#fault = restoreFailed ? { kind: "restore_failed", error: restoreFailed } : undefined;
       this.#report("route_reconciled", { source: "model" });
     });
   }
@@ -618,14 +687,14 @@ export class SessionContext {
       const choice = mode === "confirm" ? await confirmSwitch(ctx, input, this.#config?.confirm_timeout_ms ?? 900_000, signal) : undefined;
       if (choice === "deny" || choice === "timeout" || choice === "dismissed" || choice === "cancelled") {
         denial = choice;
-        throw new LarvaError("LARVA_BAD_INPUT", `Persona switch confirmation: ${choice}.`);
+        throw new LarvaError("LARVA_BAD_INPUT", `Persona switch confirmation: ${choice}.`, { denial: choice });
       }
       return await this.#exclusive(async () => {
         this.#assertCanSwitch(true);
         assertNotCancelled(signal);
         const persona = await this.#options.personas.get(input.persona_id);
         assertNotCancelled(signal);
-        assertSoloCall(input, ctx);
+        assertSoloCall(input.continue_task, ctx);
         const persistent = mode === "free" || choice === "switch_persistently";
         const previous = this.#readRoute();
         const origin = persistent || this.#lease.origin ? null : {
@@ -634,7 +703,7 @@ export class SessionContext {
         };
         const commit = () => {
           assertNotCancelled(signal);
-          assertSoloCall(input, ctx);
+          assertSoloCall(input.continue_task, ctx);
           if (persistent) this.#persistPersona(persona, choice === "switch_persistently" ? "user" : "tool");
           else if (choice === "auto_borrow") this.#persistMode("auto", "auto-borrow");
         };
@@ -673,8 +742,9 @@ export class SessionContext {
       this.#report("persona-restore", { persona_id: persona?.id ?? null });
       return { status: "settled" };
     } catch (cause) {
-      this.#restoreFailed = new LarvaError("LARVA_RESTORE_FAILED", "Persona lease restoration failed; select a persona explicitly to recover.");
-      const error = toErrorEnvelope(this.#restoreFailed).error;
+      const restoreFailed = new LarvaError("LARVA_RESTORE_FAILED", "Persona lease restoration failed; select a persona explicitly to recover.");
+      this.#fault = this.#fault?.kind === "route_uncertain" ? { ...this.#fault, restoreFailed } : { kind: "restore_failed", error: restoreFailed };
+      const error = toErrorEnvelope(restoreFailed).error;
       this.#audit({ ...audit, status: "restore_failed", error_code: error.code, cause_code: toErrorEnvelope(cause).error.code });
       this.#report("restore_failed", error);
       return { status: "restore_failed", error };
@@ -684,26 +754,37 @@ export class SessionContext {
   /** Prompt context lasts one model turn, independently of the borrow lease. */
   endContinuationTurn(): void { this.#continuation = undefined; }
 
-  /** Dispatch an immediate continuation, or restore the lease at agent settlement. */
+  /** Consume a pending continuation without restoring a lease still in use by Pi's queue. */
+  async continueTurn(): Promise<TurnSettlement> {
+    return this.#settleBoundary(true, false);
+  }
+
   async settleTurn({ allowContinuation = true } = {}): Promise<TurnSettlement> {
+    return this.#settleBoundary(allowContinuation, true);
+  }
+
+  async #settleBoundary(allowContinuation: boolean, restore: boolean): Promise<TurnSettlement> {
     return this.#exclusive(() => {
-      this.#request?.controller.abort();
+      if (restore) this.#request?.controller.abort();
       const pending = this.#lease.takeContinuation();
       const continuation = allowContinuation && !this.#routeUncertain ? pending : null;
-      this.#continuation = continuation ? {
-        fromPersona: continuation.fromPersona, toPersona: continuation.persona_id, reason: continuation.reason,
-      } : undefined;
-      return continuation ? { status: "continue", continuation: { persona_id: continuation.persona_id, reason: continuation.reason } } : this.#restoreLease();
+      if (continuation) {
+        this.#continuation = { fromPersona: continuation.fromPersona, toPersona: continuation.persona_id, reason: continuation.reason };
+        return { status: "continue", continuation: { persona_id: continuation.persona_id, reason: continuation.reason } };
+      }
+      if (!restore) return { status: "settled" };
+      this.endContinuationTurn();
+      this.#lease.beginUserTurn();
+      return this.#restoreLease();
     });
   }
 
   /** Do not call for a Larva-generated continuation: its chain count and lease carry forward. */
-  async beginUserTurn(): Promise<TurnSettlement> {
-    return this.#exclusive(() => {
+  async beginUserTurn(): Promise<void> {
+    await this.#exclusive(() => {
       this.#request?.controller.abort();
       this.#lease.beginUserTurn();
       this.endContinuationTurn();
-      return this.#restoreLease();
     });
   }
 }
