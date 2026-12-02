@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { inspectSubagentActivity } from "../activity/inspector.ts";
 import { toErrorEnvelope } from "../core/errors.ts";
-import type { ActivityCallItem, ActivityQuery, ActivitySegment, DiskSessionSummary, RunSnapshot, RunTextSliceResult, SubagentStatusOutput } from "../core/types.ts";
+import type { ActivityCallItem, ActivityQuery, ActivitySegment, DiskSessionSummary, RunSnapshot, SubagentStatusOutput } from "../core/types.ts";
 import { isTerminal } from "../runtime/outbox.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { scanDiskSessions } from "../store/session-index.ts";
@@ -55,7 +55,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
       let pressed: { row: Row; button: boolean; x: number; y: number } | undefined;
       const hitRows = new Map<number, Hit>();
       let following = true;
-      let textPage: { result?: RunTextSliceResult } | undefined;
+      let textPage: { result?: Awaited<ReturnType<SubagentSupervisor["readRunTextSlice"]>> } | undefined;
       let recorded: { items: ActivityCallItem[]; index: number; cursor: string; more: boolean; incomplete: boolean } | undefined;
       type Selection = Pick<ActivityQuery, "disambiguation_index" | "result_index">;
       type Recording = { part: "args" | "result"; selection: Selection; incomplete: boolean };
@@ -70,13 +70,13 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         const id = next && key(next);
         if (selected !== id) { selected = id; following = true; resetDetail(); }
       };
-      const readPage = async (offset = 0) => {
+      const readPage = async (offset = 0, source_version?: string) => {
         const current = row(), source = textSource();
         if (mode !== "detail" || !current || !source) return;
         const id = ++detailRequest;
         textPage = {}; repaint();
         const result = await supervisor.readRunTextSlice({ task_id: current.task_id,
-          run_epoch: "run_epoch" in current ? current.run_epoch : undefined, source, offset }).catch(() => ({ state: "unavailable" as const }));
+          run_epoch: "run_epoch" in current ? current.run_epoch : undefined, source, offset, source_version }).catch(() => ({ state: "unavailable" as const }));
         if (closed || detailRequest !== id) return;
         textPage = { result };
         scroll = 0; repaint();
@@ -364,7 +364,9 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           else if (matchesKey(data, "n")) {
             if (segment?.kind === "page" && segment.page.has_more) void inspectRecorded(segment.part, segment.page, segment.selection);
             else if (!segment && recorded?.more) void inspectRecorded();
-            else if (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== undefined) void readPage(textPage.result.continuation_offset);
+            else if (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== undefined) {
+              void readPage(textPage.result.continuation_offset, textPage.result.source_version);
+            }
           } else if (mode === "detail" && activeTab() === "Timeline") {
             if (segment) {
               if (segment.kind === "choose" && !detailLoading) {

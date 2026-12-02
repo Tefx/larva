@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +8,11 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
-import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionContext, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { setKittyProtocolActive, visibleWidth } from "@earendil-works/pi-tui";
 import { inspectSubagentActivity, mcpActivityResult } from "../../src/activity/inspector.ts";
 import type { ActivityQuery, RunSnapshot, SubagentStatusToolInput } from "../../src/core/types.ts";
-import type { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
+import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
 import { piToolRenderers } from "../../src/ui/pi-message-views.ts";
 import { confirmPersonaSwitch } from "../../src/ui/pi-selector-tui.ts";
 import { openSubagentConsole } from "../../src/ui/pi-subagent-console-tui.ts";
@@ -174,10 +175,10 @@ function accept(app: ReturnType<typeof mount>) {
 
 const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as Theme;
 
-function overlay(rows = 30) {
+function overlay(rows = 30, requestRender = () => {}) {
   let component: { render(width: number): string[]; handleInput(data: string): void };
   const ctx = { ui: { custom: (factory: Function) => new Promise(resolve => {
-    component = factory({ terminal: { rows }, requestRender() {} }, theme, {}, resolve);
+    component = factory({ terminal: { rows }, requestRender }, theme, {}, resolve);
   }) } } as unknown as ExtensionContext;
   return { ctx, key: (data: string) => component.handleInput(data),
     render: (width = 80) => component.render(width).map(terminalText) };
@@ -241,6 +242,41 @@ test("Pi console honors CSI-u shortcuts, wraps tool previews, and detaches pendi
     await closing;
     assert.equal(unsubscribed, 1);
   } finally { setKittyProtocolActive(false); settleCancel?.(); }
+});
+
+test("Pi console N pages a recorded Disk prompt and rejects a changed transcript", { timeout: 5_000 }, async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "larva-console-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const session = SessionManager.create(home, join(home, "state", "sessions"));
+  const page = (marker: string) => marker + "\n" + "🙂".repeat(4_000 - marker.length - 1);
+  session.appendMessage({ role: "user", content: page("First disk page") + page("Second disk page") + "Third disk page", timestamp: Date.now() });
+
+  const renders = new EventEmitter();
+  const app = overlay(30, () => { renders.emit("render"); });
+  const view = () => app.render().join("\n");
+  const see = async (pattern: RegExp) => {
+    while (!pattern.test(view())) await once(renders, "render", { signal: t.signal });
+  };
+  const closing = openSubagentConsole(app.ctx, new SubagentSupervisor({ home }));
+  try {
+    app.key("]");
+    await see(/unlocked/);
+    app.key("2");
+    await see(/First disk page/);
+    assert.match(view(), /N next/);
+    app.key("n");
+    await see(/Second disk page|Text unavailable/);
+    assert.match(view(), /Second disk page/);
+    assert.doesNotMatch(view(), /First disk page/);
+    session.appendCustomEntry("fixture", { changed: true });
+    app.key("n");
+    await see(/Third disk page|Text unavailable/);
+    assert.match(view(), /Text unavailable/);
+    assert.doesNotMatch(view(), /N next/);
+  } finally {
+    app.key("\x1b");
+    await closing;
+  }
 });
 
 test("compact Pi persona confirmation can scroll through target and reason", async () => {

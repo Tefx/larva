@@ -93,7 +93,7 @@ const timer = setInterval(() => {
   assert.equal((await client.close()).code, 0);
 }));
 
-test("packaged Chromium workbench pages recorded prompts, activity and Disk while a real MCP resume races a read", {
+test("packaged Chromium workbench pages artifact output, recorded activity and Disk prompts across a resume race", {
   skip: !process.env.LARVA_TEST_CHROME && "Set LARVA_TEST_CHROME to a Chromium executable.", timeout: 40_000,
 }, () => fixture(async f => {
   const owner = f.mcp(), observer = f.mcp();
@@ -101,14 +101,18 @@ test("packaged Chromium workbench pages recorded prompts, activity and Disk whil
   const olderPrompt = "Older session\n" + "older é🙂\n".repeat(525) + "older tail";
   const task = "Newest session\n" + "newest 🙂é\n".repeat(825) + "newest tail";
   const evidence = Array.from({ length: 160 }, (_, line) => `Line ${line}: recorded é🙂 content`).join("\n");
+  const output = "Artifact head\n" + "é🙂 output\n".repeat(4_000) + "Artifact tail";
+  const outputPoints = [...output];
   await writeFile(join(f.cwd, "recording.txt"), evidence);
   const seed = async (task: string, read = false) => {
     const from = f.requests.length;
     const run = await owner.ok(spawn, { ...worker, task, cwd: f.cwd });
     const request = await f.provider(from, task.split("\n", 1)[0]);
     if (read) request.reply([tool("read", { path: "recording.txt" })]);
-    (read ? await f.provider(from + 1, "Line 159: recorded") : request).reply("Seeded transcript");
-    assert.equal((await owner.ok(wait, { task_ids: [run.task_id] })).terminal_outputs[run.task_id].status, "success");
+    (read ? await f.provider(from + 1, "Line 159: recorded") : request).reply(read ? output : "Seeded transcript");
+    const terminal = (await owner.ok(wait, { task_ids: [run.task_id] })).terminal_outputs[run.task_id];
+    assert.equal(terminal.status, "success");
+    assert.equal(terminal.output_state, read ? "artifactized" : "inline");
     await owner.ok(cancel, { task_ids: [run.task_id], reason: "Join seed teardown" });
     return run;
   };
@@ -154,7 +158,14 @@ const fullPrompt = async expected => {
   await click('Load full prompt');
   await until('exact reconstructed prompt', doc => [...doc.querySelectorAll('pre')].some(pre => pre.textContent === expected));
 };
+const outputPage = expected => until('exact artifact output page', doc =>
+  doc.querySelector('pre[data-scroll-key^="full:"]')?.textContent === expected);
 try {
+  await click('Result');
+  await click('Read full output');
+  await outputPage(${literal(outputPoints.slice(0, 4000).join(""))});
+  await click('Next output page');
+  await outputPage(${literal(outputPoints.slice(4000, 8000).join(""))});
   await click('Timeline');
   await click('Recorded result');
   let recording = '', pages = 0;
@@ -198,8 +209,9 @@ try {
       assert.ok(name === panel || name === activity, name);
       lastCall = JSON.stringify({ name, args });
       const slice = args.slice;
-      if (slice?.task_id === task_id && slice.offset === 0) attempt++;
-      if (slice?.task_id === task_id && slice.offset > 0 && attempt === 2 && !resumed) {
+      const newestPrompt = slice?.source === "prompt" && slice.task_id === task_id;
+      if (newestPrompt && slice.offset === 0) attempt++;
+      if (newestPrompt && slice.offset > 0 && attempt === 2 && !resumed) {
         assert.ok(slice.source_version, "the browser must bind the continuation to the first page");
         const from = f.requests.length, replacement = "Hold concurrent resume through the Disk read";
         const receipt = await owner.ok(spawn, { ...worker, task_id, task: replacement });
@@ -217,7 +229,7 @@ try {
     }
   });
   let browser: ReturnType<typeof launchBrowser> | undefined;
-  let browserClosed: Promise<unknown> | undefined;
+  let browserExited: Promise<unknown> | undefined;
   let stderr = "";
   try {
     server.listen(0, "127.0.0.1");
@@ -226,13 +238,15 @@ try {
     assert.ok(address && typeof address !== "string");
     browser = launchBrowser(process.env.LARVA_TEST_CHROME!, ["--headless", "--no-first-run", "--no-default-browser-check",
       "--disable-gpu", "--disable-background-networking", "--disable-component-update", "--no-proxy-server", "--use-mock-keychain",
-      `--user-data-dir=${join(f.host, "seam-profile")}`, `http://127.0.0.1:${address.port}/`], { stdio: ["ignore", "ignore", "pipe"] });
+      `--user-data-dir=${join(f.host, "seam-profile")}`, `http://127.0.0.1:${address.port}/`],
+    { detached: true, stdio: ["ignore", "ignore", "pipe"] });
     browser.stderr?.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-3000); });
-    browserClosed = once(browser, "close");
+    // Chromium helpers can keep stderr open after the browser process exits.
+    const exit = browserExited = once(browser, "exit");
     const deadline = AbortSignal.timeout(20_000);
     const finished = new AbortController();
     const result = await Promise.race([done.promise,
-      browserClosed.then(code => assert.fail(`Chromium exited before the journey finished: ${code}; ${lastCall}; ${stderr}`)),
+      exit.then(([code, signal]) => assert.fail(`Chromium exited before the journey finished: ${code}/${signal}; ${lastCall}; ${stderr}`)),
       once(deadline, "abort", { signal: finished.signal }).then(() => assert.fail(`Chromium journey did not settle: ${lastCall}; ${stderr}`)),
     ]).finally(() => finished.abort());
     assert.equal(result.error, undefined);
@@ -240,12 +254,32 @@ try {
     await owner.ok(cancel, { task_ids: [task_id], reason: "Release browser resume gate" });
     await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
   } finally {
-    browser?.kill();
-    const force = setTimeout(() => browser?.kill("SIGKILL"), 3_000);
-    try { await browserClosed?.catch(() => {}); }
-    finally { clearTimeout(force); }
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    try {
+      const pid = browser?.pid;
+      if (browser && pid !== undefined) {
+        const killGroup = () => {
+          try { process.kill(-pid, "SIGKILL"); }
+          catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error; }
+        };
+        const stopping = new AbortController();
+        const delayOptions = { signal: stopping.signal };
+        try {
+          browser.kill();
+          await Promise.race([browserExited, delay(3_000, undefined, delayOptions)
+            .then(killGroup).then(() => delay(2_000, undefined, delayOptions))
+            .then(() => assert.fail(`Chromium did not exit after SIGKILL: ${stderr}`))]);
+        } finally {
+          stopping.abort();
+          killGroup(); // Reap remaining group members even if the main process exited gracefully.
+        }
+      }
+    } finally {
+      browser?.stderr?.destroy();
+      await new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
   }
 }));
 
@@ -331,11 +365,16 @@ export default pi => {
   const messages = (await readFile(task_id, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
   const assistant = messages.findLast(entry => entry.message?.role === "assistant");
   assert.ok(Buffer.byteLength(JSON.stringify(assistant.message)) > 1_048_576);
-  const page = async (offset: number, length: number) => (await client.ok(panel, { slice: { task_id, run_epoch, source: "output", offset, length } })).slice;
+  const page = async (offset: number, length: number, source_version?: string) =>
+    (await client.ok(panel, { slice: { task_id, run_epoch, source: "output", offset, length, source_version } })).slice;
   const first = await page(0, 37);
-  const second = await page(first.continuation_offset, 61);
+  assert.equal(first.state, "ok");
+  assert.equal(first.continuation_offset, 37);
+  assert.ok(first.source_version);
+  const second = await page(first.continuation_offset, 61, first.source_version);
+  assert.equal(second.source_version, first.source_version);
   assert.equal(first.text + second.text, [...output].slice(0, 98).join(""));
-  assert.equal((await page([...output].length - 20, 4000)).text, [...output].slice(-20).join(""));
+  assert.equal((await page([...output].length - 20, 4000, first.source_version)).text, [...output].slice(-20).join(""));
   await client.ok(cancel, { task_ids: [task_id], reason: "Join child cleanup" });
 }));
 const lease = async (id: string) => JSON.parse(await readFile(`${id}.lock/lease.json`, "utf8"));
