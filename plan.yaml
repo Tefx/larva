@@ -160936,7 +160936,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     name: Bind ProcessIdentity and spawn_token across capsule, session-lease, and
       GC stores
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161022,6 +161022,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:29:58.882360Z'
+    done_at: '2026-12-02T05:42:24.246154+00:00'
+    evidence: Bound `ProcessIdentity` and `probeProcessIdentity` across `src/store/capsule.ts`
+      (`owner.json`, `child_self.json`, `descendants/*.json`, `inspectDescendantPids`,
+      128-bit `spawn_token`, `reserving` vs `spawning`/`unreconciled` exit proof,
+      case-insensitive exclusions, `verifyBaseModelsForCapsule`), `src/store/session-lease.ts`
+      (`lease.json`, `.reclaim.*`, 1-arg `createSessionLeaseStore(home, io?)`), `src/store/gc.ts`
+      (PID-reuse checks, `personas/.write.*` debris sweep, `verifyStateRootIfPresent`
+      in live and `--dry-run`), and `tests/unit/store-leases-gc.test.ts`. Committed
+      and fast-forwarded onto `v0.9` at `5b7cda30` (rebased cleanly). Verified `npm
+      run typecheck`, `tests/unit/store-leases-gc.test.ts` (18/18 passed), `tests/unit/process-identity.test.ts`
+      (4/4 passed), and `git diff --check`.
   - id: larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     name: Harden PersonaStore APFS/locking, model-map casing, artifacts, and session-index
       paging
