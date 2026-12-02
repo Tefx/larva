@@ -163524,3 +163524,95 @@ phases:
       (failed before fix, passed after: 22/22 + 60/60 store/supervisor tests), and
       rebuilt `plugins/codex/dist/` with worktree-local `npm ci --offline` so 0 `../../../node_modules`
       paths remain. Fast-forwarded onto `v0.9` at `6ec9b248`.'
+  - id: larva_0_9_native_substrate_debloat.fix_gc_corrupt_manifest_stem_and_utf8
+    name: Fix GC corrupt descendant manifest UTF-8 handling and reservation stem retention
+      (F1-ISOLATION)
+    status: pending
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+
+      ### Deliver
+
+      - `[F1-ISOLATION-UTF8]` `src/store/capsule.ts` & `src/store/gc.ts`: classify
+      readable invalid UTF-8 (`TypeError` with `ERR_ENCODING_INVALID_ENCODED_DATA`
+      from `TextDecoder`) alongside `SyntaxError` as a readable-but-corrupt descendant
+      manifest, marking only that ancestor capsule `unreconciled` and retaining it
+      without setting `unknownReferences = true`.
+
+      - `[F1-ISOLATION-STEM]` `src/store/capsule.ts` & `src/store/gc.ts`: when a `descendants/<name>.json`
+      manifest is readable-corrupt (`SyntaxError`, invalid UTF-8 `TypeError`, or invalid
+      record), if `capsuleParentPid(home, join(capsulesRoot, name)) !== undefined`,
+      include `join(capsulesRoot, name)` in that ancestor''s retained outgoing links
+      so the named reservation is preserved without freezing unrelated dead capsules.
+
+      - `[F1-ISOLATION-TESTS]` `tests/unit/store-leases-gc.test.ts`: add regression
+      tests verifying (1) corrupting `descendants/<reservation-basename>.json` preserves
+      the named reservation while reaping unrelated dead capsules, and (2) invalid
+      UTF-8 (`0xff`) in an unrelated descendant manifest marks only that ancestor
+      unreconciled and does NOT freeze unrelated dead-capsule GC.
+
+      - `[BUILD-PARITY]` Rebuild `dist/**` and `plugins/codex/dist/**` via `npm run
+      typecheck && npm run build` with 0 `../../../node_modules` paths in `plugins/codex/dist/*.mjs`
+      and clean `plugins/codex/` status.
+
+
+      ### Implementation Notes (Non-Binding)
+
+      - `src/store/bounded-read.ts:readBoundedRegularText` uses `new TextDecoder("utf-8",
+      { fatal: true })`, throwing `TypeError` with `code === "ERR_ENCODING_INVALID_ENCODED_DATA"`
+      on invalid UTF-8 bytes.
+
+      - `src/store/capsule.ts:readDescendants` / `linkedCapsuleRoots` currently treats
+      only `SyntaxError` as readable-corrupt (`null`) and drops the manifest stem
+      (`${basename(box.root)}.json` written by `src/runtime/supervisor.ts:644`). Keep
+      genuine I/O/permission/symlink/size errors throwing so unreadable manifests
+      still conservatively freeze GC (`unknownReferences = true`).
+
+      - If building in a fresh worktree, install with worktree-local `npm ci --offline
+      --no-audit --no-fund`, run `npm run build`, and remove `node_modules` before
+      commit/verification so `plugins/codex/dist/*.mjs` contains zero `../../../node_modules`
+      paths.
+
+
+      ### Boundary
+
+      - `scope.allowed_paths`: `["src/store/capsule.ts", "src/store/gc.ts", "tests/unit/store-leases-gc.test.ts",
+      "dist/**", "plugins/codex/dist/**"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json"]`
+
+      - Owner: `software-engineer`; authority: worktree repo mutations only; protected
+      state: host `~/.larva` and `~/.pi/agent/settings.json`; rollback: reversible
+      git commit / worktree discard.
+
+
+      ### Admit
+
+      - `npm run typecheck && npm run build` passes.
+
+      - `plugins/codex/dist/*.mjs` has 0 `../../../node_modules` paths and `test -z
+      "$(git status --porcelain --untracked-files=all plugins/codex/)"` succeeds.
+
+      - `node --test tests/unit/store-leases-gc.test.ts tests/unit/supervisor.test.ts`
+      passes with 0 failures and 0 skips.
+
+
+      ### Recovery
+
+      - Reconcile test/build failures within `allowed_paths`; if a contract contradiction
+      or out-of-scope dependency arises, stop and report without mutating blocked
+      paths.'
+    verification: npm run typecheck && npm run build && ! grep -rn '../../../node_modules'
+      plugins/codex/dist/ && test -z "$(git status --porcelain --untracked-files=all
+      plugins/codex/)" && node --test tests/unit/store-leases-gc.test.ts tests/unit/supervisor.test.ts
+    refs:
+    - src/store/capsule.ts
+    - src/store/gc.ts
+    - tests/unit/store-leases-gc.test.ts
+    agent: software-engineer
