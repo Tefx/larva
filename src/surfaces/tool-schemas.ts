@@ -1,5 +1,5 @@
 import { LarvaError } from "../core/errors.ts";
-import { isRecord } from "../core/predicates.ts";
+import { isPlainObject } from "../core/predicates.ts";
 
 type Required = { required: readonly string[] };
 type ObjectSchema = {
@@ -16,11 +16,6 @@ export type Schema = (
   | { anyOf: readonly Schema[] }
 ) & { description?: string };
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> => {
-  if (!isRecord(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
-};
 const hasRequired = (value: object, keys: readonly string[]) => keys.every(key => Object.hasOwn(value, key));
 
 function matches(schema: Schema, value: unknown): boolean {
@@ -146,13 +141,13 @@ export const searchMentionsSchema = object({
 }, "query");
 
 const statusSchema = commonToolSchemas.larva_subagent_status;
-const panelQueryKeys = [...Object.keys(statusSchema.properties), "cursor", "include_fleet_epochs"];
+const panelQueryKeys = [...Object.keys(statusSchema.properties), "cursor"];
 export const subagentPanelSchema = {
   ...statusSchema,
   properties: {
     ...statusSchema.properties,
+    limit: described(statusSchema.properties.limit, "Base list size (default 25 for explicit active or recent scope, otherwise 10); live runs may extend active and recent replies."),
     cursor: described(text, "Continue a disk session listing after this cursor."),
-    include_fleet_epochs: described(boolean, "Include all live run epochs independently of the status limit."),
     run_epochs: described({ ...epochs, minItems: 1 }, "Pin refreshes to the exact run instances."),
     slice: described(object({
       task_id: taskId,

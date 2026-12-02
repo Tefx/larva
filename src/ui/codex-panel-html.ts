@@ -165,7 +165,8 @@ const app = String.raw`function (surface, modes, version) {
   let connection = 'connecting';
   let target = { kind: 'pending' };
   let toolInput, initialResult, waitOutcome, renderDeferred = false;
-  let rows = [], failures = [], selected, loading = true, readError;
+  let rows = [], failures = [], selected, loading = true, readError, renderedSnapshot;
+  const pollSnapshot = () => JSON.stringify([rows, failures, nextCursor, loading, readError]);
 
   const visible = () => document.visibilityState !== 'hidden';
   const observing = () => connection === 'ready' && visible();
@@ -351,71 +352,22 @@ const app = String.raw`function (surface, modes, version) {
     const args = target.kind === 'pinned' ? { run_epochs: Array.from(target.pairs, ([task_id, run_epoch]) => ({ task_id, run_epoch })) } : target.query;
     const current = () => poll === ticket && !ticket.stale;
     try {
-      const read = async (query, name = 'larva_subagent_panel') => {
-        const response = await tool(name, query);
-        if (response?.isError) throw new Error(errorOf(response) ?? 'Could not refresh runs.');
-        const data = dataOf(response);
-        if (!Array.isArray(data?.runs)) throw new Error('Invalid run snapshot from the host.');
-        return data;
-      };
-      const fleet = async () => {
-        const data = await read({ scope: 'active', limit: 25, include_fleet_epochs: true });
-        const runs = data.runs.filter(pair);
-        const seen = new Set(runs.map(key));
-        const missing = (data.active_epochs ?? []).filter(row => pair(row) && !seen.has(key(row)));
-        const previous = new Map(rows.filter(row => row.kind === 'run').map(row => [key(row.run), row.run]));
-        let error;
-        for (let i = 0; i < missing.length && current(); i += 25) {
-          const guards = missing.slice(i, i + 25);
-          const expected = new Set(guards.map(key));
-          const retain = guard => { const run = previous.get(key(guard)); if (run) runs.push(run); };
-          try {
-            const page = await read({ run_epochs: guards });
-            runs.push(...page.runs.filter(run => pair(run) && expected.has(key(run))));
-            for (const fault of page.row_errors ?? []) {
-              error ??= fault.error.message;
-              if (expected.has(key(fault))) retain(fault);
-            }
-          } catch (cause) { error ??= cause.message; guards.forEach(retain); }
-        }
-        return { data: { ...data, runs }, error };
-      };
-      const grouped = panel && target.kind === 'latest' && !args.task_id && args.scope === 'recent';
-      if (grouped) {
-        const results = await Promise.allSettled([fleet(), read({ ...args, limit: args.limit ?? 25 }).then(data => ({ data }))]);
-        if (poll !== ticket || ticket.stale) return;
-        const [live, recent] = results;
-        const combined = new Map();
-        // Without a fresh side, preserve its existing rows rather than reporting their disappearance.
-        for (const [side, outcome] of results.entries()) {
-          const source = outcome.status === 'fulfilled' ? outcome.value.data.runs
-            : rows.filter(row => row.kind === 'run' && (side === 0 ? activeRow(row) : doneRow(row))).map(row => row.run);
-          for (const run of source) if (pair(run)) {
-            const id = key(run), previous = combined.get(id);
-            if (!previous || previous.updated_at < run.updated_at) combined.set(id, run);
-          }
-        }
-        acceptSnapshot({ runs: [...combined.values()], startup_failures: recent.value?.data.startup_failures ?? live.value?.data.startup_failures ?? failures });
-        readError = results.map((outcome, index) => {
-          const message = outcome.status === 'rejected' ? outcome.reason.message : outcome.value.error;
-          return message && (index ? 'Done: ' : 'Active: ') + message;
-        }).filter(Boolean).join(' ') || undefined;
-      } else {
-        const result = panel && args.scope === 'active' ? await fleet() : { data: await read(args,
-          !panel && target.kind === 'latest' ? 'larva_subagent_status' : 'larva_subagent_panel') };
-        if (!current()) return;
-        acceptSnapshot(result.data, true);
-        readError = result.error;
-      }
+      const response = await tool(!panel && target.kind === 'latest' ? 'larva_subagent_status' : 'larva_subagent_panel', args);
+      if (!current()) return;
+      if (response?.isError) throw new Error(errorOf(response) ?? 'Could not refresh runs.');
+      const data = dataOf(response);
+      if (!Array.isArray(data?.runs)) throw new Error('Invalid run snapshot from the host.');
+      acceptSnapshot(data, true);
+      readError = target.kind === 'latest' ? data.row_errors?.[0]?.error?.message : undefined;
     } catch (error) {
-      if (poll === ticket && !ticket.stale) readError = error.message;
+      if (current()) readError = error.message;
     } finally {
       if (poll === ticket) {
         poll = undefined;
         if (ticket.stale) void refresh();
         else {
           loading = false;
-          render(true);
+          if (pollSnapshot() !== renderedSnapshot) render(true);
           if (target.kind === 'latest' || readError || rows.some(row => row.kind === 'fault' ||
               row.kind === 'run' && (!isCaptured(row.run) || row.run.cleanup_unconfirmed))) {
             pollTimer = setTimeout(refresh, 1000);
@@ -575,10 +527,10 @@ const app = String.raw`function (surface, modes, version) {
 
   const textKey = (run, source) => JSON.stringify([key(run), source]);
 
-  async function readText(run, source, previous) {
+  async function readText(run, source, start = 0, version) {
     if (!observing()) return;
-    const id = textKey(run, source), start = previous?.next ?? 0;
-    let offset = start, version = previous?.version;
+    const id = textKey(run, source);
+    let offset = start;
     const request = { runKey: key(run), state: 'loading' };
     textReads.set(id, request);
     render();
@@ -613,7 +565,7 @@ const app = String.raw`function (surface, modes, version) {
   function textReader(run, source, parent) {
     const id = textKey(run, source);
     const current = textReads.get(id);
-    const label = source === 'prompt' ? 'Load full prompt' : 'Read full output';
+    const label = source === 'prompt' ? 'Load full prompt' : current?.start ? 'First output page' : 'Read full output';
     button(label, () => void readText(run, source), parent, { key: 'read:' + id, disabled: !observing() || current?.state === 'loading' });
     if (current?.state === 'loading') notice('Reading ' + source + '…', '', parent);
     if (current?.state === 'error') notice(current.message, 'error', parent);
@@ -621,12 +573,8 @@ const app = String.raw`function (surface, modes, version) {
     const page = element('pre', current.text, parent);
     page.className = source === 'prompt' ? 'prompt-box' : 'result';
     page.dataset.scrollKey = 'full:' + id + ':' + current.start;
-    if (source === 'prompt') copyButton('Copy full prompt', current.text, parent, key(run));
-    else {
-      copyButton('Copy output page', current.text, parent, key(run));
-      if (current.next !== undefined) button('Next output page', () => void readText(run, source, current), parent, { disabled: !observing() });
-      if (current.start) button('First output page', () => void readText(run, source), parent, { disabled: !observing() });
-    }
+    copyButton(source === 'prompt' ? 'Copy full prompt' : 'Copy output page', current.text, parent, key(run));
+    if (current.next !== undefined) button('Next output page', () => void readText(run, source, current.next, current.version), parent, { disabled: !observing() });
   }
 
   function output(run, container) {
@@ -773,13 +721,7 @@ const app = String.raw`function (surface, modes, version) {
       const candidates = current.candidates ?? [];
       for (const candidate of candidates) button('Recording ' + (candidate.index + 1) + ' · line ' + candidate.line_number,
         () => open(candidate.index), card, { disabled: !observing() });
-      const first = candidates.length;
-      if (current.count > first) {
-        const index = current.extra ?? first;
-        button('Previous candidate', () => { current.extra = index - 1; render(); }, card, { disabled: index <= first });
-        button('Open recording ' + (index + 1) + ' of ' + current.count, () => open(index), card, { key: 'extra-candidate', disabled: !observing() });
-        button('Next candidate', () => { current.extra = index + 1; render(); }, card, { disabled: index + 1 >= current.count });
-      }
+      if (current.count > candidates.length) notice('Additional candidates are available in the transcript.', 'warning', card);
     } else {
       const segment = current.segment;
       const text = element('pre', segment.text, card);
@@ -1056,6 +998,7 @@ const app = String.raw`function (surface, modes, version) {
       return;
     }
     renderDeferred = false;
+    renderedSnapshot = pollSnapshot();
     renderVersion++;
     const liveRuns = new Map(rows.filter(row => row.kind !== 'expired' && row.run).map(row => [key(row.run), row.run]));
     for (const state of [detailsOpen, expandedPrompts]) {

@@ -55,22 +55,6 @@ export function terminalLines(value: string, width: number): string[] {
   return plainLines(safeSource(value), Math.max(1, width));
 }
 
-/** Wrap by terminal cells without dropping printable spaces at page or row edges. */
-export function literalTerminalLines(value: string, width: number): string[] {
-  const rows: string[] = [];
-  for (const line of safeSource(value).split("\n")) {
-    let row = "", cells = 0;
-    for (const { segment } of graphemes.segment(line)) {
-      const size = visibleWidth(segment);
-      if (row && cells + size > width) { rows.push(row); row = ""; cells = 0; }
-      if (size > width) { row += "…"; cells++; }
-      else { row += segment; cells += size; }
-    }
-    rows.push(row);
-  }
-  return rows;
-}
-
 // Same row budget as Pi's overlay compositor, so it doesn't lop off the frame.
 export function modalFrame(width: number, rows: number, maxRows = Infinity) {
   const height = Math.max(1, Math.min(maxRows, Math.floor(rows * 0.9), rows - 2));
@@ -116,36 +100,15 @@ export const DEFAULT_MARKDOWN_THEME: MarkdownTheme = {
   bold: sgr(1, 22), italic: sgr(3, 23), strikethrough: sgr(9, 29), underline: sgr(4, 24),
 };
 
-function hasCompleteMarkdownFence(value: string): boolean {
-  let opening: string | undefined;
-  for (const line of value.split("\n")) {
-    if (opening === undefined) opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    else {
-      const closing = /^ {0,3}(`{3,}|~{3,}) *$/.exec(line)?.[1];
-      if (closing && closing[0] === opening[0] && closing.length >= opening.length) return true;
-    }
-  }
-  return false;
-}
-
-function markdownLooksIntentionallyFormatted(value: string): boolean {
-  return hasCompleteMarkdownFence(value)
-    || /^ {0,3}(?:#{1,6}\s|(?:[-+*]|\d+[.)])\s|> *)\S/m.test(value)
-    || /^ *\|?.+\|.+\|? *\n *\|? *:?-{3,}:? *(?:\| *:?-{3,}:? *)+\|? *$/m.test(value)
-    || /^\S[^\n]*\n *(?:={3,}|-{3,}) *$/m.test(value)
-    || /\[[^\]\n]+\]\([^\n)]+\)|\*\*[^\n]+?\*\*|__[^\n]+?__|~~[^\n]+?~~|`[^`\n]+`|(?:^|[\s(])\*[^*\n]+\*(?=$|[\s).,!?:;])/m.test(value);
-}
-
 export function presentSubagentResult(source: string) {
   const safe = safeSource(source);
   const jsonLike = /^\s*(?:\{|\[\s*(?:["{\[\d-]|true\b|false\b|null\b|$))/.test(safe);
-  const markdown = !jsonLike && markdownLooksIntentionallyFormatted(safe) ? new Markdown(safe, 0, 0, DEFAULT_MARKDOWN_THEME) : undefined;
+  const markdown = jsonLike ? undefined : new Markdown(safe, 0, 0, DEFAULT_MARKDOWN_THEME);
   return {
     invalidate: () => markdown?.invalidate(),
     render(width: number): string[] {
       width = Math.max(1, width);
-      // The Markdown component implements semantic paragraph spacing; plain pages
-      // keep exact newlines, including blank rows and whitespace at slice edges.
+      // Plain rendering preserves JSON structure and serves as a Markdown fallback.
       let lines: readonly string[] | undefined;
       try { lines = markdown?.render(width); } catch { /* A renderer failure must not hide the saved text. */ }
       return (lines?.length ? lines : plainLines(safe, width)).map(line => truncateToWidth(line, width, ""));

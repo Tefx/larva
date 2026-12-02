@@ -2,7 +2,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { isRecord } from "../core/predicates.ts";
 import { isTerminal, waitStatusMatches } from "../runtime/outbox.ts";
-import { literalTerminalLines, paintSurface, presentSubagentResult, shortTaskId, terminalLines, terminalText, truncatePlain } from "./pi-tui-chrome.ts";
+import { paintSurface, presentSubagentResult, shortTaskId, terminalLines, terminalText, truncatePlain } from "./pi-tui-chrome.ts";
 
 const PREVIEW_LINES = 8;
 
@@ -194,7 +194,7 @@ export function piToolRenderers(name: string, description: string): Pick<ToolDef
             }
             if (compactRuns.length > 5) lines.push(truncatePlain(`… +${compactRuns.length - 5} more`, width));
           }
-          if (json !== undefined) lines.push(...(accepted ? terminalLines(task_id, width) : []), ...literalTerminalLines(json, width));
+          if (json !== undefined) lines.push(...(accepted ? terminalLines(task_id, width) : []), ...terminalLines(json, width));
           return lines;
         },
       };

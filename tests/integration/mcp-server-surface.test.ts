@@ -680,18 +680,21 @@ test("MCP roots bridge uses the initiating framing and requires one usable works
   });
 }));
 
-test("MCP panel pages disk sessions and includes the full active fleet separately from limited rows", () => fixture(async f => {
-  await withServer(f, server, async c => {
+test("MCP panel pages disk sessions and merges live epochs into active and recent replies", () => fixture(async f => {
+  await withServer(f, await f.bundle(), async c => {
     const spawn = () => c.call("larva_subagent", { ...input, cwd: f.work });
     const first = (await spawn()).structuredContent;
     const second = (await spawn()).structuredContent;
     const guards = [first, second].map(({ task_id, run_epoch }) => ({ task_id, run_epoch }));
     assert.ok(guards.every(({ task_id, run_epoch }) => task_id && run_epoch));
     const panel = (args: object) => c.call("larva_subagent_panel", args);
-    const active = (await panel({ scope: "active", limit: 1, include_fleet_epochs: true })).structuredContent;
-    assert.deepEqual(active.runs.map(({ task_id }: { task_id: string }) => task_id), [second.task_id]);
-    assert.deepEqual(active.active_epochs, guards);
-    assert.equal((await panel({ scope: "active", include_fleet_epochs: false })).structuredContent.active_epochs, undefined);
+    const exactEpochs = (runs: typeof guards) => runs.map(({ task_id, run_epoch }) => ({ task_id, run_epoch }));
+    const active = await panel({ scope: "active", limit: 1 });
+    assert.equal(active.isError, false);
+    assert.deepEqual(exactEpochs(active.structuredContent.runs), [guards[1], guards[0]]);
+    assert.ok(!Object.hasOwn(active.structuredContent, "active_epochs"));
+    const status = await c.call("larva_subagent_status", { scope: "active", limit: 1 });
+    assert.deepEqual(exactEpochs(status.structuredContent.runs), [guards[1]]);
 
     const disk = { scope: "disk", limit: 1 };
     const entries = await panel(disk);
@@ -704,6 +707,17 @@ test("MCP panel pages disk sessions and includes the full active fleet separatel
     assert.deepEqual(next.structuredContent.disk_sessions.map(({ task_id }: { task_id: string }) => task_id), [first.task_id]);
     assert.equal(next.structuredContent.next_cursor, undefined);
 
+    const complete = (task: string) => c.call("larva_subagent", { ...input, cwd: f.work, task, wait_for_completion: true });
+    assert.equal((await complete("complete-earlier")).isError, false);
+    const terminal = (await complete("complete-latest")).structuredContent;
+    assert.equal(terminal.status, "success");
+    const recent = await panel({ scope: "recent", limit: 1 });
+    assert.equal(recent.isError, false);
+    assert.ok(!Object.hasOwn(recent.structuredContent, "active_epochs"));
+    assert.deepEqual(exactEpochs(recent.structuredContent.runs), [...exactEpochs([terminal]), ...guards]);
+    const exact = await panel({ task_id: first.task_id });
+    assert.deepEqual(exactEpochs(exact.structuredContent.runs), [guards[0]]);
+
     const invalid = { task_id: "relative.jsonl", run_epoch: first.run_epoch };
     const pinned = await panel({ run_epochs: [guards[0], invalid] });
     assert.equal(pinned.isError, false);
@@ -714,12 +728,10 @@ test("MCP panel pages disk sessions and includes the full active fleet separatel
     const { result: { tools } } = await c.request("tools/list");
     const schema = tools.find((tool: { name: string }) => tool.name === "larva_subagent_panel").inputSchema;
     const validator = compile(schema);
-    for (const projection of [{ run_epochs: guards }, { slice: { ...guards[0], source: "prompt" } }]) {
-      for (const field of [{ cursor: next_cursor }, { include_fleet_epochs: false }]) {
-        const args = { ...projection, ...field };
-        assert.equal(validator.check(args), false);
-        assert.equal((await panel(args)).structuredContent.error.code, "LARVA_BAD_INPUT");
-      }
+    for (const args of [{ run_epochs: guards, cursor: next_cursor }, { slice: { ...guards[0], source: "prompt" }, cursor: next_cursor },
+      { scope: "active", include_fleet_epochs: true }]) {
+      assert.equal(validator.check(args), false);
+      assert.equal((await panel(args)).structuredContent.error.code, "LARVA_BAD_INPUT");
     }
     assert.equal((await panel({ scope: "recent", cursor: next_cursor })).structuredContent.error.code, "LARVA_BAD_INPUT");
   });

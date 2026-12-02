@@ -16,7 +16,7 @@ import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
 import { piToolRenderers } from "../../src/ui/pi-message-views.ts";
 import { confirmPersonaSwitch } from "../../src/ui/pi-selector-tui.ts";
 import { openSubagentConsole } from "../../src/ui/pi-subagent-console-tui.ts";
-import { literalTerminalLines, terminalLines, terminalText } from "../../src/ui/pi-tui-chrome.ts";
+import { presentSubagentResult, terminalLines, terminalText } from "../../src/ui/pi-tui-chrome.ts";
 import { PersonaStore } from "../../src/store/persona-store.ts";
 import { CODEX_PANEL_URI, renderCodexPanelHtml } from "../../src/ui/codex-panel-html.ts";
 import { CODEX_WIDGET_URI, renderCodexWidgetHtml } from "../../src/ui/codex-widget-html.ts";
@@ -119,14 +119,10 @@ function mount(html: string, clipboard: "native" | "legacy" | "unavailable" = "u
   const input = (args: object) => send({ method: "ui/notifications/tool-input", params: { arguments: args } });
   return {
     root, sent, calls, lastCall, reply, button, copied, input,
-    async grouped(result: unknown, active: unknown = snapshot([])) {
-      const requests = calls(panelTool).filter(request => !answered.has(request));
-      const recent = requests.findLast(request => (request.params?.arguments as { scope?: string }).scope === 'recent');
-      assert.ok(recent);
-      const live = requests.at(requests.indexOf(recent) - 1);
-      assert.ok(live && (live.params?.arguments as { scope?: string }).scope === 'active');
-      await reply(live, active);
-      await reply(recent, result);
+    async replySnapshot(result: unknown) {
+      const pending = calls(panelTool).filter(request => !answered.has(request));
+      assert.equal(pending.length, 1);
+      await reply(pending[0], result);
     },
     get focus() { return focus; },
     select(node?: Element) { selected = node; docEvents.get("selectionchange")?.(); },
@@ -184,13 +180,16 @@ function overlay(rows = 30, requestRender = () => {}) {
     render: (width = 80) => component.render(width).map(terminalText) };
 }
 
-test("Pi strips terminal controls without swallowing adjacent text and retains literal slices", () => {
+test("Pi strips terminal controls, keeps JSON-like results literal, and renders Markdown", () => {
   const controls = "\x1b[?25lCompiling\x1b[?25h\x1b]8;;https://example.com\x07visible\x1b]8;;\x1b\\\x1bPignored\x1b\\ done";
   assert.equal(terminalText(controls), "Compilingvisible done");
   assert.deepEqual(terminalLines("\x9b?25lOK\x9dignore\x9c!", 30), ["OK!"]);
-  const source = '  {"n":90071992547409931234,"n":1e-99}  \n\n# read **literally**';
-  assert.deepEqual(literalTerminalLines(source, 200), source.split("\n"));
-  assert.equal(literalTerminalLines(source, 9).join(""), source.replaceAll("\n", ""));
+  for (const source of ['{"n":90071992547409931234,"n":1e-99}\n\n# read **literally**', '[true, "**literal**"]']) {
+    assert.deepEqual(presentSubagentResult(source).render(200).map(terminalText), source.split("\n"));
+  }
+  assert.deepEqual(presentSubagentResult("```text\nkept as code").render(50).map(line => terminalText(line).trimEnd()),
+    ["```text", "  kept as code", "```"]);
+  assert.deepEqual(presentSubagentResult("**Formatted**").render(50).map(line => terminalText(line).trimEnd()), ["Formatted"]);
   const render = piToolRenderers("larva_subagent_status", "Status").renderResult!;
   type Context = Parameters<NonNullable<ToolDefinition["renderResult"]>>[3];
   const result = render({ isError: true, details: undefined, content: [{ type: "text", text: "\x1b[?25lInvalid query\nUse an exact handle." }] },
@@ -275,6 +274,52 @@ test("Pi console N pages a recorded Disk prompt and rejects a changed transcript
     assert.doesNotMatch(view(), /N next/);
   } finally {
     app.key("\x1b");
+    await closing;
+  }
+});
+
+test("Pi Timeline opens saved args and results without a nested result chooser", { timeout: 5_000 }, async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "larva-console-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const folder = join(home, "state", "sessions"), taskId = join(folder, "child.jsonl");
+  mkdirSync(folder, { recursive: true });
+  const timestamp = "2026-01-01T00:00:00Z";
+  const result = (id: string, content: string) => ({ type: "message", id, parentId: "call", timestamp,
+    message: { role: "toolResult", toolCallId: "saved", toolName: "read", content, isError: false } });
+  const rows = [
+    { type: "session", id: "child", version: 3, cwd: home },
+    { type: "message", id: "call", parentId: null, timestamp,
+      message: { role: "assistant", content: [{ type: "toolCall", id: "saved", name: "read", arguments: { path: "saved-args" } }] } },
+    result("first", "saved-result"),
+  ];
+  writeFileSync(taskId, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const renders = new EventEmitter();
+  const app = overlay(30, () => { renders.emit("render"); });
+  const view = () => app.render(100).join("\n");
+  const see = async (pattern: RegExp) => {
+    const signal = AbortSignal.timeout(2_000);
+    while (!pattern.test(view())) {
+      await once(renders, "render", { signal }).catch(error => {
+        throw new Error(`Waiting for ${pattern}:\n${view()}`, { cause: error });
+      });
+    }
+  };
+  const closing = openSubagentConsole(app.ctx, new SubagentSupervisor({ home }), taskId);
+  try {
+    await see(/Recorded session/);
+    app.key("4"); app.key("\r");
+    await see(/Recorded tools · J\/K select/);
+    app.key("\r");
+    await see(/Recorded args[\s\S]*saved-args/);
+    app.key("\x1b"); app.key("v");
+    await see(/Recorded result[\s\S]*saved-result/);
+    app.key("\x1b");
+    writeFileSync(taskId, JSON.stringify(result("second", "second-result")) + "\n", { flag: "a" });
+    app.key("v");
+    await see(/No unambiguous saved segment/);
+    assert.doesNotMatch(view(), /Candidate|second-result/);
+  } finally {
+    app.key("\x1b"); app.key("\x1b"); app.key("\x1b");
     await closing;
   }
 });
@@ -490,7 +535,7 @@ test("a rejected exact handle stays scoped to its error instead of following a c
 
   const panel = mount(renderCodexPanelHtml());
   await panel.init(["fullscreen"]);
-  await panel.grouped(snapshot([run()]));
+  await panel.replySnapshot(snapshot([run()]));
   panel.input({ task_id: alias });
   assert.deepEqual(panel.lastCall(panelTool).params?.arguments, { task_id: alias });
   await panel.reply(panel.lastCall(panelTool), { isError: true, structuredContent: { error } });
@@ -540,12 +585,12 @@ test("standalone workbench switches scopes, shows disk metadata and does not can
   await app.init(["fullscreen"]);
   assert.equal(app.mode, "fullscreen");
   assert.equal(app.button("Inline"), undefined);
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "recent", limit: 25 });
-  await app.grouped(snapshot([run({ phase: "stall_suspected" })]));
+  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "recent" });
+  await app.replySnapshot(snapshot([run({ phase: "stall_suspected" })]));
   assert.match(app.text, /Stall suspected/);
   app.click("Active · 1");
   const previousScope = app.lastCall(panelTool);
-  assert.deepEqual(previousScope.params?.arguments, { scope: "active", limit: 25, include_fleet_epochs: true });
+  assert.deepEqual(previousScope.params?.arguments, { scope: "active" });
   app.click("Disk");
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "disk" });
   await app.reply(previousScope, snapshot([run({ persona_id: "old scope response" })]));
@@ -570,7 +615,7 @@ test("standalone workbench switches scopes, shows disk metadata and does not can
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "disk" });
 });
 
-test("fullscreen waits for input, merges both groups, and preserves selected text and focus during polling", async () => {
+test("fullscreen renders one merged reply and preserves DOM, selection, and focus during polling", async () => {
   const app = mount(renderCodexPanelHtml());
   await app.init(["fullscreen"], false);
   assert.match(app.text, /Waiting for panel input/);
@@ -580,10 +625,9 @@ test("fullscreen waits for input, merges both groups, and preserves selected tex
     status: "success", phase: "success", output_state: "inline", result_text: "done" }));
   const live = run({ task_preview: "Original preview", tool_call_count: 42 });
   const otherLive = Array.from({ length: 25 }, (_, index) => run({ task_id: `/example/sessions/live-${index}.jsonl` }));
-  const epochs = [live, ...otherLive].map(({ task_id, run_epoch }) => ({ task_id, run_epoch }));
-  await app.grouped(snapshot(completed), snapshot([live, ...otherLive.slice(0, 24)], { active_epochs: epochs }));
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { run_epochs: [epochs[25]] });
-  await app.reply(app.lastCall(panelTool), snapshot(otherLive.slice(24)));
+  const merged = snapshot([live, ...otherLive, ...completed]);
+  await app.replySnapshot(merged);
+  assert.equal(app.calls(panelTool).length, 1);
   assert.match(app.text, /Active · 26.*reviewer · a\.jsonl · old · Working.*live-24.*Done.*done-24/);
   assert.match(app.text, /5s elapsed.*42 tool calls/);
   app.tick();
@@ -591,20 +635,38 @@ test("fullscreen waits for input, merges both groups, and preserves selected tex
   app.click("Task & Session");
   assert.equal(app.button("Result")?.attributes.get("aria-pressed"), "false");
   assert.equal(app.root.querySelectorAll("h3").some(node => node.textContent === "Result"), false);
-  app.button("Task & Session")?.focus();
-  app.select(app.root.querySelector("pre"));
+  const focused = app.button("Task & Session")!;
+  focused.focus();
   app.fire(1000);
   const before = app.calls(panelTool).length;
   app.click("Refresh");
   assert.equal(app.calls(panelTool).length, before);
-  await app.grouped({ isError: true, structuredContent: { error: { message: "Catalog unavailable" } } },
-    snapshot([{ ...live, task_preview: "Updated preview" }]));
+  await app.replySnapshot(structuredClone(merged));
+  assert.equal(app.button("Task & Session"), focused, "unchanged replies must not replace DOM nodes");
+  assert.equal(app.focus, focused);
+
+  app.select(app.root.querySelector("pre"));
+  app.fire(1000);
+  const updated = snapshot([{ ...live, task_preview: "Updated preview" }, ...otherLive, ...completed]);
+  await app.replySnapshot(updated);
   assert.match(app.text, /Original preview/);
   app.select();
   assert.match(app.text, /Updated preview/);
-  assert.match(app.text, /Done: Catalog unavailable/);
-  assert.ok(app.button("Cancel") && !app.button("Cancel")?.disabled);
   assert.equal(app.focus, app.button("Task & Session"));
+
+  const unavailable = { isError: true, structuredContent: { error: { message: "Catalog unavailable" } } };
+  app.fire(1000);
+  await app.replySnapshot(unavailable);
+  assert.match(app.text, /Catalog unavailable/);
+  assert.match(app.text, /Updated preview/);
+  const refresh = app.button("Refresh");
+  app.fire(1000);
+  await app.replySnapshot(structuredClone(unavailable));
+  assert.equal(app.button("Refresh"), refresh, "an unchanged error must not replace DOM nodes");
+  app.fire(1000);
+  await app.replySnapshot(updated);
+  assert.doesNotMatch(app.text, /Catalog unavailable/);
+  assert.equal(app.button("Cancel")?.disabled, false);
   app.teardown();
 });
 
@@ -634,7 +696,7 @@ test("fullscreen inspector pages epoch-bound text and disambiguates recorded seg
   await app.init(["fullscreen"]);
   const finished = { ...telemetry, status: "success", phase: "success", output_state: "artifactized", cleanup_unconfirmed: true,
     result_preview: "Bounded output" } satisfies RunSnapshot;
-  await app.grouped(snapshot([finished]));
+  await app.replySnapshot(snapshot([finished]));
   app.click("Task & Session");
   app.click("Load full prompt");
   const query = { task_id: id, run_epoch: "old", source: "prompt" };
@@ -786,7 +848,7 @@ test("widget keeps only compact telemetry visible until Details is opened, per r
   app.teardown();
 });
 
-test("open recording survives live preview eviction and can select the sixth real candidate", async t => {
+test("open recording survives live preview eviction and offers the bounded candidate list", async t => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "larva-ui-activity-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const folder = join(home, "state", "sessions"), task_id = join(folder, "child.jsonl");
@@ -799,7 +861,7 @@ test("open recording survives live preview eviction and can select the sixth rea
   const app = mount(renderCodexPanelHtml());
   await app.init(["fullscreen"]);
   const selected = run({ ...telemetry, task_id });
-  await app.grouped(snapshot([selected]));
+  await app.replySnapshot(snapshot([selected]));
   const replyActivity = async () => {
     const request = app.lastCall(activityTool);
     await app.reply(request, mcpActivityResult(await inspectSubagentActivity(home, request.params?.arguments as ActivityQuery)));
@@ -807,13 +869,15 @@ test("open recording survives live preview eviction and can select the sixth rea
   app.click("Recorded args");
   await replyActivity();
   app.fire(1000);
-  await app.grouped(snapshot([{ ...selected, tool_snapshots: Array.from({ length: 25 }, (_, index) => ({
+  await app.replySnapshot(snapshot([{ ...selected, tool_snapshots: Array.from({ length: 25 }, (_, index) => ({
     tool_call_id: `other-${index}`, name: "new tool", status: "done",
   })) }]));
-  app.click("Open recording 6 of 6");
-  assert.equal((app.lastCall(activityTool).params?.arguments as ActivityQuery).disambiguation_index, 5);
+  assert.match(app.text, /Additional candidates are available in the transcript/);
+  assert.equal(app.button("Next candidate"), undefined);
+  app.click("Recording 5 · line 6");
+  assert.equal((app.lastCall(activityTool).params?.arguments as ActivityQuery).disambiguation_index, 4);
   await replyActivity();
-  assert.match(app.text, /Recorded args[\s\S]*"index":\s*5[\s\S]*Partial recording/);
+  assert.match(app.text, /Recorded args[\s\S]*"index":\s*4[\s\S]*Partial recording/);
   app.click("Close recording");
   assert.doesNotMatch(app.text, /Partial recording/);
   app.teardown();
@@ -823,7 +887,7 @@ test("panel shows recorded tool results on demand and retires inspection on tear
   for (const close of ["teardown", "disconnect"] as const) {
     const app = mount(renderCodexPanelHtml(), close === "teardown" ? "native" : "unavailable");
     await app.init(["fullscreen"]);
-    await app.grouped(snapshot([telemetry]));
+    await app.replySnapshot(snapshot([telemetry]));
     app.click("Copy prompt preview");
     await turn();
     if (close === "teardown") assert.deepEqual(app.copied, [telemetry.task_preview]);
@@ -831,7 +895,7 @@ test("panel shows recorded tool results on demand and retires inspection on tear
     app.click("Recorded result");
     const result = app.lastCall(activityTool);
     app.fire(1000);
-    await app.grouped(snapshot([telemetry]));
+    await app.reply(app.lastCall(panelTool), snapshot([telemetry]));
     assert.equal(app.calls(activityTool).length, 1, "polling must not request activity");
     assert.equal(app.button("Recorded result")?.disabled, true);
     await app.reply(result, recording("result", "Exact recorded result"));
@@ -881,7 +945,7 @@ test("cancel sends an epoch guard and remains disabled across polling and displa
 test("teardown silences all polling and a disconnected bridge leaves the view read-only", async () => {
   const app = mount(renderCodexPanelHtml());
   await app.init(["fullscreen"]);
-  await app.grouped(snapshot([run()]));
+  await app.replySnapshot(snapshot([run()]));
   app.fire(1000);
   const pending = app.lastCall(panelTool), shown = app.text;
   app.teardown();
@@ -946,7 +1010,7 @@ const until = async (predicate, label) => {
 };
 const running = ${literal(running)}, stalled = ${literal(stalled)}, paused = ${literal(paused)}, done = ${literal(completed)};
 const snapshot = runs => ({ structuredContent: { runs, startup_failures: [] } });
-function mount(html, displayMode, width, recent = done) {
+function mount(html, displayMode, width, recent = [running, stalled, paused, ...done]) {
   const frame = document.createElement('iframe');
   frame.style.cssText = 'height:600px;width:' + width + 'px';
   const state = { frame, ready: false, heights: [], calls: [], expire: false };

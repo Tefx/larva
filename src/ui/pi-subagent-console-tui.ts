@@ -7,7 +7,7 @@ import { isTerminal } from "../runtime/outbox.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
-import { centeredOverlay, fieldLines, literalTerminalLines, modalFrame, shortTaskId, terminalLines, terminalText } from "./pi-tui-chrome.ts";
+import { centeredOverlay, fieldLines, modalFrame, shortTaskId, terminalLines, terminalText } from "./pi-tui-chrome.ts";
 
 type Row = RunSnapshot | DiskSessionSummary;
 const scopes = ["Active", "Recent", "Disk"] as const;
@@ -57,10 +57,8 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
       let following = true;
       let textPage: { result?: Awaited<ReturnType<SubagentSupervisor["readRunTextSlice"]>> } | undefined;
       let recorded: { items: ActivityCallItem[]; index: number; cursor: string; more: boolean; incomplete: boolean } | undefined;
-      type Selection = Pick<ActivityQuery, "disambiguation_index" | "result_index">;
-      type Recording = { part: "args" | "result"; selection: Selection; incomplete: boolean };
-      let segment: (Recording & ({ kind: "page"; page: ActivitySegment } | { kind: "error"; message: string }
-        | { kind: "choose"; coordinate: keyof Selection; index: number; count: number })) | undefined;
+      let segment: ({ part: "args" | "result"; incomplete: boolean }
+        & ({ kind: "page"; page: ActivitySegment } | { kind: "error"; message: string })) | undefined;
       let detailRequest = 0, detailLoading = false;
       const repaint = () => { if (!closed) tui.requestRender(); };
       const rows = (): Row[] => snapshot?.disk_sessions ?? snapshot?.runs ?? [];
@@ -155,15 +153,14 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         } catch (error) { actionStatus = toErrorEnvelope(error).error.message; }
         finally { action = undefined; if (!closed) { void refresh(); repaint(); } }
       };
-      const inspectRecorded = async (part?: "args" | "result", page?: ActivitySegment, selection?: Selection) => {
+      const inspectRecorded = async (part?: "args" | "result", page?: ActivitySegment) => {
         const current = row();
         if (!current || detailLoading) return;
         const id = ++detailRequest;
         detailLoading = true; repaint();
         const item = recorded?.items[recorded.index];
-        const coordinates = selection ?? { disambiguation_index: item?.disambiguation_index };
         const args: ActivityQuery = { task_id: current.task_id, ...(part && item ? {
-          tool_call_id: item.call_id, ...coordinates, segment_part: part,
+          tool_call_id: item.call_id, disambiguation_index: item.disambiguation_index, segment_part: part,
           ...(page?.continuation_offset !== undefined && { offset: page.continuation_offset, source_version: page.source_version }),
         } : { limit: 20, cursor: recorded?.cursor }) };
         try {
@@ -172,12 +169,9 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           if (result.status === "success" && "items" in result) {
             recorded = { items: result.items, index: 0, cursor: result.cursor, more: result.has_more, incomplete: result.inspection_complete === false }; segment = undefined;
           } else if (part) {
-            const base = { part, selection: coordinates, incomplete: result.inspection_complete === false };
-            if (result.status === "ambiguous") segment = { ...base, kind: "choose", coordinate: "disambiguation_index", index: 0, count: result.total_candidates_count };
-            else if (result.status === "success" && "call" in result && result.call.segment) segment = { ...base, kind: "page", page: result.call.segment };
-            else if (result.status === "success" && "call" in result && result.call.result_candidates_count) {
-              segment = { ...base, kind: "choose", coordinate: "result_index", index: 0, count: result.call.result_candidates_count };
-            } else segment = { ...base, kind: "error", message: "error" in result ? result.error.message : "No unambiguous saved segment." };
+            const base = { part, incomplete: result.inspection_complete === false };
+            if (result.status === "success" && "call" in result && result.call.segment) segment = { ...base, kind: "page", page: result.call.segment };
+            else segment = { ...base, kind: "error", message: "error" in result ? result.error.message : "No unambiguous saved segment. Inspect the transcript for details." };
           } else actionStatus = "error" in result ? result.error.message : "No recorded activity.";
           scroll = 0;
         } catch (error) {
@@ -211,8 +205,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
               return [accent(`Recorded ${segment.part} · Esc back${page?.has_more ? " · N next page" : ""}`),
                 ...(segment.incomplete ? [dim("Inspection incomplete")] : []),
                 ...(page?.upstream_truncated ? [dim("Recording truncated upstream")] : []),
-                ...terminalLines(segment.kind === "choose" ? `Candidate ${segment.index + 1}/${segment.count} · J/K select · Enter open`
-                  : segment.kind === "error" ? segment.message : segment.page.text, inner)];
+                ...terminalLines(segment.kind === "error" ? segment.message : segment.page.text, inner)];
             }
             if (recorded) return [accent("Recorded tools · J/K select · Enter args · V result · Esc live"),
               ...(recorded.incomplete ? [dim("Inspection incomplete")] : []), ...recorded.items.map((item, i) => {
@@ -242,7 +235,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           case "Prompt":
           case "Output": {
             const page = textPage?.result;
-            const content = page?.state === "ok" ? literalTerminalLines(page.text, inner)
+            const content = page?.state === "ok" ? terminalLines(page.text, inner)
               : terminalLines(!page ? "Loading text…" : run && activeTab() === "Output" ? run.output_diagnostic?.message
                 ?? (run.output_state === "pending" ? "Output pending" : `Output ${run.output_state.replaceAll("_", " ")} (text unavailable)`)
                 : "Text unavailable for this run.", inner);
@@ -362,20 +355,13 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           else if (matchesKey(data, "pageDown")) scrollBy(Math.max(1, viewport));
           else if (matchesKey(data, "enter") && mode === "selector") { if (row()) setMode("detail"); }
           else if (matchesKey(data, "n")) {
-            if (segment?.kind === "page" && segment.page.has_more) void inspectRecorded(segment.part, segment.page, segment.selection);
+            if (segment?.kind === "page" && segment.page.has_more) void inspectRecorded(segment.part, segment.page);
             else if (!segment && recorded?.more) void inspectRecorded();
             else if (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== undefined) {
               void readPage(textPage.result.continuation_offset, textPage.result.source_version);
             }
-          } else if (mode === "detail" && activeTab() === "Timeline") {
-            if (segment) {
-              if (segment.kind === "choose" && !detailLoading) {
-                if (matchesKey(data, "enter")) void inspectRecorded(segment.part, undefined, { ...segment.selection, [segment.coordinate]: segment.index });
-                else if (matchesKey(data, "j") || matchesKey(data, "k")) {
-                  segment.index = Math.max(0, Math.min(segment.count - 1, segment.index + (matchesKey(data, "j") ? 1 : -1))); repaint();
-                }
-              }
-            } else if (matchesKey(data, "f")) { following = !following; repaint(); }
+          } else if (mode === "detail" && activeTab() === "Timeline" && !segment) {
+            if (matchesKey(data, "f")) { following = !following; repaint(); }
             else if (matchesKey(data, "enter")) void inspectRecorded(recorded?.items.length ? "args" : undefined);
             else if (recorded?.items.length && matchesKey(data, "v")) void inspectRecorded("result");
             else if (recorded && !detailLoading && (matchesKey(data, "j") || matchesKey(data, "k"))) {
