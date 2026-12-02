@@ -162917,7 +162917,7 @@ phases:
     claimed_at: '2026-12-02T18:18:07.940653Z'
   - id: larva_0_9_native_substrate_debloat.core_errors_types_and_panel_seam_cleanup
     name: Core errors, types, and panel seam cleanup (P1/P5/P8)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162991,6 +162991,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:18:07.941450Z'
+    done_at: '2026-12-02T18:22:27.390182+00:00'
+    evidence: Completed P1/P5/P8 core errors, types, and panel seam cleanup (`src/core/errors.ts`,
+      `src/core/types.ts`, `src/surfaces/mcp-tools.ts`) and updated `tests/unit/foundation-schema.test.ts`
+      + `tests/integration/mcp-server-surface.test.ts` (including P5 4,000-code-unit
+      page assertions). Fast-forwarded onto `v0.9` at `d3e997c1`. Verified `node scripts/build.mjs
+      --dist-only && npm run typecheck`, `tests/unit/foundation-schema.test.ts` +
+      `tests/integration/mcp-server-surface.test.ts` (37 passed, 0 failed, 0 skipped),
+      `tests/unit/activity-inspector.test.ts` (15 passed, 0 failed, 0 skipped), and
+      zero retired symbol references.
   - id: larva_0_9_native_substrate_debloat.bundle_rebuild_and_full_regression
     name: Bundle rebuild, Codex E2E fixture update, and full Chrome + pi-nunc regression
     status: pending
