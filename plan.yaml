@@ -160831,7 +160831,7 @@ phases:
       (4 passed, 0 failed on macOS and Linux; 42 tests passed in 3 adjacent unit suites).
   - id: larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
     name: Clean up core persona, config, digest, frontmatter, and model-map exports
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -160921,6 +160921,18 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:25:40.618792Z'
+    done_at: '2026-12-02T05:29:50.856780+00:00'
+    evidence: 'Removed dead test-only serializers (`serializePersonaMarkdown`, `serializePersonaJson`,
+      `serializeYamlFrontmatter`), dead `computePersonaDigest` / `isValidPersonaId`
+      re-exports, unified `isPlainObject` / `isThinkingLevel` to `src/core/predicates.ts`,
+      capped unknown-key echoes in `closedObject` (`<= 128` code points), updated
+      `isValidPersonaId` imports in `src/store/persona-store.ts` and `src/runtime/persona-lease.ts`,
+      and added Ajv schema + bounded error envelope tests in `tests/unit/core-persona.test.ts`
+      and `tests/unit/core-routing-policy.test.ts`. Committed and fast-forwarded onto
+      `v0.9` at `0f48a85d`. Verified `npm run typecheck && node --test tests/unit/core-persona.test.ts
+      tests/unit/core-routing-policy.test.ts` (26 passed, 0 failed) and `git diff
+      --check`. Note: `tests/unit/store-personas-artifacts.test.ts` has 1 pre-existing
+      250-char persona ID fixture that will be updated in Wave 1B `store_persona_apfs_artifacts_and_index`.'
   - id: larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     name: Bind ProcessIdentity and spawn_token across capsule, session-lease, and
       GC stores
