@@ -161859,7 +161859,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.phase_full_acceptance_gate
     name: Terminal FULL acceptance gate over 02715f9b..HEAD with Chrome, pack, and
       live cloud smoke
-    status: pending
+    status: claimed
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - [GATE-REPORT] Emit an independent terminal `FULL` acceptance review (`gate.report.v2`)\
       \ over the entire phase diff `02715f9b..HEAD` against `design/larva-0.9-architecture.md`,\
@@ -161913,6 +161913,8 @@ phases:
     - larva_0_9_pre_cutover_closure.black_box_blind_verification
     - larva_0_9_pre_cutover_closure.fix_pi_activity_signal_and_rebuild
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-02T07:53:33.160422Z'
   - id: larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
     name: Fix MCP fake-Pi CLI parsing, supervisor text-slice source_version, and deep-descendant
       shutdown E2E
