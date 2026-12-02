@@ -163194,3 +163194,107 @@ phases:
       onto `v0.9` at `883fc5ad`. Verified `npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts
       tests/unit/core-routing-policy.test.ts` (31 passed, 0 failed, 0 skipped) and
       zero `readdir` in `src/store/model-map.ts`.
+  - id: larva_0_9_native_substrate_debloat.fix_gate_f1_f2_f3_closure
+    name: Fix gate findings F1 (GC descendant retention), F2 (APFS symlink case),
+      F3 (persona schema marker)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - `[F1]` `src/store/gc.ts:runGc` (and `src/store/capsule.ts` if a minimal helper/field
+      is needed): retain descendant capsules transitively referenced by any retained,
+      active, or unreconciled ancestor capsule so pre-`markSpawning` intermediate
+      exits never lose their reserving grandchild exit proof, while still reaping
+      unrelated proven-dead capsules and without reintroducing Kahn''s topological
+      sort or an `unknownReferences` global freeze; add a regression test in `tests/unit/store-leases-gc.test.ts`.
+
+      - `[F2]` `src/store/model-map.ts:diskModelMapReader`: reject wrong-case model-map
+      symlink aliases on case-insensitive APFS (preserving O(1) `basename(resolved)
+      !== basename(path)` for regular files and checking exact entry case for symlinks)
+      while retaining valid exact-case contained symlinks; add regression tests in
+      `tests/unit/store-personas-artifacts.test.ts`.
+
+      - `[F3]` `contracts/persona_spec.schema.json:$defs.personaText`: reject reserved
+      `<!--\s*larva:` comment markers so Ajv2020 schema validation and `src/core/persona.ts:parsePersonaInput`
+      agree on both `description` and `prompt` (including normal near-miss text);
+      add paired Ajv + runtime tests in `tests/unit/core-persona.test.ts`.
+
+      - Run `npm run typecheck && npm run build`, verify `test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)"` on the committed tree after build, and
+      run `node --test tests/unit/store-leases-gc.test.ts tests/unit/store-personas-artifacts.test.ts
+      tests/unit/core-persona.test.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - `[F1]` `src/store/gc.ts:runGc` currently builds `retained` only from session
+      leases, so a reserving grandchild capsule in `provenDead` can be deleted while
+      an ancestor capsule remains retained, active, or unreconciled; `src/store/capsule.ts:inspectCapsule`
+      only accepts an `ENOENT` linked capsule when a published child PID exited. Avoid
+      reintroducing the deleted `linkedCapsuleRoots` symbol name, Kahn''s topological
+      sort, or an `unknownReferences` global freeze.
+
+      - `[F2]` `src/store/model-map.ts:diskModelMapReader` currently skips the exact-case
+      check when `lstat(path).isSymbolicLink()` is true. Enforce exact-case entry
+      verification for symlink aliases on APFS while preserving valid exact-case contained
+      symlinks and keeping O(1) `basename(resolved) !== basename(path)` for regular
+      files.
+
+      - `[F3]` Align `$defs.personaText` with `/<!--\s*larva:/` in `src/core/persona.ts`
+      (e.g., via `not: { type: "string", pattern: "<!--\\s*larva:" }`) and test both
+      `description` and `prompt` along with valid near-miss strings.
+
+
+      Boundary:
+
+      - Owner: `software-engineer`
+
+      - Authority: repo source, schema, unit tests, and committed build artifacts
+      (`dist/**`, `plugins/codex/dist/**`) within `allowed_paths`.
+
+      - `scope.allowed_paths`: `["src/store/gc.ts", "src/store/capsule.ts", "src/store/model-map.ts",
+      "contracts/persona_spec.schema.json", "tests/unit/store-leases-gc.test.ts",
+      "tests/unit/store-personas-artifacts.test.ts", "tests/unit/core-persona.test.ts",
+      "dist/**", "plugins/codex/dist/**"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json"]`
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; keep `src/core/**`
+      pure with zero I/O, zero runtime npm deps, and zero `@earendil-works/pi-tui`
+      references in non-TUI layers or `.mjs` bundles.
+
+      - Rollback class: reversible git commit/worktree.
+
+
+      Admit:
+
+      - `npm run typecheck && npm run build` exits 0.
+
+      - `test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"`
+      exits 0 on the committed tree after `npm run build` (commit any regenerated
+      `plugins/codex/dist/**` artifacts first if changed by the build).
+
+      - `node --test tests/unit/store-leases-gc.test.ts tests/unit/store-personas-artifacts.test.ts
+      tests/unit/core-persona.test.ts` passes with 0 failures and 0 skips.
+
+      - Downstream consumer: `larva_0_9_native_substrate_debloat.phase_full_acceptance_gate`
+      (`gate-reviewer` DELTA re-check).
+
+
+      Recovery:
+
+      - Preserve worktree and failing output on any test, build, or schema discrepancy;
+      do not weaken assertions or edit `plan.yaml`.'
+    verification: npm run typecheck && npm run build && test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)" && node --test tests/unit/store-leases-gc.test.ts
+      tests/unit/store-personas-artifacts.test.ts tests/unit/core-persona.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    agent: software-engineer
