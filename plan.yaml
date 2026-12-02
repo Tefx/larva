@@ -161242,7 +161242,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.runtime_supervisor_rpc_and_preload_closure
     name: Close supervisor, child RPC client, settlement barrier, outbox, and preload
       invariants
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161340,6 +161340,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:42:32.232463Z'
+    done_at: '2026-12-02T06:05:05.279767+00:00'
+    evidence: Closed supervisor, child RPC client, settlement barrier, outbox, and
+      preload invariants (`src/runtime/supervisor.ts`, `src/runtime/child-rpc-client.ts`,
+      `src/runtime/settlement-barrier.ts`, `src/runtime/outbox.ts`, `src/runtime/pi-binary.ts`,
+      `src/child-rpc-preload.ts`) and updated `tests/unit/supervisor.test.ts`, `tests/unit/preload-and-pi-bin.test.ts`,
+      and `tests/e2e/pi-subagents.test.ts`. Committed and fast-forwarded onto `v0.9`
+      at `4c0e6da3` (clean rebase). Verified `node scripts/build.mjs --dist-only &&
+      npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      tests/e2e/pi-subagents.test.ts` (54 passed, 0 failed, 0 skipped).
   - id: larva_0_9_pre_cutover_closure.mcp_server_cli_doctor_and_schemas
     name: Harden MCP server framing/backpressure, CLI/doctor diagnostics, and panel
       tool schemas
