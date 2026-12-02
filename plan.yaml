@@ -163112,4 +163112,66 @@ phases:
     - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
     depends_on:
     - larva_0_9_native_substrate_debloat.bundle_rebuild_and_full_regression
+    - larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
     agent: gate-reviewer
+  - id: larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
+    name: Fix model-map APFS exact-case check without readdir (P10)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [P10] `src/store/model-map.ts:diskModelMapReader.resolveContainedPath` — reject
+      case-folded regular-file aliases on case-insensitive filesystems (APFS) with
+      an error that surfaces as `LARVA_MODEL_MAP_INVALID`, while preserving `P10`
+      (zero `readdir` calls in `src/store/model-map.ts`) and keeping contained symlinks
+      supported so `tests/unit/store-personas-artifacts.test.ts:385` passes without
+      weakening any test assertions.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Suggested O(1) mechanism: after `resolveContainedPath(home, path, realpath)`
+      returns `resolved`, check `if (!(await lstat(path)).isSymbolicLink() && basename(resolved)
+      !== basename(path)) throw new Error("Model map filename must match exactly.");`.
+
+      - `src/core/model-map.ts:loadModelMap` catches errors thrown by `reader.resolveContainedPath`
+      and maps them to `LarvaError("LARVA_MODEL_MAP_INVALID", ...)`.
+
+
+      Boundary:
+
+      - Owner: `software-engineer` (focused single-file repair disjoint from active
+      `bundle_rebuild_and_full_regression` paths).
+
+      - `scope.allowed_paths`: `["src/store/model-map.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json"]`
+
+      - Protected invariants: zero runtime npm dependencies, zero `@earendil-works/pi-tui`
+      references in `src/store/**`, zero `readdir` usage in `src/store/model-map.ts`,
+      host `~/.larva` and `~/.pi/agent/settings.json` untouched.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts
+      tests/unit/core-routing-policy.test.ts` exits 0 with 0 failures and 0 `readdir`
+      usage in `src/store/model-map.ts`.
+
+
+      Recovery:
+
+      - If `tests/unit/store-personas-artifacts.test.ts` or `tests/unit/core-routing-policy.test.ts`
+      fails or a symlink edge case conflicts with the exact-case check, stop without
+      weakening assertions and report the exact failing case and path.'
+    verification: npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts
+      tests/unit/core-routing-policy.test.ts
+    refs:
+    - src/store/model-map.ts
+    - src/core/model-map.ts
+    - tests/unit/store-personas-artifacts.test.ts
+    agent: software-engineer
