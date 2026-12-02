@@ -161133,7 +161133,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.pi_extension_projection_session_and_reload
     name: Converge Pi extension projection, borrow lifecycle, reload hydration, and
       commands/tools
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161237,10 +161237,12 @@ phases:
     - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:42:32.231729Z'
   - id: larva_0_9_pre_cutover_closure.runtime_supervisor_rpc_and_preload_closure
     name: Close supervisor, child RPC client, settlement barrier, outbox, and preload
       invariants
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161336,10 +161338,12 @@ phases:
     - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:42:32.232463Z'
   - id: larva_0_9_pre_cutover_closure.mcp_server_cli_doctor_and_schemas
     name: Harden MCP server framing/backpressure, CLI/doctor diagnostics, and panel
       tool schemas
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161437,10 +161441,12 @@ phases:
     - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:42:32.233137Z'
   - id: larva_0_9_pre_cutover_closure.activity_inspector_build_and_ci_gates
     name: Close activity inspector invariants, inline activity-wire, single-source
       SKILL.md build, and CI gates
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161532,9 +161538,11 @@ phases:
     - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:42:32.233799Z'
   - id: larva_0_9_pre_cutover_closure.ui_pi_tui_and_codex_workbench_fidelity
     name: Close Pi TUI ANSI/console fidelity and Codex panel workbench state invariants
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161618,6 +161626,8 @@ phases:
     - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-02T05:42:32.234461Z'
   - id: larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
     name: Consolidate bundles, real browser-to-MCP seam E2E, USAGE docs, full Chrome
       suite, and pi-nunc smoke
