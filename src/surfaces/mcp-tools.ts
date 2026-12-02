@@ -114,7 +114,7 @@ export function createMcpTools(supervisor: SubagentSupervisor, personas: Persona
       subagentPanelSchema, {
         ui: { visibility: ["app"], resourceUri: CODEX_PANEL_URI },
         "openai/ui": { entrypoints: [{ type: "thread" }], availableDisplayModes: CODEX_PANEL_DISPLAY_MODES },
-      }, async ({ run_epochs, slice, cursor, include_fleet_epochs: _unused, ...query }) => {
+      }, async ({ run_epochs, slice, cursor, ...query }) => {
         if (slice) {
           const page = await supervisor.readRunTextSlice(slice);
           return result({ runs: [], startup_failures: [], slice: page } satisfies SubagentPanelOutput,

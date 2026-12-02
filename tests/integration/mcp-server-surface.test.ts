@@ -573,13 +573,14 @@ test("MCP accepts cancellation of an activity request without disrupting other c
   });
 }));
 
-test("MCP bounds the activity envelope and marks partial inspection and cancelled completion as errors", () => fixture(async f => {
+test("MCP pages activity segments by UTF-16 length and marks partial inspection and cancelled completion as errors", () => fixture(async f => {
   await withServer(f, server, async c => {
     const cancelled = await c.call("larva_subagent", { ...input, task: "abort-task", cwd: f.work, wait_for_completion: true });
     assert.equal(cancelled.structuredContent.status, "cancelled");
     assert.equal(cancelled.isError, true);
     const task_id = join(f.home, "state", "sessions", "recorded.jsonl");
-    const payload = { example: "é".repeat(4000) };
+    const payload = { example: "界".repeat(4000) }; // Multibyte text must not shorten the page.
+    const saved = JSON.stringify(payload);
     await writeFile(task_id, [
       JSON.stringify({ type: "session", id: "activity-fixture", version: 3, cwd: f.work }),
       JSON.stringify({ type: "message", id: "row", parentId: null, timestamp: "2026-01-01T00:00:00Z", message: {
@@ -592,19 +593,24 @@ test("MCP bounds the activity envelope and marks partial inspection and cancelle
     const first = await read(args);
     assert.equal(first.isError, false);
     assert.equal(first.content[0].text, "Recorded tool call details.");
-    assert.ok(Buffer.byteLength(JSON.stringify(first)) <= 8192);
-    let page = first.structuredContent.call.segment;
-    let text = page.text;
+    const page = first.structuredContent.call.segment;
+    assert.equal(page.offset_units, "UTF-16 code units");
+    assert.equal(page.offset, 0);
+    assert.equal(page.length, args.length);
+    assert.equal(page.total_chars, saved.length);
+    assert.equal(page.text, saved.slice(0, args.length));
     assert.equal(page.has_more, true);
-    for (let i = 0; page.has_more; i++) {
-      assert.ok(i < 10 && page.continuation_offset > page.offset);
-      const next = await read({ ...args, offset: page.continuation_offset, source_version: page.source_version });
-      assert.equal(next.isError, false);
-      assert.ok(Buffer.byteLength(JSON.stringify(next)) <= 8192);
-      page = next.structuredContent.call.segment;
-      text += page.text;
-    }
-    assert.equal(text, JSON.stringify(payload));
+    assert.equal(page.continuation_offset, args.length);
+
+    const next = await read({ ...args, offset: page.continuation_offset, source_version: page.source_version });
+    assert.equal(next.isError, false);
+    const last = next.structuredContent.call.segment;
+    assert.equal(last.offset, args.length);
+    assert.equal(last.length, saved.length - args.length);
+    assert.equal(last.text, saved.slice(args.length));
+    assert.equal(last.has_more, false);
+    assert.equal(last.continuation_offset, undefined);
+    assert.equal((await read({ ...args, length: args.length + 1 })).structuredContent.error.code, "LARVA_BAD_INPUT");
     const partial = await read({ tool_call_id: "unobserved" });
     assert.equal(partial.structuredContent.status, "partial");
     assert.equal(partial.isError, true);
@@ -692,7 +698,7 @@ test("MCP panel pages disk sessions and merges live epochs into active and recen
     const active = await panel({ scope: "active", limit: 1 });
     assert.equal(active.isError, false);
     assert.deepEqual(exactEpochs(active.structuredContent.runs), [guards[1], guards[0]]);
-    assert.ok(!Object.hasOwn(active.structuredContent, "active_epochs"));
+    assert.deepEqual(Object.keys(active.structuredContent).sort(), ["runs", "startup_failures"]);
     const status = await c.call("larva_subagent_status", { scope: "active", limit: 1 });
     assert.deepEqual(exactEpochs(status.structuredContent.runs), [guards[1]]);
 
@@ -713,7 +719,7 @@ test("MCP panel pages disk sessions and merges live epochs into active and recen
     assert.equal(terminal.status, "success");
     const recent = await panel({ scope: "recent", limit: 1 });
     assert.equal(recent.isError, false);
-    assert.ok(!Object.hasOwn(recent.structuredContent, "active_epochs"));
+    assert.deepEqual(Object.keys(recent.structuredContent).sort(), ["runs", "startup_failures"]);
     assert.deepEqual(exactEpochs(recent.structuredContent.runs), [...exactEpochs([terminal]), ...guards]);
     const exact = await panel({ task_id: first.task_id });
     assert.deepEqual(exactEpochs(exact.structuredContent.runs), [guards[0]]);
@@ -729,7 +735,7 @@ test("MCP panel pages disk sessions and merges live epochs into active and recen
     const schema = tools.find((tool: { name: string }) => tool.name === "larva_subagent_panel").inputSchema;
     const validator = compile(schema);
     for (const args of [{ run_epochs: guards, cursor: next_cursor }, { slice: { ...guards[0], source: "prompt" }, cursor: next_cursor },
-      { scope: "active", include_fleet_epochs: true }]) {
+      { scope: "active", extra: true }]) {
       assert.equal(validator.check(args), false);
       assert.equal((await panel(args)).structuredContent.error.code, "LARVA_BAD_INPUT");
     }

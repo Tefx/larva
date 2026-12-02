@@ -8,13 +8,13 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { transformSync } from "esbuild";
-import { ALL_LARVA_ERROR_CODES, exitCodeForError, isLarvaError, LarvaError, normalizeLegacyLarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
+import { ALL_LARVA_ERROR_CODES, exitCodeForError, isLarvaError, LarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
 import { isCanonicalSessionPathSyntax } from "../../src/core/paths.ts";
 import { parsePersonaInput } from "../../src/core/persona.ts";
 import { clipCodePoints, isPlainObject, isThinkingLevel, isValidPersonaId } from "../../src/core/predicates.ts";
 import { isCredentialKey, redactCredentials } from "../../src/core/redact.ts";
 import type {
-  ActivityQuery, ActivityReadQuery, CommitProfileArgs, ParentToolInput, PersonaSpec, RunTextSliceQuery,
+  ActivityCallDetail, ActivityCallItem, ActivityQuery, ActivityReadQuery, CommitProfileArgs, ParentToolInput, PersonaSpec, RunTextSliceQuery,
   SubagentPanelOutput, SubagentPanelToolInput, SubagentSendToolInput, ThinkingLevel,
 } from "../../src/core/types.ts";
 import { admitToolInput, commonToolSchemas, parentToolSchema, personaSwitchSchema, searchMentionsSchema, subagentPanelSchema } from "../../src/surfaces/tool-schemas.ts";
@@ -204,43 +204,32 @@ test("issued Larva errors retain their code and exit status across module realms
   }
 });
 
-test("trusted legacy SessionContext errors are explicitly reissued across reload realms", () => {
-  // Match the pre-brand constructor's own properties, in a separate module realm.
+test("unbranded errors cannot expose Larva codes, details or usage exit status across realms", () => {
   const legacy: unknown = runInNewContext(`new class LarvaError extends Error {
     constructor() {
-      super('Route unavailable.');
+      super('Unknown option.');
       this.name = 'LarvaError';
-      this.code = 'LARVA_MODEL_UNAVAILABLE';
+      this.code = 'LARVA_CLI_USAGE';
       this.details = { profile: 'work' };
       this.exitCode = 2;
     }
   }`);
-  const internal = { ok: false, error: { code: "LARVA_INTERNAL_ERROR", message: "An internal error occurred." } };
-  assert.deepEqual(toErrorEnvelope(legacy), internal);
-  const normalized = normalizeLegacyLarvaError(legacy);
-  assert.ok(isLarvaError(normalized));
-  assert.deepEqual(JSON.parse(JSON.stringify(toErrorEnvelope(normalized))), {
-    ok: false, error: { code: "LARVA_MODEL_UNAVAILABLE", message: "Route unavailable.", details: { profile: "work" } },
+  assert.equal(isLarvaError(legacy), false);
+  assert.deepEqual(toErrorEnvelope(legacy), {
+    ok: false, error: { code: "LARVA_INTERNAL_ERROR", message: "An internal error occurred." },
   });
-  assert.equal(exitCodeForError(normalized), 2);
-  assert.equal(normalizeLegacyLarvaError(normalized), normalized);
-  const usage = normalizeLegacyLarvaError(Object.assign(new Error("Unknown option."), { code: "LARVA_CLI_USAGE" }));
-  assert.equal(exitCodeForError(usage), 2);
-
-  for (const foreign of [{ code: "LARVA_BAD_INPUT", message: "untrusted" },
-    Object.assign(new Error("untrusted"), { code: "ENOENT" }),
-    Object.assign(new Error(), { code: "LARVA_BAD_INPUT", message: null })]) {
-    assert.equal(normalizeLegacyLarvaError(foreign), foreign);
-    assert.deepEqual(toErrorEnvelope(foreign), internal);
-  }
+  assert.equal(exitCodeForError(legacy), 1);
 });
 
-// The next-wave fields are checked here at the type seam; the current wire schema has not adopted them.
+// Check the typed tool contracts alongside runtime schema admission.
 type ExpectFalse<T extends false> = T;
 type ExpectTrue<T extends true> = T;
 type Epoch = { task_id: string; run_epoch: string };
 type PanelStatusQuery = ExpectTrue<
-  { scope: "disk"; cursor: string; include_fleet_epochs: boolean } extends SubagentPanelToolInput ? true : false
+  { scope: "disk"; cursor: string } extends SubagentPanelToolInput ? true : false
+>;
+type PanelInputMatchesSchema = ExpectTrue<
+  keyof SubagentPanelToolInput extends keyof typeof subagentPanelSchema.properties ? true : false
 >;
 type PanelSliceVersion = ExpectTrue<
   "source_version" extends keyof NonNullable<SubagentPanelToolInput["slice"]> ? true : false
@@ -251,12 +240,18 @@ type PanelModesAreExclusive = ExpectFalse<
 type PanelCursorIsStatusOnly = ExpectFalse<
   { cursor: string; run_epochs: Epoch[] } extends SubagentPanelToolInput ? true : false
 >;
-type PanelOutputMetadata = ExpectTrue<Pick<SubagentPanelOutput, "next_cursor" | "active_epochs" | "row_errors"> extends {
+type PanelOutputMetadata = ExpectTrue<Pick<SubagentPanelOutput, "next_cursor" | "row_errors"> extends {
   next_cursor?: string;
-  active_epochs?: Epoch[];
   row_errors?: (Epoch & { ok: false; error: { code: string; message: string } })[];
 } ? true : false>;
 type PanelTerminalOutputsRemoved = ExpectFalse<"terminal_outputs" extends keyof SubagentPanelOutput ? true : false>;
+type ActivityResultState = "ambiguous" | "incomplete" | "not_observed" | undefined;
+type ActivityResultStatesAreBounded = ExpectTrue<
+  (ActivityCallItem | ActivityCallDetail)["result_state"] extends ActivityResultState ? true : false
+>;
+type ActivityResultStatesAreShared = ExpectTrue<
+  ActivityResultState extends ActivityCallItem["result_state"] & ActivityCallDetail["result_state"] ? true : false
+>;
 type ActivitySignalIsNotOnTheWire = ExpectFalse<"signal" extends keyof ActivityQuery ? true : false>;
 type ActivityReadSignal = ExpectTrue<ActivityReadQuery["signal"] extends AbortSignal | undefined ? true : false>;
 type ProfileMap = ExpectTrue<

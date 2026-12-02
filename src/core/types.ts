@@ -198,11 +198,9 @@ export type ActivityCallItem = {
   call_id: string;
   action: string;
   action_truncated?: boolean;
-  update_type?: "late_result";
-  matched_by?: "call_timestamp" | "result_timestamp";
   result?: string;
   is_error?: boolean;
-  result_state?: "ambiguous" | "incomplete" | "not_observed" | "present_omitted";
+  result_state?: "ambiguous" | "incomplete" | "not_observed";
   result_truncated?: boolean;
   disambiguation_index?: number;
   result_candidates_count?: number;
@@ -211,8 +209,6 @@ export type ActivityCallItem = {
   has_details?: boolean;
   non_text?: boolean;
   upstream_truncated?: boolean;
-  result_association?: "ambiguous";
-  unassociated_results_count?: number;
 };
 export type ActivitySegment = {
   part: "args" | "result";
@@ -239,7 +235,6 @@ export type ActivityCallCandidate = ActivityLocation & { index: number; call_tim
 export type ActivityResultCandidate = ActivityLocation & { index: number; result_timestamp?: string; is_error?: boolean };
 export type ActivityCallDetail = Pick<ActivityCallItem,
   "call_id" | "result_state" | "is_error" | "upstream_truncated" | "result_candidates_count"
-  | "result_association" | "unassociated_results_count"
 > & {
   tool_name: string;
   call_location: ActivityLocation;
@@ -338,15 +333,14 @@ export type SubagentCancelToolInput = { task_ids: string[]; reason: string; expe
 export type SubagentCancelItem = { task_id: string; outcome: CancelOutcome; error?: ErrorInfo };
 export type SubagentCancelOutput = { results: SubagentCancelItem[]; isError: boolean };
 export type SubagentPanelToolInput =
-  | (SubagentStatusToolInput & { cursor?: string; include_fleet_epochs?: boolean; run_epochs?: never; slice?: never })
-  | ({ task_id?: never; scope?: never; limit?: never; cursor?: never; include_fleet_epochs?: never } & (
+  | (SubagentStatusToolInput & { cursor?: string; run_epochs?: never; slice?: never })
+  | ({ task_id?: never; scope?: never; limit?: never; cursor?: never } & (
     | { run_epochs: RunEpochGuard[]; slice?: never }
     | { slice: RunTextSliceQuery; run_epochs?: never }
   ));
 export type SubagentPanelOutput = SubagentStatusOutput & {
   row_errors?: (RunEpochGuard & CliErrorEnvelope)[];
   next_cursor?: string;
-  active_epochs?: RunEpochGuard[];
   slice?: RunTextSliceResult;
 };
 export type SearchMentionsToolInput = { query: string; preload?: boolean; path?: string[] };

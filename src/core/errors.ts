@@ -66,17 +66,6 @@ export function isLarvaError(err: unknown): err is LarvaError {
     && typeof err.message === "string" && "exitCode" in err && (err.exitCode === 1 || err.exitCode === 2);
 }
 
-/** Adapt errors only at the trusted pre-brand SessionContext reload boundary. */
-export function normalizeLegacyLarvaError(err: unknown): unknown {
-  if (isLarvaError(err) || !types.isNativeError(err) || Object.hasOwn(err, larvaErrorBrand)) return err;
-  const code: unknown = Object.getOwnPropertyDescriptor(err, "code")?.value;
-  const message: unknown = Object.getOwnPropertyDescriptor(err, "message")?.value;
-  if (!isLarvaErrorCode(code) || typeof message !== "string") return err;
-  const details: unknown = Object.getOwnPropertyDescriptor(err, "details")?.value;
-  const exitCode: unknown = Object.getOwnPropertyDescriptor(err, "exitCode")?.value;
-  return new LarvaError(code, message, details, exitCode === 1 || exitCode === 2 ? exitCode : undefined);
-}
-
 export type ErrorInfo = { code: string; message: string; details?: unknown };
 export type CliErrorEnvelope = { ok: false; error: ErrorInfo };
 export type CliSuccessEnvelope<T> = { ok: true; data: T };
