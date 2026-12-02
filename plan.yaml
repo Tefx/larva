@@ -160653,7 +160653,7 @@ phases:
   steps:
   - id: larva_0_9_pre_cutover_closure.core_predicates_paths_errors_redact_types
     name: Consolidate core predicates, paths, redaction, legacy errors, and seam types
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -160739,6 +160739,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:18:53.230963Z'
+    done_at: '2026-12-02T05:25:34.838996+00:00'
+    evidence: Implemented `src/core/predicates.ts` (`isPlainObject`, `isThinkingLevel`,
+      `clipCodePoints`, 128-char `isValidPersonaId`), `src/core/paths.ts` (`isCanonicalSessionPathSyntax`),
+      `src/core/redact.ts` (`*_AUTH_TOKEN`, `*_BEARER_TOKEN*`), `src/core/errors.ts`
+      (`normalizeLegacyLarvaError`), `src/core/types.ts` (`SubagentPanelToolInput`,
+      `SubagentPanelOutput`, `CommitProfileArgs`, `ActivityReadQuery`), and `tests/unit/foundation-schema.test.ts`.
+      Committed and fast-forwarded onto `v0.9` at `d0c5c2f3`. Verified `npm run typecheck`,
+      `tests/unit/foundation-schema.test.ts` (19/19 passed), `tests/unit/core-persona.test.ts`
+      (12/12 passed), and `git diff --check`.
   - id: larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
     name: Implement store process identity and authoritative bounded-read helpers
     status: done
