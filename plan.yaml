@@ -163313,7 +163313,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.fix_gc_unreadable_manifest_and_delete_order
     name: Fix GC unreadable descendant manifest retention and ancestor-first delete
       order (F1)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163404,3 +163404,5 @@ phases:
     refs:
     - design/larva-0.9-architecture.md
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T19:10:59.907474Z'
