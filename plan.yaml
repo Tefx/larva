@@ -162821,7 +162821,7 @@ phases:
       (46 passed, 0 failed, 0 skipped, including headless Chrome) and `git diff --check`.
   - id: larva_0_9_native_substrate_debloat.supervisor_capsule_preload_and_rpc_debloat
     name: Supervisor, capsule, preload, RPC, and model-map de-bloat (P1/P4/P6/P10/P11)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162915,6 +162915,18 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:18:07.940653Z'
+    done_at: '2026-12-02T18:31:27.234248+00:00'
+    evidence: Completed P1/P4/P6/P10/P11 supervisor, capsule, preload, RPC, GC, and
+      model-map de-bloat (`src/runtime/supervisor.ts`, `src/runtime/child-rpc-client.ts`,
+      `src/runtime/settlement-barrier.ts`, `src/child-rpc-preload.ts`, `src/store/capsule.ts`,
+      `src/store/gc.ts`, `src/store/model-map.ts`) and updated `tests/unit/supervisor.test.ts`,
+      `tests/unit/preload-and-pi-bin.test.ts`, `tests/unit/store-leases-gc.test.ts`,
+      and `tests/e2e/pi-subagents.test.ts` (executed by `senior-engineer` per handoff).
+      Rebased and fast-forwarded onto `v0.9` at `ffee779f` (`npm run typecheck` exited
+      0; `codegraph sync` updated). Verified `node scripts/build.mjs --dist-only &&
+      npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      tests/unit/store-leases-gc.test.ts tests/e2e/pi-subagents.test.ts` (76 passed,
+      0 failed, 0 skipped).
   - id: larva_0_9_native_substrate_debloat.core_errors_types_and_panel_seam_cleanup
     name: Core errors, types, and panel seam cleanup (P1/P5/P8)
     status: done
