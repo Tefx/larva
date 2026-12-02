@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, open, opendir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, opendir, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { LarvaError } from "../core/errors.ts";
@@ -207,6 +207,23 @@ async function* readDescendants(home: string, dir: string, names: readonly strin
     }
     yield typeof root === "string" && owner !== undefined ? { child, linked: { root, owner } }
       : root === undefined ? { child } : undefined;
+  }
+}
+
+/** Read direct links independently of whether process exit can be proved. */
+export async function* linkedCapsuleRoots(home: string, root: string): AsyncGenerator<string> {
+  const dir = join(root, "descendants");
+  let names: string[];
+  try {
+    if (capsuleParentPid(home, root) === undefined || !(await lstat(root)).isDirectory()
+        || !(await lstat(dir)).isDirectory()) return;
+    names = await readdir(dir);
+  } catch {
+    // Missing or unreadable evidence here cannot freeze unrelated capsules.
+    return;
+  }
+  for await (const record of readDescendants(home, dir, names)) {
+    if (record?.linked) yield record.linked.root;
   }
 }
 

@@ -342,21 +342,72 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
     // Keep localLease active so local.root remains strictly retained by its lease.
     const after = await runGc({ ...gc, dry_run: true });
     assert.equal(after.deleted_sessions, 1);
-    assert.equal(after.deleted_capsules, 3);
+    assert.equal(after.deleted_capsules, 0);
     assert.deepEqual(await fileNames(paths.capsules), allCapsules);
     const contender = await leases.acquire(task);
     await contender.release();
     assert.deepEqual(await runGc(gc), after);
     assert.deepEqual(await fileNames(paths.sessions), ["local.jsonl.lock"]);
-    assert.deepEqual(await fileNames(paths.capsules), [basename(local.root)]);
+    assert.deepEqual(await fileNames(paths.capsules), allCapsules);
+    assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, true);
+    await rm(localLink); // Retirement order in the supervisor: link, lease, capsule.
     await localLease.release();
     const finalGc = await runGc(gc);
-    assert.equal(finalGc.deleted_capsules, 0);
+    assert.equal(finalGc.deleted_capsules, 3);
     assert.deepEqual(await fileNames(paths.capsules), [basename(local.root)]);
   } finally {
     leaf.kill("SIGKILL");
     await closed;
   }
+}));
+
+test("GC preserves a pre-spawn grandchild reservation until the active ancestor can settle", () => fixture(async ({ paths, leases, piAgentDir }) => {
+  const home = paths.home;
+  const task = join(paths.sessions, "ancestor.jsonl");
+  const nestedTask = join(paths.sessions, "nested.jsonl");
+  const ancestor = await capsules.createCapsule({ home, pi_agent_dir: piAgentDir, extension_sources: [] });
+  const lease = await leases.acquire(task);
+  await lease.markSpawning(ancestor.root);
+
+  const { stdout } = await exec(process.execPath, ["--input-type=module", "--eval", `
+    import { basename, join } from "node:path";
+    import * as capsules from ${JSON.stringify(import.meta.resolve("../../src/store/capsule.ts"))};
+    import { createSessionLeaseStore } from ${JSON.stringify(import.meta.resolve("../../src/store/session-lease.ts"))};
+    const [home, pi_agent_dir, ancestor, task] = process.argv.slice(1);
+    const options = { home, pi_agent_dir, extension_sources: [] };
+    const unrelated = await capsules.createCapsule(options);
+    await createSessionLeaseStore(home).acquire(task);
+    const grandchild = await capsules.createCapsule(options);
+    const manifest = join(ancestor, "descendants", basename(grandchild.root) + ".json");
+    await capsules.writeMetadata(manifest, { capsule_root: grandchild.root });
+    console.log(JSON.stringify({ pid: process.pid, grandchild: grandchild.root, unrelated: unrelated.root, manifest }));
+    // Exit after publishing the intent, before markSpawning or fork.
+  `, home, piAgentDir, ancestor.root, nestedTask], { timeout: 10_000 });
+  const { pid, grandchild, unrelated, manifest } = JSON.parse(stdout) as {
+    pid: number; grandchild: string; unrelated: string; manifest: string;
+  };
+  assert.equal(await probeProcessIdentity(pid), "exited");
+  await lease.markRunning(pid);
+  assert.equal((await leases.inspect(task)).disposition, "active");
+  assert.equal((await leases.inspect(nestedTask)).disposition, "stale");
+  const proof = await capsules.inspectCapsule(home, grandchild);
+  assert.equal(proof?.state, "reserving");
+  assert.equal(proof?.all_exited, true);
+
+  const gc = { leases, capsules };
+  const preview = await runGc({ ...gc, dry_run: true });
+  const applied = await runGc(gc);
+  await assert.rejects(lstat(unrelated), { code: "ENOENT" });
+  assert.ok((await lstat(grandchild)).isDirectory());
+  assert.equal(applied.deleted_capsules, 1);
+  assert.deepEqual(applied, preview);
+  assert.equal((await leases.inspect(nestedTask)).disposition, "missing");
+  assert.equal((await capsules.inspectCapsule(home, ancestor.root, pid, "live"))?.all_exited, true);
+  await rm(manifest);
+  await lease.release();
+  assert.equal((await leases.inspect(task)).disposition, "missing");
+  assert.equal((await runGc(gc)).deleted_capsules, 1);
+  await assert.rejects(lstat(grandchild), { code: "ENOENT" });
 }));
 
 test("capsule settings are private copies and extension paths resolve before startup", () => fixture(async ({ paths, leases, piAgentDir }) => {

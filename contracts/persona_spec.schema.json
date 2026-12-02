@@ -45,7 +45,10 @@
       "type": "string",
       "not": { "type": "string", "pattern": "[\\uD800-\\uDFFF]" }
     },
-    "personaText": { "$ref": "#/$defs/wellFormedString", "type": "string", "pattern": "\\S" },
+    "personaText": {
+      "$ref": "#/$defs/wellFormedString", "type": "string", "pattern": "\\S",
+      "not": { "pattern": "<!--\\s*larva:" }
+    },
     "personaId": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
     "toolPatterns": {
       "type": "array",

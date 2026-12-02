@@ -229,14 +229,20 @@ test("persona admission reserves Larva comment markers in both text fields and f
   for (const marker of ["<!--larva:", "<!--\t \r\nlarva:"]) {
     const text = `Before ${marker}example --> after`;
     for (const field of ["description", "prompt"]) {
-      invalid(() => parsePersonaInput(json({ [field]: text })), field);
+      const input = { ...minimal, [field]: text };
+      assert.equal(validate(input), false, field);
+      invalid(() => parsePersonaInput(JSON.stringify(input)), field);
     }
     invalid(() => parsePersonaFile(md(basicHeader, text), "/tmp/review-2.md"));
     const header = `description: ${JSON.stringify(text)}\nmodel: provider/model`;
     invalid(() => parsePersonaFile(md(header), "/tmp/review-2.md"));
   }
   const ordinary = "<!-- ordinary comment --> larva:";
-  assert.equal(parsePersonaInput(json({ prompt: ordinary })).prompt, ordinary);
+  for (const field of ["description", "prompt"] as const) {
+    const input = { ...minimal, [field]: ordinary };
+    assert.equal(validate(input), true, JSON.stringify(validate.errors));
+    assert.equal(parsePersonaInput(JSON.stringify(input))[field], ordinary);
+  }
   assert.equal(parsePersonaFile(md(basicHeader, ordinary), "/tmp/review-2.md").prompt, ordinary);
 });
 

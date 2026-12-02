@@ -23,7 +23,7 @@ type GcOptions = Partial<GcConfig> & {
     reclaim(taskId: string, leaseId: string): Promise<boolean>;
     acquire(taskId: string, state: "gc_unlinking"): Promise<{ release(): Promise<void> }>;
   };
-  capsules: Pick<typeof import("./capsule.ts"), "capsuleParentPid" | "inspectCapsule">;
+  capsules: Pick<typeof import("./capsule.ts"), "capsuleParentPid" | "inspectCapsule" | "linkedCapsuleRoots">;
 };
 
 type Candidate = { path: string; session: boolean; stat: Stats };
@@ -130,8 +130,8 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     deleted_sessions: 0, deleted_artifacts: 0, deleted_capsules: 0, freed_bytes: 0, remaining_bytes: 0,
     protected_bytes: 0, budget_met: true, unreconciled_capsules: [],
   };
-  // Snapshot capsule proof before sweeping leases, then retain any capsule
-  // still referenced by a session lease before reaping proven dead roots.
+  // Snapshot capsule proof before sweeping leases. Reap only proven-dead
+  // roots that no remaining lease or retained capsule depends on.
   const capsuleNames = await names(paths.capsules);
   const provenDead: string[] = [];
   const retained = new Set<string>();
@@ -141,7 +141,10 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     if (capsules.capsuleParentPid(canonicalHome, root) === undefined) continue;
     const proof = await capsules.inspectCapsule(canonicalHome, root);
     if (proof?.all_exited) provenDead.push(root);
-    else if (proof?.owner_status !== "alive_same") unreconciled.add(root);
+    else {
+      retained.add(root);
+      if (proof?.owner_status !== "alive_same") unreconciled.add(root);
+    }
   }
 
   const sessionNames = await names(paths.sessions);
@@ -157,6 +160,12 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     const root = inspection.record.capsule_root;
     if (!(dry_run && inspection.disposition === "stale")) retained.add(root);
     if (inspection.disposition === "uncertain") unreconciled.add(root);
+  }
+
+  // A retained ancestor may still need even a dead reservation as exit evidence.
+  // Set iteration visits newly added roots and deduplicates shared links and cycles.
+  for (const root of retained) {
+    for await (const descendant of capsules.linkedCapsuleRoots(canonicalHome, root)) retained.add(descendant);
   }
 
   report.unreconciled_capsules = [...unreconciled].sort();

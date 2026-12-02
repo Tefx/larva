@@ -7577,7 +7577,7 @@ import { addAbortListener } from "node:events";
 import { constants as constants8 } from "node:fs";
 import { lstat as lstat7, open as open6, realpath as realpath6, rename as rename5, rm as rm4, stat as stat5, writeFile as writeFile2 } from "node:fs/promises";
 import { setTimeout as delay2 } from "node:timers/promises";
-import { basename as basename10, dirname as dirname9, isAbsolute as isAbsolute4, join as join11, resolve as resolve5 } from "node:path";
+import { basename as basename10, dirname as dirname10, isAbsolute as isAbsolute4, join as join11, resolve as resolve5 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/core/config.ts
@@ -8005,6 +8005,7 @@ __export(capsule_exports, {
   isErrno: () => isErrno,
   isPid: () => isPid,
   isStartToken: () => isStartToken,
+  linkedCapsuleRoots: () => linkedCapsuleRoots,
   parseProcessReference: () => parseProcessReference,
   privateDirectory: () => privateDirectory,
   readCapsuleOwner: () => readCapsuleOwner,
@@ -8014,7 +8015,7 @@ __export(capsule_exports, {
 });
 import { randomBytes } from "node:crypto";
 import { constants as constants3 } from "node:fs";
-import { access, lstat as lstat2, mkdir as mkdir2, open as open3, opendir, realpath as realpath2, rename as rename2, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, lstat as lstat2, mkdir as mkdir2, open as open3, opendir, readdir, realpath as realpath2, rename as rename2, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename3, dirname as dirname3, join as join6 } from "node:path";
 
@@ -8236,6 +8237,19 @@ async function* readDescendants(home, dir, names) {
     yield typeof root === "string" && owner !== void 0 ? { child, linked: { root, owner } } : root === void 0 ? { child } : void 0;
   }
 }
+async function* linkedCapsuleRoots(home, root) {
+  const dir = join6(root, "descendants");
+  let names;
+  try {
+    if (capsuleParentPid(home, root) === void 0 || !(await lstat2(root)).isDirectory() || !(await lstat2(dir)).isDirectory()) return;
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for await (const record2 of readDescendants(home, dir, names)) {
+    if (record2?.linked) yield record2.linked.root;
+  }
+}
 function descendantCensus() {
   let remaining = MAX_CENSUS_ENTRIES;
   return async (dir) => {
@@ -8373,14 +8387,16 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
 
 // src/store/model-map.ts
 import { constants as constants4 } from "node:fs";
-import { lstat as lstat3, realpath as realpath3 } from "node:fs/promises";
-import { basename as basename4 } from "node:path";
+import { lstat as lstat3, readdir as readdir2, realpath as realpath3 } from "node:fs/promises";
+import { basename as basename4, dirname as dirname4 } from "node:path";
 function diskModelMapReader(home) {
   return {
     entryExists,
     resolveContainedPath: async (_root, path) => {
       const resolved = await resolveContainedPath(home, path, realpath3);
-      if (!(await lstat3(path)).isSymbolicLink() && basename4(resolved) !== basename4(path)) {
+      const filename = basename4(path);
+      const exact = (await lstat3(path)).isSymbolicLink() ? (await readdir2(dirname4(path))).includes(filename) : basename4(resolved) === filename;
+      if (!exact) {
         throw new Error("Model map filename must match exactly.");
       }
       return resolved;
@@ -8396,8 +8412,8 @@ function loadDiskModelMap(home, path) {
 // src/store/persona-store.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
-import { lstat as lstat6, mkdir as mkdir4, open as open5, readdir as readdir2, rename as rename4, rm as rm3, stat as stat3, unlink as unlink2 } from "node:fs/promises";
-import { basename as basename8, dirname as dirname6, extname as extname2, join as join9 } from "node:path";
+import { lstat as lstat6, mkdir as mkdir4, open as open5, readdir as readdir4, rename as rename4, rm as rm3, stat as stat3, unlink as unlink2 } from "node:fs/promises";
+import { basename as basename8, dirname as dirname7, extname as extname2, join as join9 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 // src/core/persona.ts
@@ -8553,12 +8569,12 @@ function toPersonaSummary(spec) {
 // src/store/session-lease.ts
 import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 import { link, lstat as lstat5, mkdir as mkdir3, rename as rename3, rm as rm2 } from "node:fs/promises";
-import { basename as basename7, dirname as dirname5, join as join8, resolve as resolve3 } from "node:path";
+import { basename as basename7, dirname as dirname6, join as join8, resolve as resolve3 } from "node:path";
 
 // src/store/session-index.ts
 import { constants as constants5 } from "node:fs";
-import { lstat as lstat4, open as open4, readdir, realpath as realpath4, stat as stat2 } from "node:fs/promises";
-import { basename as basename6, dirname as dirname4, isAbsolute as isAbsolute2, join as join7 } from "node:path";
+import { lstat as lstat4, open as open4, readdir as readdir3, realpath as realpath4, stat as stat2 } from "node:fs/promises";
+import { basename as basename6, dirname as dirname5, isAbsolute as isAbsolute2, join as join7 } from "node:path";
 var MAX_SESSION_NAME_BYTES = 255 - ".lock.retired.".length - 10 - 1 - 32;
 var HEADER_LIMIT = 1048576;
 function invalid5() {
@@ -8588,7 +8604,7 @@ async function resolveCanonicalSessionPath(home, taskId2) {
   if (!isCanonicalSessionPathSyntax(taskId2)) throw invalid5();
   try {
     const root = getLarvaHomePaths(await canonicalPath(home)).sessions;
-    if (dirname4(taskId2) !== root || Buffer.byteLength(basename6(taskId2)) > MAX_SESSION_NAME_BYTES) throw invalid5();
+    if (dirname5(taskId2) !== root || Buffer.byteLength(basename6(taskId2)) > MAX_SESSION_NAME_BYTES) throw invalid5();
     await requireStateDirectory(root).catch((error) => {
       throw sessionReadError(error);
     });
@@ -8645,7 +8661,7 @@ async function scanDiskSessions(home, leases, { limit, cursor } = {}) {
   try {
     root = getLarvaHomePaths(await canonicalPath(home)).sessions;
     await requireStateDirectory(root);
-    names = await readdir(root);
+    names = await readdir3(root);
   } catch (error) {
     if (isErrno(error, "ENOENT")) return [];
     throw sessionReadError(error);
@@ -8683,7 +8699,7 @@ var LEASE_KEYS = ["lease_id", "owner_pid", "owner_start_token", "state", "child_
 var randomId = () => randomBytes2(16).toString("hex");
 async function withReclaimClaim(path, observedId, recover) {
   const prefix = createHash3("sha256").update(observedId).digest("hex");
-  const stage = join8(dirname5(path), `.guard.tmp.${process.pid}.${randomId()}`);
+  const stage = join8(dirname6(path), `.guard.tmp.${process.pid}.${randomId()}`);
   await writeMetadata(stage, await captureProcessIdentity() ?? { pid: process.pid });
   try {
     for (let slot = 0; ; slot++) {
@@ -8717,7 +8733,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
   async function lockPath(taskId2) {
     const canonicalHome = await canonicalPath(home);
     const sessions = getLarvaHomePaths(canonicalHome).sessions;
-    if (!taskId2.endsWith(".jsonl") || taskId2.includes("\0") || resolve3(taskId2) !== taskId2 || dirname5(taskId2) !== sessions && dirname5(taskId2) !== configuredSessions) {
+    if (!taskId2.endsWith(".jsonl") || taskId2.includes("\0") || resolve3(taskId2) !== taskId2 || dirname6(taskId2) !== sessions && dirname6(taskId2) !== configuredSessions) {
       throw new LarvaError("LARVA_SESSION_INVALID", "Expected a contained .jsonl task_id.");
     }
     return { path: join8(sessions, `${basename7(taskId2)}.lock`), canonicalHome };
@@ -8741,7 +8757,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
   }
   async function read(path, canonicalHome) {
     try {
-      await requireStateDirectory(dirname5(path));
+      await requireStateDirectory(dirname6(path));
       if (!(await lstat5(path)).isDirectory()) return "invalid";
     } catch (error) {
       return isErrno(error, "ENOENT") ? "missing" : "invalid";
@@ -8817,7 +8833,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
     const owner_start_token = (await captureProcessIdentity())?.start_token;
     const initial = { lease_id, owner_pid, owner_start_token, state, child_pid: null, capsule_root: null };
     const busy = () => new LarvaError("LARVA_SESSION_BUSY", "Session already has an active or unreconciled lease.");
-    await io.privateDirectory(dirname5(path));
+    await io.privateDirectory(dirname6(path));
     await mkdir3(temp, { mode: 448 });
     try {
       await io.writeMetadata(join8(temp, "lease.json"), initial);
@@ -8849,7 +8865,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
       await io.writeMetadata(join8(path, "lease.json"), next);
     }
     async function ownedCapsule(root, state2) {
-      await requireStateDirectory(dirname5(root));
+      await requireStateDirectory(dirname6(root));
       if (!(await lstat5(root)).isDirectory()) throw busy();
       const owner = await io.readCapsuleOwner(root);
       if (owner.owner_pid !== owner_pid || owner.state !== state2 || owner.owner_start_token !== void 0 && owner.owner_start_token !== owner_start_token) throw busy();
@@ -8901,7 +8917,7 @@ var isMissing = (error) => isErrno(error, "ENOENT");
 async function personaNames(directory2) {
   try {
     await requireRealDirectory(directory2);
-    return new Set(await readdir2(directory2));
+    return new Set(await readdir4(directory2));
   } catch (error) {
     if (isMissing(error)) return /* @__PURE__ */ new Set();
     throw new LarvaError("LARVA_PERSONA_INVALID", `Cannot read persona directory: ${directory2}`);
@@ -8923,7 +8939,7 @@ var stagedPersona = new RegExp(`^\\.${uuidPattern}\\.tmp$`);
 var writeDebris = new RegExp(`^\\.write\\.([1-9][0-9]*)\\.${uuidPattern}\\.(tmp|retired)$`);
 var reclaimStage = /^\.guard\.tmp\.([1-9][0-9]*)\.[0-9a-f]{32}(?:\.tmp\.\1\.[0-9a-f]{32})?$/;
 async function sweepPersonaStages(directory2) {
-  for (const name of await readdir2(directory2)) {
+  for (const name of await readdir4(directory2)) {
     const path = join9(directory2, name);
     const write = writeDebris.exec(name);
     if (stagedPersona.test(name) || write?.[2] === "retired") {
@@ -9064,7 +9080,7 @@ async function loadInput(target, { prune, stdinText }) {
     if (prune && !targetStat.isDirectory()) throw badPrune();
     files = [target];
     if (targetStat.isDirectory()) {
-      const entries = await readdir2(target, { withFileTypes: true });
+      const entries = await readdir4(target, { withFileTypes: true });
       const batch = candidates(target, entries.filter((entry) => !entry.isDirectory()).map((entry) => entry.name));
       for (let i = 1; i < batch.length; i++) {
         if (batch[i - 1].id === batch[i].id && isValidPersonaId(batch[i].id)) throw conflict(batch[i].id);
@@ -9240,7 +9256,7 @@ var PersonaStore = class {
     const pruned = /* @__PURE__ */ new Set();
     let failed_id = inputs[0]?.spec.id ?? null;
     try {
-      await mkdir4(dirname6(this.#directory), { recursive: true, mode: 448 });
+      await mkdir4(dirname7(this.#directory), { recursive: true, mode: 448 });
       await requireRealDirectory(this.#directory, true);
       return await withPersonaLock(this.#directory, async () => {
         const names = await personaNames(this.#directory);
@@ -9260,7 +9276,7 @@ var PersonaStore = class {
         if (prune) {
           failed_id = null;
           const incoming = new Set(committed_ids);
-          const files = candidates(this.#directory, await readdir2(this.#directory));
+          const files = candidates(this.#directory, await readdir4(this.#directory));
           for (const { path, id } of files) {
             if (incoming.has(id)) continue;
             failed_id = id;
@@ -9315,7 +9331,7 @@ var PersonaStore = class {
 
 // src/runtime/child-rpc-client.ts
 import { spawn } from "node:child_process";
-import { dirname as dirname7 } from "node:path";
+import { dirname as dirname8 } from "node:path";
 import { pathToFileURL } from "node:url";
 var MAX_RECORD = 1048576;
 var GRACE_MS = 1500;
@@ -9369,7 +9385,7 @@ function launchChild(options, progress, telemetry) {
     "--thinking",
     thinking,
     "--session-dir",
-    dirname7(taskId2),
+    dirname8(taskId2),
     "--session",
     taskId2
   ], {
@@ -9710,7 +9726,7 @@ function terminalOutput(snapshot, output = snapshot) {
 import { constants as constants7 } from "node:fs";
 import { access as access2, realpath as realpath5, stat as stat4 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename9, delimiter, dirname as dirname8, isAbsolute as isAbsolute3, join as join10, relative as relative2, resolve as resolve4, sep as sep2 } from "node:path";
+import { basename as basename9, delimiter, dirname as dirname9, isAbsolute as isAbsolute3, join as join10, relative as relative2, resolve as resolve4, sep as sep2 } from "node:path";
 import { pathToFileURL as pathToFileURL2 } from "node:url";
 var PI_PACKAGE = "@earendil-works/pi-coding-agent";
 var MAX_MANIFEST_BYTES = 1048576;
@@ -9734,14 +9750,14 @@ async function inspectPiScript(candidate) {
     const path = await realpath5(candidate);
     if (!(await stat4(path)).isFile()) return void 0;
     await access2(path, constants7.R_OK);
-    let directory2 = dirname8(path);
+    let directory2 = dirname9(path);
     for (; ; ) {
       let raw;
       try {
         raw = await readBoundedRegularText(join10(directory2, "package.json"), { maxBytes: MAX_MANIFEST_BYTES });
       } catch (error) {
-        if (!isRecord(error) || error.code !== "ENOENT" || dirname8(directory2) === directory2) return void 0;
-        directory2 = dirname8(directory2);
+        if (!isRecord(error) || error.code !== "ENOENT" || dirname9(directory2) === directory2) return void 0;
+        directory2 = dirname9(directory2);
         continue;
       }
       const pkg = JSON.parse(raw);
@@ -9760,8 +9776,8 @@ async function inspectPiScript(candidate) {
 async function inspectManagedLauncher(candidate) {
   try {
     const launcher = await realpath5(candidate);
-    if (basename9(launcher) !== "pi" || basename9(dirname8(launcher)) !== "bin" || !(await stat4(launcher)).isFile()) return void 0;
-    const install = await realpath5(join10(dirname8(dirname8(launcher)), "install"));
+    if (basename9(launcher) !== "pi" || basename9(dirname9(launcher)) !== "bin" || !(await stat4(launcher)).isFile()) return void 0;
+    const install = await realpath5(join10(dirname9(dirname9(launcher)), "install"));
     const release = (await readBoundedRegularText(join10(install, "current-version"), { maxBytes: 256 })).trim();
     if (!/^[0-9A-Za-z._+-]+$/.test(release) || release === "." || release === "..") return void 0;
     const releaseRoot = join10(install, "releases", release);
@@ -10025,7 +10041,7 @@ async function lineage(env, root, self) {
   for (const id of [...ids, ...self !== void 0 && (depth > 0 || isLexicallyContained(root, self)) ? [self] : []]) {
     if (typeof id !== "string" || !isLexicallyContained(root, id) || resolve5(id) !== id || !id.endsWith(".jsonl")) return invalid6();
     try {
-      if (join11(await realpath6(dirname9(id)), basename10(id)) !== id || await entryExists(id) && (!(await lstat7(id)).isFile() || await realpath6(id) !== id)) return invalid6();
+      if (join11(await realpath6(dirname10(id)), basename10(id)) !== id || await entryExists(id) && (!(await lstat7(id)).isFile() || await realpath6(id) !== id)) return invalid6();
     } catch {
       return invalid6();
     }
@@ -11037,11 +11053,11 @@ import { parseArgs } from "node:util";
 
 // src/store/gc.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { lstat as lstat8, readdir as readdir3, rename as rename6, rm as rm5, unlink as unlink3 } from "node:fs/promises";
+import { lstat as lstat8, readdir as readdir5, rename as rename6, rm as rm5, unlink as unlink3 } from "node:fs/promises";
 import { join as join12 } from "node:path";
 
 // src/surfaces/doctor.ts
-import { lstat as lstat9, readdir as readdir4, stat as stat6 } from "node:fs/promises";
+import { lstat as lstat9, readdir as readdir6, stat as stat6 } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
 import { join as join13 } from "node:path";
 
@@ -11059,7 +11075,7 @@ async function packageVersion() {
 import { createHash as createHash4 } from "node:crypto";
 import { constants as constants9 } from "node:fs";
 import { lstat as lstat10, open as open7, realpath as realpath7 } from "node:fs/promises";
-import { basename as basename11, dirname as dirname10, isAbsolute as isAbsolute5 } from "node:path";
+import { basename as basename11, dirname as dirname11, isAbsolute as isAbsolute5 } from "node:path";
 var READ_BYTES = 64 * 1024;
 var HEADER_BYTES = 1024 * 1024;
 var RECORD_BYTES = 8 * 1024 * 1024;
@@ -11579,7 +11595,7 @@ async function inspectSubagentActivity(larvaHome, input) {
     signal = q.signal;
     signal?.throwIfAborted();
     const target = q.path, root = getLarvaHomePaths(await canonicalPath(larvaHome)).sessions;
-    if (dirname10(target) !== root || Buffer.byteLength(basename11(target)) > MAX_SESSION_NAME_BYTES) {
+    if (dirname11(target) !== root || Buffer.byteLength(basename11(target)) > MAX_SESSION_NAME_BYTES) {
       invalidSession("Invalid Pi session transcript path.");
     }
     await requireStateDirectory(root).catch((error) => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -391,6 +391,29 @@ test("disk model maps require the exact selected directory entry", () => fixture
   await writeFile(selected, "{}");
   assert.deepEqual(await loadDiskModelMap(home, selected), {});
 }));
+
+for (const [profile, filename] of [["default", "MODEL-MAP.JSON"], ["dev", "MODEL-MAP.Dev.JSON"]]) {
+  test(`disk model map symlinks require exact entry case for the ${profile} profile`, () => fixture(async (home) => {
+    const target = join(home, "target.json");
+    const map = { models: { "provider/model": { provider: "example", model_id: "mapped" } } };
+    await writeFile(target, JSON.stringify(map));
+    const selected = modelMapProfilePath(home, profile);
+    const alias = join(home, filename);
+    await symlink(target, alias);
+    const lookup = await lstat(selected).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!lookup && profile === "default") {
+      assert.equal(await loadDiskModelMap(home, selected), undefined);
+    } else {
+      if (lookup) assert.ok(lookup.isSymbolicLink());
+      await assert.rejects(loadDiskModelMap(home, selected), { code: "LARVA_MODEL_MAP_INVALID" });
+    }
+    await unlink(alias);
+    await symlink(target, selected);
+    assert.deepEqual(await loadDiskModelMap(home, selected), map);
+  }));
+}
 
 test("session index pages newest first and stops after enough valid transcripts", () => fixture(async (home) => {
   const { sessions } = getLarvaHomePaths(await realpath(home));
