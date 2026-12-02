@@ -161343,7 +161343,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.mcp_server_cli_doctor_and_schemas
     name: Harden MCP server framing/backpressure, CLI/doctor diagnostics, and panel
       tool schemas
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161443,6 +161443,19 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:42:32.233137Z'
+    done_at: '2026-12-02T06:00:33.481348+00:00'
+    evidence: Hardened `src/mcp-server.ts` (split-chunk header framing, request ID
+      validation/dedup, stdout backpressure queueing, 2s EOF drain + SIGTERM/SIGINT
+      escape, shared `PersonaStore`), `src/surfaces/doctor.ts` + `cli-commands.ts`
+      + `cli.ts` (`bounded-read.ts:readTextIfPresent`, 1-arg `createSessionLeaseStore`,
+      `verifyStateRootIfPresent`, `verifyBaseModelsForCapsule`, legacy-store migration
+      diagnostic, shared package version fallback, `[DEFER_TO_CONSOLIDATE]` bridge
+      for `readConfigTextIfPresent`), `src/surfaces/tool-schemas.ts` + `mcp-tools.ts`
+      (`subagentPanelSchema` mutual-exclusion, `cursor`/`include_fleet_epochs`/`row_errors`,
+      `AbortSignal` forwarding), and `tests/unit/cli-and-doctor.test.ts` + `tests/integration/mcp-server-surface.test.ts`.
+      Committed and fast-forwarded onto `v0.9` at `3300e493` (clean rebase). Verified
+      `npm run typecheck && node --test tests/unit/cli-and-doctor.test.ts tests/integration/mcp-server-surface.test.ts`
+      (32 passed, 0 failed, 0 skipped) and `git diff --check`.
   - id: larva_0_9_pre_cutover_closure.activity_inspector_build_and_ci_gates
     name: Close activity inspector invariants, inline activity-wire, single-source
       SKILL.md build, and CI gates
