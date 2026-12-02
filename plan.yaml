@@ -161553,7 +161553,7 @@ phases:
       (33 passed, 0 failed, 0 skipped) and `npm run build -- --dist-only`.
   - id: larva_0_9_pre_cutover_closure.ui_pi_tui_and_codex_workbench_fidelity
     name: Close Pi TUI ANSI/console fidelity and Codex panel workbench state invariants
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161639,6 +161639,16 @@ phases:
     agent: frontend-engineer
     claimed_by: frontend-engineer
     claimed_at: '2026-12-02T05:42:32.234461Z'
+    done_at: '2026-12-02T06:00:07.971088+00:00'
+    evidence: Closed Pi TUI ANSI/console fidelity (`src/ui/pi-tui-chrome.ts`, `src/ui/pi-message-views.ts`,
+      `src/ui/pi-selector-tui.ts`, `src/ui/pi-subagent-console-tui.ts`) and Codex
+      panel workbench state invariants (`src/ui/codex-panel-html.ts` shared with `codex-widget-html.ts`)
+      and updated `tests/unit/codex-ui-and-plugin.test.ts`. Committed and fast-forwarded
+      onto `v0.9` at `0715f2e1` (clean rebase). Verified `npm run typecheck && node
+      --test tests/unit/codex-ui-and-plugin.test.ts` with `LARVA_TEST_CHROME` (26
+      passed, 0 failed, 0 skipped) and `git diff --check`. Producer/MCP schema wiring
+      (`include_fleet_epochs`, `cursor`, `source_version`) is being completed in concurrent
+      Wave 2 steps and verified end-to-end in Wave 3.
   - id: larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
     name: Consolidate bundles, real browser-to-MCP seam E2E, USAGE docs, full Chrome
       suite, and pi-nunc smoke
