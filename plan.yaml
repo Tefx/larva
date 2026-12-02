@@ -163419,7 +163419,7 @@ phases:
       failed, 0 skipped).'
   - id: larva_0_9_native_substrate_debloat.fix_gc_malformed_manifest_and_codex_build_paths
     name: Fix GC malformed descendant JSON isolation and Codex worktree build paths
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163514,3 +163514,5 @@ phases:
     refs:
     - design/larva-0.9-architecture.md
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T19:22:21.967328Z'
