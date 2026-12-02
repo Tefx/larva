@@ -160831,7 +160831,7 @@ phases:
       (4 passed, 0 failed on macOS and Linux; 42 tests passed in 3 adjacent unit suites).
   - id: larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
     name: Clean up core persona, config, digest, frontmatter, and model-map exports
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -160919,6 +160919,8 @@ phases:
     depends_on:
     - larva_0_9_pre_cutover_closure.core_predicates_paths_errors_redact_types
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:25:40.618792Z'
   - id: larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     name: Bind ProcessIdentity and spawn_token across capsule, session-lease, and
       GC stores
