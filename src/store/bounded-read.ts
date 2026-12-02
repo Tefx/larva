@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { getLarvaHomePaths } from "../core/paths.ts";
 
 export function isErrno(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
@@ -44,6 +45,16 @@ export async function requireStateDirectory(path: string, create = false) {
   return requireRealDirectory(path, create);
 }
 
+/** Check the managed state root without creating it or following a state symlink. */
+export async function verifyStateRootIfPresent(home: string): Promise<void> {
+  const { state } = getLarvaHomePaths(await canonicalPath(home));
+  try {
+    await requireRealDirectory(state);
+  } catch (error) {
+    if (!isErrno(error, "ENOENT")) throw error;
+  }
+}
+
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 type ReadOptions = { maxBytes: number; flags?: number };
@@ -74,6 +85,7 @@ export async function readBoundedRegularText(
   return decoder.decode(bytes);
 }
 
+/** A missing entry is optional; a present but unreadable entry (including a dangling link) is not. */
 export async function readTextIfPresent(path: string, options: ReadOptions = { maxBytes: 1_048_576 }): Promise<string | undefined> {
   if (await entryExists(path)) return readBoundedRegularText(path, options);
   return undefined;
