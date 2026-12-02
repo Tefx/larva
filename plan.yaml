@@ -161896,7 +161896,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
     name: Fix MCP fake-Pi CLI parsing, supervisor text-slice source_version, and deep-descendant
       shutdown E2E
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161967,6 +161967,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T06:45:35.728436Z'
+    done_at: '2026-12-02T06:54:30.046391+00:00'
+    evidence: Updated `piScript` in `tests/integration/mcp-server-surface.test.ts`
+      for `--provider`/`--model`, fixed `SubagentSupervisor.readRunTextSlice` `source_version`
+      for live prompt and inline output slices + shutdown cleanup race in `src/runtime/supervisor.ts`,
+      and added regression tests in `tests/unit/supervisor.test.ts` and `tests/e2e/pi-subagents.test.ts`.
+      Committed and fast-forwarded onto `v0.9` at `e3980997` (clean rebase). Verified
+      `node scripts/build.mjs --dist-only && npm run typecheck && node --test tests/integration/mcp-server-surface.test.ts
+      tests/unit/supervisor.test.ts tests/e2e/pi-subagents.test.ts` (63 passed, 0
+      failed, 0 skipped).
   - id: larva_0_9_pre_cutover_closure.fix_pi_extension_tui_test_alignment
     name: Align Pi extension TUI surface assertions with Wave 2 rendering and fix
       unretained-startup wait timeout
