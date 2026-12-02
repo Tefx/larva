@@ -282,6 +282,28 @@ export default pi => pi.on('before_provider_request', async () => {
   assert.deepEqual(await readdir(join(f.home, "state", "capsules")), []);
 }, { modelsOnly: true }));
 
+test("MCP shutdown reaps a verified two-hop Pi subtree", { timeout: 30_000 }, () => fixture(async f => {
+  const mcp = f.cliMcp();
+  await mcp.initialize();
+  const worker = await mcp.ok(spawn, { persona_id: "worker", cwd: f.cwd, task: "Spawn a leaf before shutdown" });
+  (await f.provider(0, "Spawn a leaf before shutdown")).reply(launch("leaf", "Hold the deep descendant open"));
+  const leafRequest = await f.provider(1, "Hold the deep descendant open");
+  const workerTurn = await f.provider(1, '"status":"accepted"');
+  const leaf = JSON.parse(workerTurn.last);
+  const leases = await Promise.all([worker.task_id, leaf.task_id].map(async id =>
+    JSON.parse(await readFile(`${id}.lock/lease.json`, "utf8"))));
+  for (const { child_pid, child_start_token } of leases) {
+    assert.equal(await probeProcessIdentity(child_pid, child_start_token), "alive_same");
+  }
+
+  assert.deepEqual(await mcp.close(), { code: 0, signal: null, stderr: "" });
+  await leafRequest.waitClosed();
+  for (const { child_pid, child_start_token } of leases) {
+    assert.equal(await probeProcessIdentity(child_pid, child_start_token), "exited");
+  }
+  await assert.rejects(access(`${worker.task_id}.lock`), { code: "ENOENT" });
+}));
+
 // The closed wire schema has no faster legal settings. Drive both real
 // deadlines from a silent local provider, not sleeps or a replaced timer.
 test("real Pi observes one soft stall alert, then the hard no-progress watchdog cancels and reaps", { timeout: 150_000 }, () => fixture(async f => {

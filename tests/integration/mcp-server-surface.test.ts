@@ -31,7 +31,7 @@ import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const argv = process.argv.slice(2), arg = key => argv[argv.indexOf(key) + 1];
 const id = arg('--session'), persona_id = arg('--larva-persona');
-const [provider, model] = arg('--model').split('/');
+const provider = arg('--provider'), model = arg('--model');
 try { writeFileSync(id, JSON.stringify({type:'session', version:3, cwd:process.cwd(), id:'fixture'})+'\\n',{flag:'wx'}); }
 catch (e) { if (e.code !== 'EEXIST') throw e; }
 writeFileSync(id+'.pid', String(process.pid));

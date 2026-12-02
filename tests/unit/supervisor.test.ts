@@ -600,13 +600,20 @@ test("prompt slices distinguish active, retained, disk-only and resumed epochs",
   const s = f.supervisor;
   const a = await f.spawn({ task: "A\n\n😀done" });
   const query = { task_id: a.task_id, run_epoch: a.run_epoch, source: "prompt" as const };
-  assert.deepEqual(await s.readRunTextSlice({ ...query, offset: 1, length: 3 }),
-    { state: "ok", text: "\n\n😀", offset: 1, length: 3, continuation_offset: 4 });
+  const first = await s.readRunTextSlice({ ...query, length: 4 });
+  assert.ok(first.state === "ok" && first.source_version);
+  assert.equal(first.text, "A\n\n😀");
+  assert.equal(first.continuation_offset, 4);
+  const next = { ...query, offset: first.continuation_offset, source_version: first.source_version };
+  const tail = { state: "ok", text: "done", offset: 4, length: 4, source_version: first.source_version };
+  assert.deepEqual(await s.readRunTextSlice(next), tail);
   await s.cancel({ task_ids: [a.task_id], reason: "prepare resume" });
   const b = await f.spawn({ task_id: a.task_id, task: "unrelated second prompt" });
-  assert.deepEqual(await s.readRunTextSlice({ ...query, offset: 4 }), { state: "ok", text: "done", offset: 4, length: 4 });
-  assert.deepEqual(await s.readRunTextSlice({ ...query, run_epoch: b.run_epoch }),
-    { state: "ok", text: "unrelated second prompt", offset: 0, length: 23 });
+  assert.deepEqual(await s.readRunTextSlice(next), tail);
+  const replacement = await s.readRunTextSlice({ ...query, run_epoch: b.run_epoch });
+  assert.ok(replacement.state === "ok" && replacement.source_version);
+  assert.equal(replacement.text, "unrelated second prompt");
+  assert.deepEqual(await s.readRunTextSlice({ ...next, run_epoch: b.run_epoch }), { state: "unavailable" });
   assert.deepEqual((await s.status()).runs.map(run => run.run_epoch), [b.run_epoch, a.run_epoch]);
   assert.deepEqual(await s.readRunTextSlice({ ...query, run_epoch: "unobserved" }), { state: "unavailable" });
   const id = join(f.root, "disk.jsonl");
@@ -623,6 +630,27 @@ test("prompt slices distinguish active, retained, disk-only and resumed epochs",
   assert.deepEqual(await s.readRunTextSlice(continuation), { state: "unavailable" });
   await appendFile(id, line("resume"));
   assert.deepEqual(await s.readRunTextSlice({ task_id: id, source: "prompt" }), { state: "unavailable" });
+}));
+
+test("inline output pages accept their own source version but not the prompt's", () => fixture(async f => {
+  f.hook.command = (q, _, reply) => {
+    if (q.type === "get_last_assistant_text") { reply({ text: "a😀bc" }); return true; }
+  };
+  const { task_id, run_epoch } = await f.spawn({ task: "a😀bc" });
+  const query = { task_id, run_epoch, source: "output" as const };
+  assert.deepEqual(await f.supervisor.readRunTextSlice(query), { state: "unavailable" });
+  f.peers[0].emit({ type: "agent_settled", aborted: false });
+  await f.supervisor.wait({ task_ids: [task_id] });
+  const head = await f.supervisor.readRunTextSlice({ ...query, length: 2 });
+  assert.ok(head.state === "ok" && head.source_version);
+  assert.equal(head.text, "a😀");
+  assert.equal(head.continuation_offset, 2);
+  const next = { ...query, offset: head.continuation_offset, source_version: head.source_version };
+  assert.deepEqual(await f.supervisor.readRunTextSlice(next), {
+    state: "ok", text: "bc", offset: 2, length: 2, source_version: head.source_version,
+  });
+  assert.deepEqual(await f.supervisor.readRunTextSlice({ ...next, source: "prompt" }), { state: "unavailable" });
+  assert.deepEqual(await f.supervisor.readRunTextSlice({ ...next, source_version: "stale" }), { state: "unavailable" });
 }));
 
 test("production preload projects stream frames and delivers exact oversized current-turn output to artifacts", { timeout: 8000 }, () => fixture(async f => {
@@ -801,6 +829,27 @@ test("cancel terminates a live recorded descendant before releasing the lease", 
     assert.equal((await f.supervisor.status({ task_id: receipt.task_id })).runs[0].cleanup_unconfirmed, false);
     assert.ok(capsule.pidExited(descendant.pid!));
     await assert.rejects(access(`${receipt.task_id}.lock`), err("ENOENT"));
+  } finally {
+    if (descendant.exitCode === null && descendant.signalCode === null) descendant.kill("SIGKILL");
+    await exited;
+  }
+}));
+
+test("shutdown reaps a verified descendant when successful execution is already closing RPC", { timeout: 8000 }, () => fixture(async f => {
+  f.env.TEST_IGNORE_EOF = "1";
+  const { task_id } = await f.spawn();
+  const descendant = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = once(descendant, "exit");
+  try {
+    await once(descendant, "spawn");
+    const identity = await captureProcessIdentity(descendant.pid);
+    assert.ok(identity);
+    await writeFile(join(f.peers[0].hello.root, "descendants", "spawn.json"), JSON.stringify(identity));
+    f.peers[0].emit({ type: "agent_settled", aborted: false });
+    assert.equal((await f.supervisor.wait({ task_ids: [task_id] })).runs[0].status, "success");
+    assert.deepEqual(await f.supervisor.shutdown(), { settled: true });
+    await exited;
+    await assert.rejects(access(`${task_id}.lock`), err("ENOENT"));
   } finally {
     if (descendant.exitCode === null && descendant.signalCode === null) descendant.kill("SIGKILL");
     await exited;
