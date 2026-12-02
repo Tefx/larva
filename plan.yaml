@@ -162616,7 +162616,7 @@ phases:
     claimed_at: '2026-12-02T18:02:02.009951Z'
   - id: larva_0_9_native_substrate_debloat.activity_inspector_single_pass_debloat
     name: Activity inspector single-pass and O(1) bounds de-bloat (P5)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162691,6 +162691,14 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:02:02.010628Z'
+    done_at: '2026-12-02T18:14:38.445259+00:00'
+    evidence: 'Completed P5 single-pass sequential read, `(target, dev, ino, endOffset)`
+      cursor/source_version binding, deterministic O(1) bounds, `Date.parse()` timestamps,
+      and single-pass `toolCallId` association in `src/activity/inspector.ts` and
+      `tests/unit/activity-inspector.test.ts`. Rebased and fast-forwarded onto `v0.9`
+      at `34a857bc`. Verified `npm run typecheck && node --test tests/unit/activity-inspector.test.ts`
+      (15 passed, 0 failed, 0 skipped) and `git diff --check`. Note: `tests/integration/mcp-server-surface.test.ts:595,603`
+      assertions for retired 8192-byte cap will be updated in Wave 2.'
   - id: larva_0_9_native_substrate_debloat.ui_and_panel_surface_debloat
     name: Codex panel, Pi TUI chrome, and MCP panel schema de-bloat (P8/P9/P11)
     status: done
