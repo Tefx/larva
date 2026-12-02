@@ -162404,7 +162404,7 @@ phases:
       0 cancelled), and clean `plugins/codex/` status.
 - id: larva_0_9_native_substrate_debloat
   name: Larva 0.9.0 Native-Substrate & Sub-Engine De-Bloat (Pi_down)
-  status: in_progress
+  status: done
   gate: All P1..P11 Pi_down deletions and K1..K12 preserved invariants verified against
     pinned spec a5cefdf0b0e387da37f42f54759d3b6f2c50af98; npm run typecheck, npm run
     build, exact 7-file npm pack --dry-run, clean plugins/codex/ tree, zero @earendil-works/pi-tui
@@ -163072,7 +163072,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.phase_full_acceptance_gate
     name: Phase FULL acceptance gate (P1..P11 de-bloat, K1..K12 invariants, Chrome
       & live smoke)
-    status: claimed
+    status: done
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Emit terminal `FULL` acceptance `gate.report.v2` over `a5cefdf0b0e387da37f42f54759d3b6f2c50af98..HEAD`\
       \ against `design/larva-0.9-architecture.md`, `contracts/persona_spec.schema.json`,\
@@ -163125,6 +163125,16 @@ phases:
     agent: gate-reviewer
     claimed_by: gate-reviewer
     claimed_at: '2026-12-02T18:48:24.924309Z'
+    done_at: '2026-12-02T19:39:17.350804+00:00'
+    evidence: 'DELTA gate PASSED at git:1acdf658b1863b939c9044a858a250c1c20b7e56 (/tmp/larva-debloat-gate-report-06.json
+      validated against /tmp/larva-debloat-gate-binding.json: valid=true, binding_checked=true,
+      evidence_disposition=POSITIVE_GATE_EVIDENCE). All 4 gate requirements (GATE-DEBLOAT-P1-P11-K1-K12,
+      GATE-BUILD-PACK with byte-for-byte plugins/codex/ parity & exact 7-file npm
+      pack, GATE-FULL-CHROME-TESTS 313/313 FULL + 211/211 + 121/121 + 60/60 store/supervisor
+      tests, GATE-LIVE-CLOUD-SMOKE openai/gpt-6.2-sol + google-vertex/gemini-3.1-pro-preview
+      + pi-nunc@0.3.6 dual-load-order PASS) are PROVEN, with valid-JSON capsule_root
+      hex-tampering closed as non-blocking SCOPE_BOUNDARY_CLOSE per software-architect
+      arbitration.'
   - id: larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
     name: Fix model-map APFS exact-case check without readdir (P10)
     status: done
