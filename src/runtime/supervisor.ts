@@ -1,13 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
-import { constants } from "node:fs";
-import { lstat, open, realpath, rm, stat } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadLarvaConfig, resolveWatchdogTimeouts } from "../core/config.ts";
 import { isLarvaError, LarvaError, toErrorEnvelope, type LarvaErrorCode } from "../core/errors.ts";
-import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
+import { resolveModelRoute, isValidProfileName, parseModelMapDoc } from "../core/model-map.ts";
 import { getLarvaHomePaths, isLexicallyContained, modelMapProfilePath, resolveBasePiAgentDir, resolveLarvaHome } from "../core/paths.ts";
 import { isRecord, isValidPersonaId } from "../core/predicates.ts";
 import { redactCredentials } from "../core/redact.ts";
@@ -15,17 +15,19 @@ import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../core/spawn-p
 import type { LarvaConfig, McpSubagentSendToolInput, McpSubagentSendToolOutput, McpSubagentToolOutput,
   SubagentInteraction, SubagentSendReceipt, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, PersonaSpec, RunSnapshot, StartupFailureRecord,
   SubagentAcceptedReceipt, SubagentCancelOutput, SubagentCancelToolInput, SubagentStatusOutput, SubagentStatusToolInput,
-  SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceReader, ToolSnapshot } from "../core/types.ts";
+  SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceResult, ToolSnapshot } from "../core/types.ts";
 import { readArtifactSlice, readRunTextSlice, writeOutputSnapshot } from "../store/artifacts.ts";
 import * as capsule from "../store/capsule.ts";
+import { readBoundedRegularText as readRegularText } from "../store/bounded-read.ts";
 import { entryExists, loadDiskModelMap, readBoundedRegularText } from "../store/model-map.ts";
 import { PersonaStore } from "../store/persona-store.ts";
+import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } from "../store/process-identity.ts";
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, type ChildRpcClient } from "./child-rpc-client.ts";
-import { completionOutput, isTerminal, mintRunEpoch, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
+import { completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
-import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
+import { abnormalSettlement, childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
 
 type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   | { surface: "pi"; cwd: string; activePersona: Pick<PersonaSpec, "can_spawn"> | null; sessionKey: string }
@@ -42,10 +44,12 @@ export type NativeBinding = {
 export type LegacySupervisor = Pick<SubagentSupervisor, "beginReload" | "rebind" | "subscribe" | "captureFleet" |
   "shutdown" | "status" | "cancel" | "wait" | "pinned" | "readRunTextSlice" | "commitProfile"> & {
   liveCounts(): { running: number; cancelling: number; awaiting_input?: number };
+  hasPendingPublications?(): boolean;
 };
 type Options = {
   home?: string; env?: NodeJS.ProcessEnv; piAgentDir?: string; extension?: string; preload?: string;
   writeOutput?: typeof writeOutputSnapshot;
+  personas?: PersonaStore;
 };
 type Lease = Awaited<ReturnType<ReturnType<typeof createSessionLeaseStore>["acquire"]>>;
 type Run = {
@@ -116,68 +120,87 @@ function clearLive(run: Run) {
 
 function toolText(result: unknown): string | undefined {
   if (!isRecord(result) || !Array.isArray(result.content)) return undefined;
-  let text = "";
-  for (const part of result.content) {
-    if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string") continue;
-    text += `${text ? "\n" : ""}${part.text.slice(0, 600)}`;
-    if (text.length >= 600) break;
-  }
+  const text = result.content.flatMap(part => isRecord(part) && part.type === "text"
+    && typeof part.text === "string" ? [part.text] : []).join("\n");
   return text ? sanitizeRpcError(text) : undefined;
 }
 
-async function diskPrompt(home: string, taskId: string): Promise<string | undefined> {
-  await readSessionHeader(home, taskId);
-  const file = await open(taskId, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+const directivePrefix = "[Parent directive]\n";
+const launchProfileFile = "launch-profile.json";
+const launchProfileBytes = 2 * 1024 * 1024;
+
+async function diskPrompt(home: string, query: RunTextSliceQuery) {
+  const path = await resolveCanonicalSessionPath(home, query.task_id);
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
+    const version = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
+      createHash("sha256").update(`${path}\0${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`).digest("hex");
     const before = await file.stat({ bigint: true });
-    if (!before.isFile() || before.size === 0n || before.size > BigInt(Number.MAX_SAFE_INTEGER)) return;
+    if (!before.isFile() || before.size === 0n) return;
+    const source_version = version(before);
+    if ((query.source_version !== undefined || (query.offset ?? 0) > 0) && query.source_version !== source_version) return;
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    const buffer = Buffer.alloc(64 * 1024), parts: string[] = [];
+    const buffer = Buffer.alloc(64 * 1024), line = Buffer.alloc(Math.min(8 * 1024 * 1024, Number(before.size)));
+    let used = 0, header = false;
     let prompt: string | undefined;
-    const consume = (line: string) => {
-      if (!line) return true;
-      const entry: unknown = JSON.parse(line);
+    const consume = () => {
+      const entry: unknown = used > 0 && JSON.parse(decoder.decode(line.subarray(0, used)));
+      used = 0;
+      if (!header) return header = isRecord(entry) && entry.type === "session" && (entry.version === 2 || entry.version === 3)
+        && typeof entry.cwd === "string" && isAbsolute(entry.cwd) && !entry.cwd.includes("\0");
       if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message) || entry.message.role !== "user") return true;
-      if (prompt !== undefined) return false; // A resumed transcript does not disambiguate its epochs.
       const { content } = entry.message;
-      if (typeof content === "string") prompt = content;
-      else if (Array.isArray(content)) prompt = content.flatMap(part => isRecord(part) && part.type === "text"
-        && typeof part.text === "string" ? [part.text] : []).join("");
+      const text = typeof content === "string" ? content : Array.isArray(content) ? content.flatMap(part => isRecord(part) && part.type === "text"
+        && typeof part.text === "string" ? [part.text] : []).join("") : undefined;
+      if (prompt !== undefined) return text?.startsWith(directivePrefix) === true; // Other user prompts imply ambiguous epochs.
+      prompt = text;
       return prompt !== undefined;
     };
-    for (let remaining = Number(before.size); remaining > 0;) {
-      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, remaining), null);
+    for (let remaining = before.size; remaining > 0n;) {
+      const { bytesRead } = await file.read(buffer, 0, remaining < buffer.length ? Number(remaining) : buffer.length, null);
       if (!bytesRead) return;
-      remaining -= bytesRead;
-      const lines = decoder.decode(buffer.subarray(0, bytesRead), { stream: remaining > 0 }).split("\n");
-      const tail = lines.pop()!;
-      for (const line of lines) {
-        parts.push(line);
-        if (!consume(parts.join(""))) return;
-        parts.length = 0;
+      remaining -= BigInt(bytesRead);
+      const chunk = buffer.subarray(0, bytesRead);
+      for (let start = 0; start < bytesRead;) {
+        const lf = chunk.indexOf(10, start), end = lf < 0 ? bytesRead : lf;
+        if (end - start > line.length - used) return;
+        used += chunk.copy(line, used, start, end);
+        if (lf < 0) break;
+        if (!consume()) return;
+        start = lf + 1;
       }
-      parts.push(tail);
     }
-    if (!consume(parts.join(""))) return;
-    const after = await file.stat({ bigint: true });
-    if (before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs) return prompt;
+    if ((used && !consume()) || prompt === undefined) return;
+    if (await resolveCanonicalSessionPath(home, path) !== path || version(await lstat(path, { bigint: true })) !== source_version) return;
+    const page = readRunTextSlice(prompt, query);
+    return page.state === "ok" ? { ...page, source_version } : undefined;
   } finally { await file.close(); }
 }
 
 async function terminateDescendants(home: string, root: string, rpc: ChildRpcClient, stopping: Promise<boolean>): Promise<void> {
-  const live = async () => (await capsule.inspectDescendantPids(home, root)).pids.filter(pid =>
-    pid !== rpc.pid && pid !== process.pid && pid !== process.ppid && !capsule.pidExited(pid));
-  const signal = (pid: number, sig: NodeJS.Signals) => { try { process.kill(pid, sig); } catch { /* exit proof is separate */ } };
+  const census = async () => {
+    const { identities, complete } = await capsule.inspectDescendantPids(home, root);
+    return { complete, live: identities.filter(({ pid }) => pid !== rpc.pid && pid !== process.pid && pid !== process.ppid) };
+  };
+  const signal = async ({ pid, start_token }: ProcessIdentity, sig: NodeJS.Signals) => {
+    if (await probeProcessIdentity(pid, start_token) !== "alive_same") return;
+    try { process.kill(pid, sig); } catch { /* exit proof is separate */ }
+  };
   const deadline = performance.now() + GRACE_MS;
-  for (const pid of await live()) signal(pid, "SIGTERM");
+  for (const child of (await census()).live) await signal(child, "SIGTERM");
   await stopping;
-  let pids = await live(); // Include descendants published during the root's grace period.
-  if (!pids.length) return;
-  if (deadline > performance.now()) await delay(deadline - performance.now());
-  pids = await live();
-  for (const pid of pids) signal(pid, "SIGKILL");
-  const confirmation = performance.now() + GRACE_MS;
-  while (pids.some(pid => !capsule.pidExited(pid)) && performance.now() < confirmation) await delay(25);
+  let observed = await census(); // Include descendants published during the root's grace period.
+  if (observed.live.length) {
+    if (deadline > performance.now()) await delay(deadline - performance.now());
+    observed = await census();
+    for (const child of observed.live) await signal(child, "SIGKILL");
+    const confirmation = performance.now() + GRACE_MS;
+    while (observed.live.length && performance.now() < confirmation) {
+      await delay(25);
+      observed = await census();
+    }
+  }
+  if (!observed.complete || observed.live.length) throw new Error("Unconfirmed descendant exit.");
 }
 
 function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
@@ -246,11 +269,13 @@ function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
 }
 
 async function retainedPrompt(source: LegacySupervisor, { task_id, run_epoch }: RunSnapshot) {
-  let offset = 0;
+  let offset = 0, source_version: string | undefined;
   const parts: string[] = [];
   for (;;) {
-    const page = await source.readRunTextSlice({ task_id, run_epoch, source: "prompt", offset });
+    const page = await source.readRunTextSlice({ task_id, run_epoch, source: "prompt", offset, source_version });
     if (page.state !== "ok") return undefined;
+    if (offset && source_version !== page.source_version) return undefined;
+    source_version = page.source_version;
     parts.push(page.text);
     if (page.continuation_offset === undefined) return parts.join("");
     offset = page.continuation_offset;
@@ -274,9 +299,11 @@ class Fleet {
   reloading = false;
   closing = false;
   profile: string;
+  map?: ModelMapDoc;
+  publications = new Set<string>();
   generation = 0;
   telemetryTimer?: NodeJS.Timeout;
-  legacy?: { source: LegacySupervisor; unsubscribe?: () => void };
+  legacy?: { source: LegacySupervisor; unsubscribe?: () => void; pending: Set<string> };
   barrier = childSettlementBarrier();
   constructor(profile: string) { this.profile = profile; }
 }
@@ -291,6 +318,7 @@ export class SubagentSupervisor {
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
+    fleet.publications ??= new Set();
     this.#fleet = fleet;
   }
   readonly #opts: Options;
@@ -303,12 +331,17 @@ export class SubagentSupervisor {
     this.#opts = options;
     this.#env = options.env ?? process.env;
     this.home = options.home ?? resolveLarvaHome(this.#env);
-    this.#leases = createSessionLeaseStore(this.home, capsule);
-    this.#personas = new PersonaStore(this.home);
+    this.#leases = createSessionLeaseStore(this.home);
+    this.#personas = options.personas ?? new PersonaStore(this.home);
     this.#fleet = new Fleet(this.#env.LARVA_PI_MODEL_MAP_PROFILE ?? "default");
   }
 
-  drainReloadSource(source: LegacySupervisor) { this.#fleet.legacy = { source }; }
+  drainReloadSource(source: LegacySupervisor) { this.#fleet.legacy = { source, pending: new Set() }; }
+
+  hasPendingPublications(): boolean {
+    const { publications, legacy } = this.#fleet;
+    return publications.size > 0 || !!(legacy?.source.hasPendingPublications?.() || legacy?.pending?.size);
+  }
 
   beginReload() {
     const fleet = this.#fleet;
@@ -320,12 +353,14 @@ export class SubagentSupervisor {
 
   #bindLegacy(legacy: NonNullable<Fleet["legacy"]>, binding: NativeBinding) {
     const fleet = this.#fleet, { source } = legacy;
+    legacy.pending ??= new Set(); // A transferred fleet can predate publication tracking.
     // The legacy driver notifies observers before its publication continuation
     // enqueues the terminal callback. Let that continuation finish first.
     let check: NodeJS.Immediate | undefined;
     let delivering = 0;
     const current = () => fleet.legacy === legacy && fleet.binding === binding;
-    const busy = () => delivering > 0 || source.captureFleet().length > 0;
+    const busy = () => delivering > 0 || source.captureFleet().length > 0
+      || (source.hasPendingPublications?.() ?? legacy.pending.size > 0);
     const schedule = () => {
       if (!current() || check || busy()) return;
       check = setImmediate(async () => {
@@ -339,6 +374,7 @@ export class SubagentSupervisor {
           prompts.set(run.run_epoch, await retainedPrompt(source, run));
           if (!current()) return; // The next binding now owns the drain.
         }
+        if (busy()) return;
         const retained = new RunOutbox();
         const runsByAge = [...runs.reverse(), ...fleet.outbox.recent().reverse()]
           .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
@@ -352,20 +388,39 @@ export class SubagentSupervisor {
         this.#notify();
       });
     };
-    const off = source.subscribe(() => { schedule(); this.#notify(); });
+    const observeLegacy = () => {
+      if (!source.hasPendingPublications) {
+        // An opaque 08141db6 driver exposes no publication counter. Remember
+        // pending epochs before they leave its replay ring. A callback or a
+        // positively observed publication discharges that obligation.
+        void source.status({ scope: "recent", limit: 25 }).then(({ runs }) => {
+          if (!current()) return;
+          for (const run of runs) {
+            if (!isTerminal(run.status)) continue;
+            if (run.output_state === "pending") legacy.pending.add(run.run_epoch);
+            else if (run.output_state !== "evicted") legacy.pending.delete(run.run_epoch);
+          }
+          schedule();
+        }, () => {});
+      } else schedule();
+    };
+    const off = source.subscribe(() => { observeLegacy(); this.#notify(); });
     legacy.unsubscribe = () => { off(); clearImmediate(check); };
     const session = binding.childSession;
     const previous: NativeBinding = { ...binding, steer: async message => {
       delivering++;
-      const id = session && message.customType === "larva-subagent-result" && message.details.callback_id;
-      if (typeof id === "string") this.barrier.register("larva-subagent-result", id);
+      const id = message.customType === "larva-subagent-result" && message.details.callback_id;
+      if (session && typeof id === "string") this.barrier.register("larva-subagent-result", id);
       try {
         await binding.steer(message);
-        if (typeof id === "string") this.barrier.delivery(id, "delivered");
+        if (session && typeof id === "string") this.barrier.delivery(id, "delivered");
       } catch (error) {
-        if (typeof id === "string") this.barrier.delivery(id, "failed");
+        if (session && typeof id === "string") this.barrier.delivery(id, "failed");
         throw error;
-      } finally { delivering--; schedule(); }
+      } finally {
+        if (typeof id === "string") legacy.pending.delete(id);
+        delivering--; schedule();
+      }
     } };
     if (!session) source.rebind(previous);
     else {
@@ -379,7 +434,13 @@ export class SubagentSupervisor {
       this.barrier.bind({
         configure: transform => {
           session.bridge.configure(frame => {
-            const frames = transform(frame).flatMap(older);
+            const frames = transform(frame).flatMap(record => {
+              if (!(abnormalSettlement in record)) return older(record);
+              // The old filter only recognizes aborts as abnormal. Clear its
+              // parked state without misreporting an assistant error as abort.
+              older({ ...record, aborted: true });
+              return [record];
+            });
             if (!fleet.legacy && frames.some(record => record.type === "agent_settled")) older = next => [next];
             return frames;
           });
@@ -387,12 +448,13 @@ export class SubagentSupervisor {
         emit: frames => session.bridge.emit(frames.flatMap(older)),
       }, () => session.branch(), () => session.activePersona(), session);
     }
-    schedule();
+    observeLegacy();
   }
   rebind(binding: NativeBinding) {
     const fleet = this.#fleet;
     if (fleet.sessionKey !== undefined && fleet.sessionKey !== binding.sessionKey) {
-      fleet.profile = "default"; ++fleet.generation; ++fleet.sessionEpoch;
+      fleet.legacy?.pending?.clear(); // Old-session callbacks are no longer deliverable.
+      fleet.profile = "default"; fleet.map = undefined; ++fleet.generation; ++fleet.sessionEpoch;
       this.barrier.retire();
       for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
         run.parent = undefined;
@@ -443,21 +505,33 @@ export class SubagentSupervisor {
     if (!Array.isArray(ids) || !ids.length || ids.length > 25 || new Set(ids).size !== ids.length) bad("Expected 1..25 distinct task_ids.");
     for (const id of ids) this.#taskSyntax(id);
   }
-  async #map(profile: string): Promise<ModelMapDoc | undefined> {
-    return loadDiskModelMap(this.home, modelMapProfilePath(this.home, profile));
+  async #routing(home: string) {
+    const { profile, generation, map } = this.#fleet;
+    const parent = this.#env.LARVA_PI_CAPSULE_ROOT;
+    if (generation === 0 && parent && capsule.capsuleParentPid(home, parent)) {
+      const path = join(parent, launchProfileFile);
+      try {
+        const saved: unknown = JSON.parse(await readRegularText(path, { maxBytes: launchProfileBytes, flags: constants.O_NOFOLLOW }));
+        if (!isRecord(saved) || (saved.profile !== "default" && !isValidProfileName(saved.profile))) throw new Error();
+        return { profile: saved.profile, map: saved.map === undefined ? undefined : parseModelMapDoc(saved.map) };
+      } catch (error) {
+        if (!capsule.isErrno(error, "ENOENT")) throw new LarvaError("LARVA_MODEL_MAP_INVALID", "Could not read the inherited launch profile.");
+      }
+    }
+    return { profile, map: map ?? await loadDiskModelMap(this.home, modelMapProfilePath(this.home, profile)) };
   }
 
   #recordStartupFailure(epoch: string, personaId: string, failure: unknown): LarvaError {
     const error = isLarvaError(failure) ? failure : new LarvaError("LARVA_CHILD_START_FAILED", "Could not start the Pi child.");
-    this.#fleet.failures.unshift({ startup_id: epoch, persona_id: personaId, status: "failed",
-      phase: "startup_failed", updated_at: now(), error: toErrorEnvelope(error).error });
+    this.#fleet.failures.unshift({ startup_id: epoch, persona_id: isValidPersonaId(personaId) ? personaId : "", status: "failed",
+      phase: "startup_failed", updated_at: now(), error: { code: error.code, message: sanitizeRpcError(error.message) } });
     this.#fleet.failures.length = Math.min(25, this.#fleet.failures.length);
     return error;
   }
 
   async spawn(input: McpSubagentToolInput, ctx: AdmissionContext, signal = ctx.signal): Promise<McpSubagentToolOutput> {
     // Capture callback scope at ingress, not after asynchronous admission.
-    const epoch = mintRunEpoch(), parentSession = ctx.surface === "pi" ? ctx.sessionKey : undefined;
+    const epoch = randomUUID(), parentSession = ctx.surface === "pi" ? ctx.sessionKey : undefined;
     const fleet = this.#fleet, sessionEpoch = fleet.sessionEpoch;
     const interrupted = Promise.withResolvers<never>();
     interrupted.promise.catch(() => {});
@@ -609,7 +683,7 @@ export class SubagentSupervisor {
       let receipt!: SubagentSendReceipt;
       let completion: Promise<NonNullable<ReturnType<typeof completionOutput>>> | undefined;
       try {
-        await run.rpc!.prompt(`[Parent directive]\n${message}`, delivery, status => {
+        await run.rpc!.prompt(`${directivePrefix}${message}`, delivery, status => {
           // Commit at the RPC acknowledgement, before parsing the next frame in
           // the same stdout chunk (which may already be the next cycle's ask).
           run.inFlight = undefined; inFlight.pause = undefined;
@@ -650,7 +724,7 @@ export class SubagentSupervisor {
       if (s.status !== "running") return;
       if (frame.type === "larva_child_paused" || frame.type === "larva_child_uplink") {
         const { uplink_id, message } = frame;
-        if ((frame.type === "larva_child_uplink" && frame.mode !== "report") || typeof uplink_id !== "string" || !uplink_id || typeof message !== "string" || !message.isWellFormed()
+        if ((frame.type === "larva_child_uplink" && frame.mode !== "report") || typeof uplink_id !== "string" || !uplink_id || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message.isWellFormed()
           || !message.length || [...message].length > 16_000) throw new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", "Invalid child uplink.");
         if (frame.type === "larva_child_paused" && run.inFlight) run.inFlight.pause = () => this.#uplink(run, "ask", uplink_id, message);
         else this.#uplink(run, frame.type === "larva_child_paused" ? "ask" : "report", uplink_id, message);
@@ -689,7 +763,8 @@ export class SubagentSupervisor {
       check();
       const installation = await discoverPiInstallation(this.#env);
       let generation = fleet.generation;
-      let route = resolveModelRoute(spec.model, await this.#map(fleet.profile));
+      let routing = await this.#routing(home);
+      let route = resolveModelRoute(spec.model, routing.map);
       s.model = `${route.provider}/${route.model_id}`;
       this.#notify();
       const basePiAgentDir = this.#opts.piAgentDir === undefined
@@ -708,12 +783,13 @@ export class SubagentSupervisor {
       const rpc = run.rpc = launchChild({ piScript: installation.path,
         extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
         preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)), extensionSources: box.extension_sources,
-        env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: fleet.profile }, home, basePiAgentDir,
-        capsule: box.root, agentDir: box.agent_dir, cwd: s.cwd,
+        env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile }, home, basePiAgentDir,
+        capsule: box.root, capsuleToken: box.spawn_token, agentDir: box.agent_dir, cwd: s.cwd,
         taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking }, progress, telemetry);
       if (rpc.pid === undefined) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
-      await lease.markRunning(rpc.pid);
-      if (manifest) await capsule.writeMetadata(manifest, { capsule_root: box.root, pid: rpc.pid });
+      const child = await captureProcessIdentity(rpc.pid);
+      await lease.markRunning(child ?? rpc.pid);
+      if (manifest) await capsule.writeMetadata(manifest, { capsule_root: box.root, ...(child ?? { pid: rpc.pid }) });
       check();
       if (input.task_id !== undefined) await rpc.resume(id);
       await rpc.configureSteering();
@@ -721,10 +797,20 @@ export class SubagentSupervisor {
         check();
         if (generation !== fleet.generation) {
           generation = fleet.generation;
-          route = resolveModelRoute(spec.model, await this.#map(fleet.profile));
+          routing = await this.#routing(home);
+          route = resolveModelRoute(spec.model, routing.map);
           await rpc.setRoute(route, spec.thinking);
         }
         s.thinking = await rpc.verify(route, spec.thinking, id, spec.id);
+        check();
+        if (generation !== fleet.generation) continue;
+        // The child already exists, so its original environment may name the
+        // old profile. Publish the exact verified generation before prompt.
+        const bytes = JSON.stringify(routing);
+        if (Buffer.byteLength(bytes) > launchProfileBytes) throw new LarvaError("LARVA_MODEL_MAP_INVALID", "Launch profile exceeds the capsule limit.");
+        const path = join(box.root, launchProfileFile), staged = `${path}.tmp`;
+        await writeFile(staged, bytes, { mode: 0o600, flag: "wx" });
+        await rename(staged, path);
         check();
         if (generation === fleet.generation) break;
       }
@@ -746,17 +832,21 @@ export class SubagentSupervisor {
     } finally {
       clearTimers(run);
       const stopping = run.rpc?.stop(!!failure || !!run.abort);
+      let exitConfirmed = false;
       const settleOwnership = async () => {
         try {
-          const rpc = run.rpc;
-          if (box && rpc && stopping && (failure || run.abort)) await terminateDescendants(home, box.root, rpc, stopping);
-          if (stopping && !await stopping && !(rpc?.pid !== undefined && capsule.pidExited(rpc.pid))) throw new Error("Unconfirmed child exit.");
-          if (box && !(await capsule.inspectCapsule(home, box.root, run.rpc?.pid, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
-          // Keep capsule evidence at its canonical path until releasing the lease
-          // commits. A crash after release can leave a GC-recoverable dead capsule.
-          await lease?.release();
-          if (box) await rm(box.root, { recursive: true, force: true }).catch(() => {});
-          if (manifest) await rm(manifest, { force: true }).catch(() => {});
+          if (!exitConfirmed) {
+            const rpc = run.rpc;
+            if (box && rpc && stopping && (failure || run.abort)) await terminateDescendants(home, box.root, rpc, stopping);
+            if (stopping && !await stopping && !rpc?.exited) throw new Error("Unconfirmed child exit.");
+            if (box && !(await capsule.inspectCapsule(home, box.root, rpc?.pid, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
+            exitConfirmed = true;
+          }
+          // Retire the parent link first, and retain capsule evidence until
+          // lease release commits. Resume from the last successful retirement.
+          if (manifest) { await rm(manifest, { force: true }); manifest = undefined; }
+          if (lease) { await lease.release(); lease = undefined; }
+          if (box) { await rm(box.root, { recursive: true, force: true }); box = undefined; }
           if (run.s.cleanup_unconfirmed) run.s.cleanup_unconfirmed = false;
           fleet.active.delete(id);
           return true;
@@ -798,24 +888,28 @@ export class SubagentSupervisor {
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
     run.s.pending_input = null;
+    this.#fleet.publications.add(run.s.run_epoch);
     this.#fleet.outbox.retain(run.s, run.prompt); this.#notify();
   }
   async #publish(run: Run, text: string | undefined) {
-    let output: OutputSnapshot;
+    const fleet = this.#fleet, epoch = run.s.run_epoch;
     try {
-      if (text === undefined) throw new Error();
-      output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text);
-    } catch { output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } }; }
-    this.#fleet.outbox.publish(run.s, output); this.#notify();
-    if (run.parent !== undefined) {
-      await run.cleaned.promise;
-      if (this.#fleet.closing || run.parent === undefined || run.sessionEpoch !== this.#fleet.sessionEpoch) {
-        this.barrier.delivery(run.s.run_epoch, "stale"); return;
+      let output: OutputSnapshot;
+      try {
+        if (text === undefined) throw new Error();
+        output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text);
+      } catch { output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } }; }
+      fleet.outbox.publish(run.s, output); this.#notify();
+      if (run.parent !== undefined) {
+        await run.cleaned.promise;
+        if (fleet.closing || run.parent === undefined || run.sessionEpoch !== fleet.sessionEpoch) {
+          this.barrier.delivery(epoch, "stale"); return;
+        }
+        fleet.callbacks.set(epoch, { key: run.parent, message: { customType: "larva-subagent-result",
+          details: terminalOutput(run.s, output) } });
+        this.#deliver();
       }
-      this.#fleet.callbacks.set(run.s.run_epoch, { key: run.parent, message: { customType: "larva-subagent-result",
-        details: terminalOutput(run.s, output) } });
-      this.#deliver();
-    }
+    } finally { fleet.publications.delete(epoch); this.#notify(); }
   }
   #abort(run: Run, reason: string) {
     if (run.abort) return;
@@ -843,7 +937,7 @@ export class SubagentSupervisor {
     const row = local ?? await this.#fleet.legacy?.source.pinned(taskId, epoch);
     return row && "status" in row ? structuredClone(row) : row ?? { task_id: taskId, run_epoch: epoch, output_state: "evicted" };
   }
-  readRunTextSlice: RunTextSliceReader = async (query: RunTextSliceQuery) => {
+  readRunTextSlice = async (query: RunTextSliceQuery): Promise<RunTextSliceResult & { source_version?: string }> => {
     const unavailable = { state: "unavailable" } as const;
     try {
       const { task_id, run_epoch, source } = query;
@@ -856,15 +950,19 @@ export class SubagentSupervisor {
         if (page.state === "ok") return page;
       }
       if (source === "prompt") {
-        const text = snapshot ? local?.prompt ?? this.#fleet.outbox.prompt(snapshot.run_epoch)
-          : run_epoch === undefined && exists && await this.#leases.diskLockState(task_id) === "unlocked"
-            ? await diskPrompt(this.home, task_id) : undefined;
-        return text === undefined ? unavailable : readRunTextSlice(text, query);
+        if (snapshot) {
+          const text = local?.prompt ?? this.#fleet.outbox.prompt(snapshot.run_epoch);
+          return text === undefined || query.source_version !== undefined ? unavailable : readRunTextSlice(text, query);
+        }
+        if (run_epoch === undefined && exists && await this.#leases.diskLockState(task_id) === "unlocked") {
+          const page = await diskPrompt(this.home, query);
+          if (page && await this.#leases.diskLockState(task_id) === "unlocked") return page;
+        }
       }
       if (source === "output") {
         if (snapshot?.output_state === "inline" && snapshot.result_text !== undefined) return readRunTextSlice(snapshot.result_text, query);
         if (snapshot?.output_state === "artifactized" && snapshot.full_output_artifact) {
-          return await readArtifactSlice(this.home, snapshot.full_output_artifact.path, query);
+          return await readArtifactSlice(this.home, snapshot.full_output_artifact.path, query, snapshot.full_output_artifact);
         }
       }
     } catch { /* Missing or unreadable inputs are not valid empty slices. */ }
@@ -883,6 +981,7 @@ export class SubagentSupervisor {
     };
     const notify = () => {
       if (settled) return;
+      if (deadline !== undefined && deadline <= performance.now()) { finish(); return; }
       if (done()) { finish(); return; }
       try { onProgress?.(); } catch { /* observers do not own the wait */ }
     };
@@ -919,7 +1018,6 @@ export class SubagentSupervisor {
         throw error;
       }
     });
-    if (waitLegacy && legacyIds.length === input.task_ids.length) return waitLegacy(input, signal, onProgress);
     const legacyRows = new Map<string, RunSnapshot>();
     const updateLegacy = (rows: RunSnapshot[]) => { for (const row of rows) legacyRows.set(row.task_id, row); };
     const mixed = waitLegacy && legacyIds.length ? waitLegacy : undefined;
@@ -947,8 +1045,8 @@ export class SubagentSupervisor {
     const runs = captured ?? structuredClone(bound());
     const ready = mode === "all" ? runs.every(matches) : runs.some(matches);
     const paused = runs.some(s => s.status === "awaiting_input");
-    const result = { runs, ready, timed_out: !ready && !paused, ...(paused && { awaiting_input: true }) };
-    return surface === "pi" ? result : { ...result, terminal_outputs: Object.fromEntries(runs.filter(s => isTerminal(s.status)).map(s => [s.task_id, terminalOutput(s)])) } satisfies McpSubagentWaitOutput;
+    const result = { runs, ready, timed_out: !captured, ...(paused && { awaiting_input: true }) };
+    return surface === "pi" ? result : mcpWaitOutput(result);
   }
   async cancel(input: SubagentCancelToolInput): Promise<SubagentCancelOutput> {
     keys(input, ["task_ids", "reason", "expected_run_epochs"]); this.#ids(input.task_ids);
@@ -978,7 +1076,7 @@ export class SubagentSupervisor {
       }
       if (!run || (epoch !== undefined && epoch !== s.run_epoch)) return { task_id, outcome: "already_terminal" as const };
       const terminal = isTerminal(s.status);
-      this.#abort(run, input.reason.trim());
+      if (!terminal) this.#abort(run, input.reason.trim());
       return { task_id, outcome: !await (run.reconcile?.() ?? run.cleaned.promise) ? "cleanup_unconfirmed" as const : terminal ? "already_terminal" as const : "cancelled" as const };
     }));
     return { results, isError: results.some(r => r.outcome === "cleanup_unconfirmed") };
@@ -1032,12 +1130,12 @@ export class SubagentSupervisor {
     return [...[...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch })),
       ...(this.#fleet.legacy?.source.captureFleet() ?? [])];
   }
-  async commitProfile(profile: string, fleet = this.captureFleet()): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
+  async commitProfile(profile: string, fleet = this.captureFleet(), map?: ModelMapDoc): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
     if (profile !== "default" && !isValidProfileName(profile)) bad("Invalid profile name.");
-    this.#fleet.profile = profile; ++this.#fleet.generation;
+    this.#fleet.profile = profile; this.#fleet.map = map && structuredClone(map); ++this.#fleet.generation;
     const legacy = this.#fleet.legacy?.source;
     const priorEpochs = new Set(legacy?.captureFleet().map(run => run.run_epoch));
-    const previous = legacy?.commitProfile(profile, fleet.filter(run => priorEpochs.has(run.run_epoch)));
+    const previous = legacy?.commitProfile(profile, fleet.filter(run => priorEpochs.has(run.run_epoch)), this.#fleet.map);
     return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
       if (previous && priorEpochs.has(run_epoch)) return (await previous).find(run => run.run_epoch === run_epoch)!;
       const run = this.#fleet.active.get(task_id);

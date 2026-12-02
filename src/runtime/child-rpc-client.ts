@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ALL_LARVA_ERROR_CODES, isLarvaError, LarvaError } from "../core/errors.ts";
 import { BASE_PI_AGENT_DIR_ENV } from "../core/paths.ts";
-import { isRecord } from "../core/predicates.ts";
+import { clipCodePoints, isRecord } from "../core/predicates.ts";
 import { isCredentialKey, redactCredentials } from "../core/redact.ts";
 import type { ResolvedModelRoute, SubagentDeliveryMode, ThinkingLevel } from "../core/types.ts";
 
@@ -16,14 +16,14 @@ const STDERR_LIMIT = 8192;
 
 export function sanitizeRpcError(raw: string): string {
   const clean = redactCredentials(raw.replace(/\s+/g, " ").trim());
-  return Array.from(clean.slice(0, 600)).slice(0, 300).join("");
+  return clipCodePoints(clean, 300);
 }
 
 export function previewToolArgs(args: unknown): string | undefined {
   try {
     const serialized = JSON.stringify(args, (key, value: unknown) => isCredentialKey(key) ? "[REDACTED]"
       : typeof value === "string" ? redactCredentials(value) : value);
-    return serialized === undefined ? undefined : Array.from(serialized.slice(0, 320)).slice(0, 160).join("");
+    return serialized === undefined ? undefined : clipCodePoints(serialized, 160);
   } catch { return undefined; }
 }
 
@@ -44,17 +44,17 @@ export function fitsPrompt(message: string): boolean {
 export type ChildLaunch = {
   piScript: string; extension: string; preload: string; extensionSources: readonly string[];
   env: NodeJS.ProcessEnv; home: string; basePiAgentDir: string; capsule: string; agentDir: string; cwd: string; taskId: string;
-  depth: number; ancestors: readonly string[]; persona: string; route: ResolvedModelRoute; thinking: ThinkingLevel;
+  capsuleToken: string; depth: number; ancestors: readonly string[]; persona: string; route: ResolvedModelRoute; thinking: ThinkingLevel;
 };
 
 /** Synchronous spawn: caller must already have published lease state 'spawning'. */
 export function launchChild(options: ChildLaunch, progress: () => void, telemetry: (frame: Frame) => void): ChildRpcClient {
-  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
+  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, capsuleToken, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
   const child = spawn(process.execPath, [piScript, "--mode", "rpc", "--no-extensions", "-e", extension,
     ...extensionSources.flatMap(source => ["-e", source]), "--larva-persona", persona, "--larva-mode", "manual",
-    "--model", `${route.provider}/${route.model_id}`, "--thinking", thinking, "--session-dir", dirname(taskId), "--session", taskId], {
+    "--provider", route.provider, "--model", route.model_id, "--thinking", thinking, "--session-dir", dirname(taskId), "--session", taskId], {
     cwd, stdio: "pipe", env: { ...env, NODE_OPTIONS: [`--import=${pathToFileURL(preload).href}`, env.NODE_OPTIONS].filter(Boolean).join(" "),
-      LARVA_HOME: home, LARVA_PI_LAUNCHED: "1", LARVA_PI_INITIAL_PERSONA_ID: persona, LARVA_PI_CAPSULE_ROOT: capsule,
+      LARVA_HOME: home, LARVA_PI_LAUNCHED: "1", LARVA_PI_INITIAL_PERSONA_ID: persona, LARVA_PI_CAPSULE_ROOT: capsule, LARVA_PI_CAPSULE_TOKEN: capsuleToken,
       [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir, PI_CODING_AGENT_DIR: agentDir,
       LARVA_PI_SUBAGENT_DEPTH: String(depth), LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors) },
   });
@@ -71,8 +71,10 @@ export class ChildRpcClient {
   #shutdown?: Promise<boolean>;
   #sequence = 0;
   #promptSent = false;
+  #settlement: "open" | "parked" | "closed" = "open";
   #ready = false;
   get pid() { return this.#child.pid; }
+  get exited() { return this.#child.exitCode !== null || this.#child.signalCode !== null; }
   get settled() { return this.#terminal.promise; }
 
   constructor(child: ChildProcessWithoutNullStreams, progress: () => void, telemetry: (frame: Frame) => void) {
@@ -116,6 +118,12 @@ export class ChildRpcClient {
     this.#requests.clear();
   }
 
+  #releaseSettlement() {
+    if (this.#settlement !== "parked" || [...this.#requests.values()].some(request => request.accepted)) return;
+    this.#settlement = "closed";
+    this.#terminal.resolve();
+  }
+
   async #read(progress: () => void, telemetry: (frame: Frame) => void) {
     const buffer = Buffer.allocUnsafe(MAX_RECORD);
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -156,29 +164,40 @@ export class ChildRpcClient {
           if (frame.success && frame.data != null && !isRecord(frame.data)) throw protocol("Invalid response data.");
           this.#requests.delete(frame.id);
           if (!frame.success) {
-            const detail = typeof frame.error === "string" ? sanitizeRpcError(frame.error) : "";
-            request.reject(request.type === "prompt" && /while compaction is in progress/i.test(detail)
-              ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.")
+            const raw = typeof frame.error === "string" ? frame.error : "";
+            const compacting = request.type === "prompt" && /while\s+compaction\s+is\s+in\s+progress/i.test(raw);
+            const detail = sanitizeRpcError(raw);
+            request.reject(compacting ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.")
               : protocol(detail ? `Child rejected ${request.type}: ${detail}` : `Child rejected ${request.type}.`));
           } else {
             const data = isRecord(frame.data) ? frame.data : {};
             if (request.type === "prompt" && data.disposition !== "handled") this.#promptSent = true;
+            if (data.disposition === "started" && request.accepted) {
+              this.#settlement = "open";
+              assistantEnd = undefined;
+            }
             if (data.disposition === "started" || data.disposition === "queued") request.accepted?.(data.disposition);
             if (request.chunks && data.chunked === true && request.chunks.length) request.resolve({ text: request.chunks.join("") });
             else if (request.chunks && (data.chunked === true || request.chunks.length)) request.reject(protocol("Incomplete assistant text response."));
             else request.resolve(data);
           }
+          this.#releaseSettlement();
           continue;
         }
-        if (!this.#promptSent || this.#error) continue; // Session-switch events cannot settle a new prompt.
+        if (!this.#promptSent || this.#error || this.#settlement === "closed") continue; // Session-switch events cannot settle a new prompt.
         telemetry(frame);
         if (frame.type === "agent_settled") {
           if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
-          if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#terminal.reject(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
+          if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
           else if (assistantEnd?.stopReason === "error") {
             const detail = assistantEnd.errorMessage;
-            this.#terminal.reject(new LarvaError("LARVA_CHILD_RUNTIME_FAILED", detail ? `Child assistant turn failed: ${detail}` : "Child assistant turn failed."));
-          } else this.#terminal.resolve();
+            this.#fail(new LarvaError("LARVA_CHILD_RUNTIME_FAILED", detail ? `Child assistant turn failed: ${detail}` : "Child assistant turn failed."));
+          } else {
+            // A directive already on the wire may have started the next cycle.
+            // Its ACK, not the previous clean settlement, owns that decision.
+            this.#settlement = "parked";
+            this.#releaseSettlement();
+          }
         } else if (frame.type === "agent_start") assistantEnd = undefined;
         else if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") captureAssistantEnd(frame.message);
         else if (frame.type === "agent_end") {
@@ -198,6 +217,7 @@ export class ChildRpcClient {
 
   async #command(type: string, fields: Frame = {}, timeoutMs = 30_000, accepted?: (status: "queued" | "started") => void): Promise<Frame> {
     if (this.#error) throw this.#error;
+    if (accepted && this.#settlement === "closed") throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     if (timeoutMs <= 0) throw protocol(`Child ${type} timed out.`);
     const id = String(++this.#sequence);
     const response = Promise.withResolvers<Frame>();
@@ -208,7 +228,7 @@ export class ChildRpcClient {
     try {
       this.#child.stdin.write(`${line}\n`);
       return await response.promise;
-    } finally { clearTimeout(timer); this.#requests.delete(id); }
+    } finally { clearTimeout(timer); this.#requests.delete(id); this.#releaseSettlement(); }
   }
 
   async resume(taskId: string) {
@@ -265,7 +285,7 @@ export class ChildRpcClient {
     if (abort && child.stdin.writable) child.stdin.write('{"type":"abort"}\n');
     child.stdin.end();
     const exited = async () => {
-      if (child.exitCode !== null || child.signalCode !== null) return true;
+      if (this.exited) return true;
       let timer: NodeJS.Timeout | undefined;
       try { return await Promise.race([this.#exit.promise.then(() => true), new Promise<boolean>(r => { timer = setTimeout(() => r(false), GRACE_MS); })]); }
       finally { clearTimeout(timer); }

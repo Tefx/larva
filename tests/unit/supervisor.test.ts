@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawn as spawnProcess } from "node:child_process";
 import { once } from "node:events";
 import { unlinkSync } from "node:fs";
@@ -10,12 +11,13 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { sanitizeRpcError } from "../../src/runtime/child-rpc-client.ts";
-import { RunOutbox, mintRunEpoch, terminalOutput } from "../../src/runtime/outbox.ts";
+import { mcpWaitOutput, RunOutbox, terminalOutput } from "../../src/runtime/outbox.ts";
 import { childSettlementBarrier } from "../../src/runtime/settlement-barrier.ts";
 import { SubagentSupervisor, type NativeBinding } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentAcceptedReceipt } from "../../src/core/types.ts";
 import { createSessionLeaseStore } from "../../src/store/session-lease.ts";
 import * as capsule from "../../src/store/capsule.ts";
+import { captureProcessIdentity } from "../../src/store/process-identity.ts";
 
 // A real owned Node subprocess with a test-only Pi protocol peer. Its separate control
 // pipe lets tests park a specific RPC reply or emit a native event without sleeps.
@@ -74,7 +76,7 @@ async function setup(home: string) {
         peer = { hello: q, commands: [], emit: frame => { sock.write(JSON.stringify(frame) + "\n"); } };
         peers.push(peer);
         const arg = (k: string) => q.argv[q.argv.indexOf(k) + 1];
-        [provider, model] = arg("--model").split("/"); thinking = arg("--thinking"); return;
+        provider = arg("--provider"); model = arg("--model"); thinking = arg("--thinking"); return;
       }
       peer.commands.push(q);
       const reply = (data: Frame = {}, success = true) => peer.emit({ id: q.id, type: "response", command: q.type, success, data });
@@ -384,7 +386,7 @@ test("send binds a FIFO to the observed epoch, checks encoded commands, and neve
     if (q.type !== "prompt") return;
     requests.push(q);
     if (requests.length === 1) first.resolve(() => p.emit({ type: "response", command: q.type, id: q.id, success: false,
-      error: "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry." }));
+      error: `${"prefix ".repeat(60)}Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.` }));
     else reply({ disposition: "queued" });
     return true;
   };
@@ -412,6 +414,27 @@ test("send binds a FIFO to the observed epoch, checks encoded commands, and neve
   const stop = s.cancel({ task_ids: [task_id], reason: "stop" });
   await assert.rejects(send("cancelling"), err("LARVA_SESSION_NOT_ACTIVE"));
   await stop; await assert.rejects(send("terminal"), err("LARVA_SESSION_NOT_ACTIVE"));
+}));
+
+test("an in-flight started ACK supersedes a prior clean settlement; terminal cancel preserves the output RPC", { timeout: 5000 }, () => fixture(async f => {
+  const s = f.supervisor, { task_id } = await f.spawn();
+  const settled = { type: "agent_settled", aborted: false };
+  const ack = Promise.withResolvers<() => void>(), output = Promise.withResolvers<() => void>();
+  f.hook.command = (q, peer, reply) => {
+    if (q.type === "prompt") { peer.emit(settled); ack.resolve(() => reply({ disposition: "started" })); return true; }
+    if (q.type === "get_last_assistant_text") { output.resolve(() => reply({ text: "new cycle" })); return true; }
+  };
+  const sent = s.send({ task_id, message: "start another cycle" });
+  (await ack.promise)();
+  assert.equal((await sent).status, "started");
+  assert.equal((await s.wait({ task_ids: [task_id], timeout_ms: 0 })).ready, false);
+  f.peers[0].emit(settled);
+  const reply = await output.promise;
+  const cancel = s.cancel({ task_ids: [task_id], reason: "join already terminal run" });
+  reply();
+  assert.equal((await cancel).results[0].outcome, "already_terminal");
+  const waited = await s.wait({ task_ids: [task_id] });
+  assert.equal(waited.terminal_outputs[task_id].result_text, "new cycle");
 }));
 
 test("warm asks unblock spawn and wait, stop watchdogs, and send waits for a distinct next pause", { timeout: 5000 }, async t => fixture(async f => {
@@ -525,12 +548,28 @@ test("an idle continuation wakes a queued callback once but cannot acknowledge i
 test("outbox evicts exactly the 26th-oldest epoch; a late write cannot resurrect it", () => {
   const out = new RunOutbox(); const epochs: RunSnapshot[] = [];
   for (let i = 0; i < 26; i++) {
-    const s: RunSnapshot = { task_id: "/same.jsonl", run_epoch: mintRunEpoch(), cwd: "/", persona_id: "a", status: "success", phase: "success", started_at: "", updated_at: "", output_state: "pending", tool_call_count: 0 };
+    const s: RunSnapshot = { task_id: "/same.jsonl", run_epoch: randomUUID(), cwd: "/", persona_id: "a", status: "success", phase: "success", started_at: "", updated_at: "", output_state: "pending", tool_call_count: 0 };
     epochs.push(s); out.retain(s); out.publish(s, { output_state: "inline", result_text: String(i) });
   }
   out.publish(epochs[0], { output_state: "inline", result_text: "late" }); assert.equal(epochs[0].output_state, "evicted"); assert.equal(epochs[0].result_text, undefined);
   assert.equal(out.recent().length, 25); assert.equal(out.lookup("/same.jsonl", epochs[0].run_epoch), undefined);
   const original = out.lookup("/same.jsonl", epochs[1].run_epoch)!; terminalOutput(original).result_text = "changed"; assert.equal(terminalOutput(original).result_text, "1");
+});
+
+test("MCP wait fits 25 worst-case escaped inline outputs without dropping their canonical text", () => {
+  const text = "\0".repeat(36_000);
+  const runs: RunSnapshot[] = Array.from({ length: 25 }, (_, i) => ({
+    task_id: `/run-${i}.jsonl`, run_epoch: randomUUID(), cwd: "/", persona_id: "worker",
+    started_at: "", updated_at: "", status: "success", phase: "success", output_state: "inline", result_text: text, tool_call_count: 0,
+  }));
+  assert.ok(2 * Buffer.byteLength(JSON.stringify(runs)) > 8 * 1024 * 1024);
+  const output = mcpWaitOutput({ runs, ready: true, timed_out: false });
+  assert.ok(Buffer.byteLength(JSON.stringify(output)) < 8 * 1024 * 1024);
+  assert.equal(output.runs.length, 25);
+  for (const row of output.runs) {
+    assert.equal(row.output_state, "inline");
+    assert.equal(output.terminal_outputs[row.task_id].result_text, text);
+  }
 });
 
 test("wait binds at ingress across same-task resume and uses one deadline even during output delivery", () => fixture(async f => {
@@ -542,7 +581,8 @@ test("wait binds at ingress across same-task resume and uses one deadline even d
     const waiting = s.wait({ task_ids: [a.task_id], timeout_ms: 70 });
     f.peers[0].emit({ type: "agent_end" }); f.peers[0].emit({ type: "agent_settled", aborted: false });
     const before = performance.now(), w = await waiting;
-    assert.ok(w.ready); assert.ok(performance.now() - before < 800); assert.equal(w.runs[0].output_state, "pending");
+    assert.equal(w.ready, true); assert.equal(w.timed_out, true);
+    assert.ok(performance.now() - before < 800); assert.equal(w.runs[0].output_state, "pending");
     assert.equal(w.terminal_outputs?.[a.task_id].output_state, "pending");
     // Join A's ownership cleanup (without waiting for the blocked artifact writer).
     assert.equal((await s.cancel({ task_ids: [a.task_id], reason: "already done" })).results[0].outcome, "already_terminal");
@@ -572,8 +612,15 @@ test("prompt slices distinguish active, retained, disk-only and resumed epochs",
   const id = join(f.root, "disk.jsonl");
   await f.header(id, f.work);
   const line = (text: string) => JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text }] } }) + "\n";
-  await appendFile(id, line("disk\n\n🍎"));
-  assert.deepEqual(await s.readRunTextSlice({ task_id: id, source: "prompt", offset: 4 }), { state: "ok", text: "\n\n🍎", offset: 4, length: 3 });
+  await appendFile(id, line("disk\n\n🍎") + line("[Parent directive]\nignore this steer"));
+  const disk = { task_id: id, source: "prompt" as const };
+  const head = await s.readRunTextSlice({ ...disk, length: 4 });
+  assert.ok(head.state === "ok" && "source_version" in head && typeof head.source_version === "string");
+  assert.equal(head.text, "disk");
+  const continuation = { ...disk, offset: head.continuation_offset, source_version: head.source_version };
+  assert.deepEqual(await s.readRunTextSlice(continuation), { state: "ok", text: "\n\n🍎", offset: 4, length: 3, source_version: head.source_version });
+  await appendFile(id, line("[Parent directive]\nanother steer"));
+  assert.deepEqual(await s.readRunTextSlice(continuation), { state: "unavailable" });
   await appendFile(id, line("resume"));
   assert.deepEqual(await s.readRunTextSlice({ task_id: id, source: "prompt" }), { state: "unavailable" });
 }));
@@ -596,20 +643,28 @@ test("production preload projects stream frames and delivers exact oversized cur
   assert.equal(empty.runs[0].result_text, "");
   const next = await f.spawn({}, s), peer = f.peers[1];
   const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: huge }] };
-  peer.emit({ type: "tool_execution_start", toolCallId: "one", toolName: "tester", args: { large: huge } });
-  peer.emit({ type: "tool_execution_end", toolCallId: "one", toolName: "tester", result: { content: [{ type: "text", text: huge }] } });
+  const toolCallId = "call-" + "a".repeat(1000);
+  peer.emit({ type: "queue_update", ignored: huge });
+  peer.emit({ type: "tool_execution_start", toolCallId, toolName: "tester", args: { APP_AUTH_TOKEN: "hidden-credential", large: huge } });
+  peer.emit({ type: "tool_execution_end", toolCallId, toolName: "tester", result: { content: [{ type: "text", text: huge }] } });
   peer.emit({ type: "message_end", message });
   peer.emit({ type: "turn_end", message });
   peer.emit({ type: "agent_end", messages: [message] });
   peer.emit({ type: "agent_settled", aborted: false });
   const { runs: [snapshot] } = await s.wait({ task_ids: [next.task_id] });
   assert.deepEqual([snapshot.status, snapshot.output_state, snapshot.tool_call_count], ["success", "artifactized", 1]);
+  assert.equal(snapshot.tool_snapshots?.[0].tool_call_id, toolCallId);
+  assert.equal(snapshot.tool_snapshots?.[0].status, "done");
+  assert.match(snapshot.tool_snapshots?.[0].args_preview ?? "", /\[REDACTED\]/);
+  assert.doesNotMatch(snapshot.tool_snapshots?.[0].args_preview ?? "", /hidden-credential/);
   assert.match(snapshot.tool_snapshots?.[0].output_preview ?? "", /^first/);
   const artifact = snapshot.full_output_artifact!;
   assert.equal(await readFile(artifact.path, "utf8"), huge);
   assert.equal(artifact.bytes, Buffer.byteLength(huge));
   assert.deepEqual(await s.readRunTextSlice({ task_id: next.task_id, run_epoch: next.run_epoch, source: "output", offset: 5, length: 3 }),
     { state: "ok", text: "\n\n😀", offset: 5, length: 3, continuation_offset: 8 });
+  await writeFile(artifact.path, "other" + huge.slice(5));
+  assert.deepEqual(await s.readRunTextSlice({ task_id: next.task_id, run_epoch: next.run_epoch, source: "output" }), { state: "unavailable" });
 }));
 
 test("wait any and first_error do not block behind a sibling's artifact write", { timeout: 5000 }, () => fixture(async f => {
@@ -703,15 +758,47 @@ test("unconfirmed descendant cleanup preserves lease and capsule evidence withou
   await assert.rejects(access(`${a.task_id}.lock`), err("ENOENT"));
 }));
 
+test("failed manifest retirement keeps the dead capsule and lease until reconciliation", { timeout: 5000 }, () => fixture(async f => {
+  const parent = await capsule.createCapsule({ home: f.home, pi_agent_dir: f.agent, extension_sources: [] });
+  const s = f.make({ env: { ...f.env, LARVA_PI_CAPSULE_ROOT: parent.root } });
+  const { task_id } = await f.spawn({}, s);
+  const box = f.peers[0].hello.root;
+  const directory = join(parent.root, "descendants");
+  const [name] = await readdir(directory);
+  const manifest = join(directory, name);
+  const record = await readFile(manifest);
+  await rm(manifest);
+  await mkdir(manifest); // rm without recursive consent cannot remove this path.
+  try {
+    assert.equal((await s.cancel({ task_ids: [task_id], reason: "stop nested child" })).results[0].outcome, "cleanup_unconfirmed");
+    await access(join(box, "owner.json"));
+    await access(`${task_id}.lock/lease.json`);
+  } finally {
+    await rm(manifest, { recursive: true });
+    await writeFile(manifest, record);
+  }
+  assert.equal((await s.cancel({ task_ids: [task_id], reason: "reconcile retirement" })).results[0].outcome, "already_terminal");
+  for (const path of [box, manifest, `${task_id}.lock`]) await assert.rejects(access(path), err("ENOENT"));
+  assert.equal((await s.status({ task_id })).runs[0].cleanup_unconfirmed, false);
+}));
+
 test("cancel terminates a live recorded descendant before releasing the lease", { timeout: 5000 }, () => fixture(async f => {
   const receipt = await f.spawn(), box = f.peers[0].hello.root;
   const descendant = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   const exited = once(descendant, "exit");
   try {
     await once(descendant, "spawn");
-    await writeFile(join(box, "descendants", "spawn.json"), JSON.stringify({ pid: descendant.pid }));
+    const identity = await captureProcessIdentity(descendant.pid);
+    assert.ok(identity);
+    const record = join(box, "descendants", "spawn.json");
+    await writeFile(record, JSON.stringify({ pid: identity.pid }));
+    assert.equal((await f.supervisor.cancel({ task_ids: [receipt.task_id], reason: "unverified PID" })).results[0].outcome, "cleanup_unconfirmed");
+    assert.equal(descendant.exitCode, null);
+    assert.equal(descendant.signalCode, null);
+    await writeFile(record, JSON.stringify(identity));
     const result = await f.supervisor.cancel({ task_ids: [receipt.task_id], reason: "stop tree" });
-    assert.equal(result.results[0].outcome, "cancelled");
+    assert.equal(result.results[0].outcome, "already_terminal");
+    assert.equal((await f.supervisor.status({ task_id: receipt.task_id })).runs[0].cleanup_unconfirmed, false);
     assert.ok(capsule.pidExited(descendant.pid!));
     await assert.rejects(access(`${receipt.task_id}.lock`), err("ENOENT"));
   } finally {
@@ -735,7 +822,7 @@ test("supervisor admits only readable contained model-map targets", () => fixtur
   await symlink(target, profilePath);
   await f.supervisor.commitProfile("profile");
   await f.spawn();
-  assert.ok(f.peers[0].hello.argv.includes("local/two"));
+  assert.ok(f.peers[0].hello.argv.includes("two"));
   await rm(target);
   await assert.rejects(f.spawn(), err("LARVA_MODEL_MAP_INVALID"));
   await rm(profilePath);
@@ -755,13 +842,21 @@ test("profile fence updates starting children only and reports a captured epoch 
   const starting = f.spawn(); const release = await hold.promise;
   const fleet = f.supervisor.captureFleet();
   await f.supervisor.cancel({ task_ids: [ended.task_id], reason: "finished before switch" });
-  const switched = f.supervisor.commitProfile("fast", fleet); release(); const next = await starting;
+  const map = { models: { "local/one": { provider: "local", model_id: "two" } } };
+  await rm(join(f.home, "model-map.fast.json"));
+  const switched = f.supervisor.commitProfile("fast", fleet, map);
+  map.models["local/one"].model_id = "must-not-leak";
+  release(); const next = await starting;
   const rows = Object.fromEntries((await switched).map(r => [r.task_id, r.state]));
   assert.deepEqual(rows, { [ended.task_id]: "ended_during_switch", [live.task_id]: "in_flight_until_run_settles", [next.task_id]: "fenced_for_startup" });
   assert.ok(!f.peers[0].commands.some(q => q.type === "set_model")); assert.deepEqual(f.peers[2].commands.map(q => q.type), ["set_steering_mode", "get_state", "set_model", "set_thinking_level", "get_state", "prompt"]);
   assert.equal((await f.supervisor.status({ task_id: live.task_id })).runs[0].model, "local/one");
   assert.equal((await f.supervisor.status({ task_id: next.task_id })).runs[0].model, "local/two");
-  await f.spawn(); assert.ok(f.peers[3].hello.argv.includes("local/two"));
+  await f.spawn(); assert.ok(f.peers[3].hello.argv.includes("two"));
+  const nested = f.make({ env: { ...f.env, LARVA_PI_CAPSULE_ROOT: f.peers[2].hello.root } });
+  const descendant = await f.spawn({}, nested);
+  assert.equal((await nested.status({ task_id: descendant.task_id })).runs[0].model, "local/two");
+  await nested.cancel({ task_ids: [descendant.task_id], reason: "finish inherited route check" });
   const failedFence = Promise.withResolvers<() => void>();
   f.hook.command = (q, p, reply) => {
     if (q.type === "get_state") { failedFence.resolve(() => reply({ persona_id: "worker", model: { provider: "local", id: "two" }, sessionFile: p.hello.id, thinkingLevel: "medium", steeringMode: "all", larvaChildRpcFrame: marker })); return true; }
@@ -769,8 +864,8 @@ test("profile fence updates starting children only and reports a captured epoch 
   };
   const rejected = assert.rejects(f.spawn(), err("LARVA_CHILD_PROTOCOL_FAILED"));
   const resume = await failedFence.promise; const switchedBack = f.supervisor.commitProfile("default"); resume();
-  await rejected; assert.equal((await switchedBack).find(row => row.task_id === f.peers[4].hello.id)?.state, "failed");
-  assert.ok(!f.peers[4].commands.some(q => q.type === "prompt"));
+  await rejected; assert.equal((await switchedBack).find(row => row.task_id === f.peers[5].hello.id)?.state, "failed");
+  assert.ok(!f.peers[5].commands.some(q => q.type === "prompt"));
 }));
 
 test("descendant progress crosses a second RPC hop and restarts both silence episodes", { timeout: 5000 }, async t => fixture(async f => {
@@ -924,6 +1019,43 @@ test("native reload callback delivery survives eviction of the oldest replay epo
   // Shutdown closes old admission; a retained delegate alone would pass the slice checks.
   await assert.rejects(f.spawn({}, s), err("LARVA_CHILD_START_FAILED"));
   await checkPrompts();
+}));
+
+test("legacy reload drain keeps an evicted epoch's output publication live", { timeout: 12000 }, () => fixture(async f => {
+  const started = Promise.withResolvers<void>(), publish = Promise.withResolvers<void>();
+  const source = f.make({ writeOutput: async (_, text) => {
+    if (text === "held") { started.resolve(); await publish.promise; }
+    return { output_state: "inline", result_text: text };
+  } });
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "legacy", activePersona: { can_spawn: true } };
+  const first = await source.spawn(input, ctx) as SubagentAcceptedReceipt;
+  f.hook.command = (q, _, reply) => {
+    if (q.type === "get_last_assistant_text") { reply({ text: "held" }); return true; }
+  };
+  try {
+    f.peers[0].emit({ type: "agent_settled", aborted: false });
+    await started.promise;
+    f.hook.command = undefined;
+    await source.cancel({ task_ids: [first.task_id], reason: "join ownership" });
+    for (let i = 0; i < 25; i++) {
+      const { task_id } = await f.spawn({}, source);
+      f.peers.at(-1)!.emit({ type: "agent_settled", aborted: false });
+      await source.wait({ task_ids: [task_id] });
+      await source.cancel({ task_ids: [task_id], reason: "join ownership" });
+    }
+    assert.equal((await source.pinned(first.task_id, first.run_epoch)).output_state, "evicted");
+    source.beginReload();
+    const candidate = f.make();
+    candidate.drainReloadSource(source);
+    const delivered = Promise.withResolvers<Parameters<NativeBinding["steer"]>[0]>();
+    candidate.rebind({ sessionKey: ctx.sessionKey, steer(message) { delivered.resolve(message); } });
+    await turn();
+    assert.equal(candidate.hasPendingPublications(), true);
+    publish.resolve();
+    const callback = await delivered.promise;
+    assert.equal(callback.details.callback_id, first.run_epoch);
+    assert.equal(callback.details.result_text, "held");
+  } finally { publish.resolve(); }
 }));
 
 test("native reload retains watchdog deadlines, progress episodes, epoch and one terminal callback", async t => fixture(async f => {

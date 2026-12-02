@@ -1,7 +1,4 @@
-import { randomUUID } from "node:crypto";
-import type { OutputSnapshot, RunSnapshot, SubagentAwaitingInputReceipt, SubagentTerminalOutput, SubagentTerminalStatus, SubagentWaitCondition } from "../core/types.ts";
-
-export const mintRunEpoch = () => randomUUID();
+import type { McpSubagentWaitOutput, OutputSnapshot, RunSnapshot, SubagentAwaitingInputReceipt, SubagentTerminalOutput, SubagentTerminalStatus, SubagentWaitCondition, SubagentWaitOutput } from "../core/types.ts";
 
 export function isTerminal(status: unknown): status is SubagentTerminalStatus {
   return status === "success" || status === "failed" || status === "cancelled";
@@ -39,6 +36,24 @@ export class RunOutbox {
     const s = this.#completed.get(epoch)?.snapshot;
     return s?.task_id === taskId ? s : undefined;
   }
+}
+
+export function mcpWaitOutput(snapshot: SubagentWaitOutput): McpSubagentWaitOutput {
+  const result = { ...snapshot, terminal_outputs: Object.fromEntries(snapshot.runs.filter(s => isTerminal(s.status)).map(s => [s.task_id, terminalOutput(s)])) };
+  // Leave space for the MCP envelope. Preserve exact output in the canonical
+  // terminal_outputs table and discard only optional display telemetry/copies.
+  const fits = () => Buffer.byteLength(JSON.stringify(result)) <= 8 * 1024 * 1024 - 4096;
+  if (!fits()) {
+    for (const run of result.runs) {
+      delete run.tool_snapshots;
+      delete run.active_tool;
+      delete run.interactions;
+      delete run.live_assistant_preview;
+      delete run.model;
+    }
+    if (!fits()) for (const run of result.runs) delete run.result_text;
+  }
+  return result;
 }
 
 export function completionOutput(s: RunSnapshot, previousPause?: string): SubagentAwaitingInputReceipt | SubagentTerminalOutput | undefined {

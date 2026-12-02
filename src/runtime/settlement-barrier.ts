@@ -3,6 +3,8 @@ import { isRecord } from "../core/predicates.ts";
 export type CallbackKind = "larva-subagent-result" | "larva-subagent-alert" | "larva-subagent-uplink";
 export type CallbackDelivery = "pending" | "delivered" | "failed" | "suppressed" | "stale";
 export const PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
+// Internal to in-process bridge composition; never added to the JSON wire.
+export const abnormalSettlement = Symbol.for("pi-larva.abnormal-settlement.v1");
 type Frame = Record<string, unknown>;
 export type FrameBridge = {
   configure(transform: (frame: Frame) => readonly Frame[]): void;
@@ -133,10 +135,10 @@ export function childSettlementBarrier() {
           return [{ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message: "Could not correlate a child callback delivery error." } }];
         }
         if (frame.type !== "agent_settled") return [frame];
-        if (frame.aborted === true || lastAssistantStopReason === "error") {
+        if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
           pending.clear();
           clearTurnState();
-          return [frame];
+          return [Object.defineProperty({ ...frame }, abnormalSettlement, { value: true })];
         }
         if (!pendingAsk && !pending.size) { parked = undefined; return [frame]; }
         // Only serialized events may supersede an ask: Pi's live branch can

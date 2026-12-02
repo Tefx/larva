@@ -29,7 +29,10 @@ function fixture(root: string, capsule = join(root, "larva", "state", "capsules"
   const home = join(root, "larva");
   const agent = join(capsule, "agent");
   mkdirSync(agent, { recursive: true });
+  const owner = join(capsule, "owner.json");
+  if (!existsSync(owner)) writeFileSync(owner, JSON.stringify({ owner_pid: process.pid, state: "spawning", spawn_token: "ab".repeat(16) }));
   const env = {
+    LARVA_PI_CAPSULE_TOKEN: JSON.parse(readFileSync(owner, "utf8")).spawn_token,
     HOME: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: root, XDG_CACHE_HOME: root,
     PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", LARVA_HOME: home, LARVA_PI_CAPSULE_ROOT: capsule, LARVA_PI_LAUNCHED: "1",
   };
@@ -79,9 +82,11 @@ test("standalone preload caps complete and fragmented UTF-8 frames, signaling lo
       protocolError, { type: "last" },
     ]);
     const file = join(capsule, "child_self.json");
-    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { pid: child.pid });
+    const identity = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(identity.pid, child.pid);
+    assert.match(identity.start_token, /^(darwin|linux):/);
     assert.equal(statSync(file).mode & 0o777, 0o600);
-    assert.deepEqual(readdirSync(capsule).sort(), ["agent", "child_self.json"]);
+    assert.deepEqual(readdirSync(capsule).sort(), ["agent", "child_self.json", "owner.json"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -135,12 +140,23 @@ test("standalone preload publishes its PID and advertises get_state capability i
     const { root: capsule } = await createCapsule({
       home: join(root, "larva"), pi_agent_dir: join(root, "pi"), extension_sources: [],
     });
-    const { run } = fixture(root, capsule);
+    const { run, env, args } = fixture(root, capsule);
     const response = { type: "response", command: "get_state", id: "state", success: true, data: {} };
-    const child = run(`process.stdout.write(${JSON.stringify(JSON.stringify(response) + "\n")});`);
-    assert.ifError(child.error);
+    const entry = join(root, "entry.mjs");
+    writeFileSync(entry, `process.stdout.write(${JSON.stringify(JSON.stringify(response) + "\n")});`);
+    const wrapper = `import { spawnSync } from 'node:child_process';
+      const { pid, status, stdout, stderr } = spawnSync(process.execPath, ${JSON.stringify(["--import", preload, entry, ...args])},
+        { encoding: 'utf8', timeout: 5000 });
+      process.stdout.write(JSON.stringify({ pid, status, stdout, stderr }));`;
+    const wrong = JSON.parse(run(wrapper, { ...env, LARVA_PI_CAPSULE_TOKEN: "00".repeat(16) }, []).stdout);
+    assert.equal(wrong.status, 1);
+    assert.equal(wrong.stdout, "");
+    assert.equal(existsSync(join(capsule, "child_self.json")), false);
+    const child = JSON.parse(run(wrapper, env, []).stdout);
     assert.equal(child.status, 0, child.stderr);
-    assert.deepEqual(JSON.parse(readFileSync(join(capsule, "child_self.json"), "utf8")), { pid: child.pid });
+    const identity = JSON.parse(readFileSync(join(capsule, "child_self.json"), "utf8"));
+    assert.equal(identity.pid, child.pid);
+    assert.match(identity.start_token, /^(darwin|linux):/);
     assert.deepEqual(JSON.parse(child.stdout), { ...response, data: { larvaChildRpcFrame: cap } });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -171,7 +187,7 @@ test("capsule PID publication rejects escaped, occupied, and foreign roots; non-
     assert.equal(readFileSync(target, "utf8"), "untouched");
     assert.deepEqual(readdirSync(outsideCapsule), []);
     assert.deepEqual(readdirSync(foreign), []);
-    assert.deepEqual(readdirSync(capsule).sort(), ["agent", "child_self.json"]);
+    assert.deepEqual(readdirSync(capsule).sort(), ["agent", "child_self.json", "owner.json"]);
     const inherited = run("process.stdout.write('ordinary output');", { ...env, LARVA_PI_CAPSULE_ROOT: outsideCapsule }, []);
     assert.equal(inherited.status, 0, inherited.stderr);
     assert.equal(inherited.stdout, "ordinary output");
@@ -262,7 +278,7 @@ test("registry uses the base Pi agent dir instead of the capsule and rereads pri
     const child = run(`
       import assert from 'node:assert/strict';
       import { readFileSync, writeFileSync } from 'node:fs';
-      import { discoverPiInstallation, loadModelRegistry, resolveModelInRegistry } from ${JSON.stringify(moduleUrl)};
+      import { discoverPiInstallation, loadModelRegistry } from ${JSON.stringify(moduleUrl)};
       const pi = await discoverPiInstallation();
       const models = ${JSON.stringify(models)};
       const route = { provider: 'fixture-provider', model_id: 'org/test-model' };
@@ -270,18 +286,18 @@ test("registry uses the base Pi agent dir instead of the capsule and rereads pri
         baseUrl: 'https://id.example.com', api: 'openai-completions', models: [{ id: route.model_id }],
       } } });
       writeFileSync(models, config);
-      assert.deepEqual(await resolveModelInRegistry(pi, route), route);
-      assert.deepEqual(await resolveModelInRegistry(pi, route, '~/base-agent'), route);
-      assert.equal(await resolveModelInRegistry(pi, route, process.env.PI_CODING_AGENT_DIR), null);
-      assert.equal(await resolveModelInRegistry(pi, { ...route, model_id: 'test-model' }), null);
-      assert.equal(readFileSync(models, 'utf8'), config);
       const check = await loadModelRegistry(pi);
+      assert.deepEqual(check(route), route);
+      assert.deepEqual((await loadModelRegistry(pi, '~/base-agent'))(route), route);
+      assert.equal((await loadModelRegistry(pi, process.env.PI_CODING_AGENT_DIR))(route), null);
+      assert.equal(check({ ...route, model_id: 'test-model' }), null);
+      assert.equal(readFileSync(models, 'utf8'), config);
       writeFileSync(models, '{"providers":{}}');
       assert.deepEqual(check(route), route);
       assert.equal(check({ ...route, model_id: 'missing' }), null);
-      assert.equal(await resolveModelInRegistry(pi, route), null);
+      assert.equal((await loadModelRegistry(pi))(route), null);
       writeFileSync(models, '{"private-data":');
-      await assert.rejects(resolveModelInRegistry(pi, route), error =>
+      await assert.rejects(loadModelRegistry(pi), error =>
         error.code === 'LARVA_MODEL_UNAVAILABLE' && !error.message.includes('private-data'));
     `, { ...env, PATH: npmBin, LARVA_PI_BASE_AGENT_DIR: "~/base-agent" }, []);
     assert.equal(child.status, 0, child.stderr);

@@ -158,9 +158,3 @@ function registryError() {
   // Pi registry failures may contain provider configuration or credentials.
   return new LarvaError("LARVA_MODEL_UNAVAILABLE", "Could not read the verified Pi installation's model registry.");
 }
-
-export async function resolveModelInRegistry(
-  installation: PiInstallation, route: ResolvedModelRoute, agentDir?: string,
-): Promise<ResolvedModelRoute | null> {
-  return (await loadModelRegistry(installation, agentDir))(route);
-}

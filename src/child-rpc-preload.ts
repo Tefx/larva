@@ -2,8 +2,11 @@ import { randomUUID } from "node:crypto";
 import { closeSync, linkSync, lstatSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { isRecord } from "./core/predicates.ts";
-import { childSettlementBarrier } from "./runtime/settlement-barrier.ts";
+import { clipCodePoints, isRecord } from "./core/predicates.ts";
+import { isCredentialKey, redactCredentials } from "./core/redact.ts";
+import { childSettlementBarrier, PARENT_UPLINK_STATUS_KEY } from "./runtime/settlement-barrier.ts";
+import { readCapsuleOwner } from "./store/capsule.ts";
+import { captureProcessIdentity } from "./store/process-identity.ts";
 
 const BRIDGE = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 const MAX_RECORD_BYTES = 1_048_576;
@@ -14,7 +17,7 @@ const CAPABILITY = {
   terminal: "agent_settled",
 } as const;
 
-function recordChildPid(): void {
+async function recordChildPid(): Promise<void> {
   const home = process.env.LARVA_HOME || join(homedir(), ".larva");
   const root = process.env.LARVA_PI_CAPSULE_ROOT;
   if (root === undefined || home !== resolve(home) || root !== resolve(root)
@@ -26,10 +29,17 @@ function recordChildPid(): void {
   const name = basename(root);
   const match = /^child-([1-9][0-9]*)-[a-f0-9]+$/.exec(name);
   if ((dirname(root) !== parent && dirname(root) !== join(home, "state", "capsules"))
-    || !match || (process.ppid !== 1 && match[1] !== String(process.ppid))
-    || realpathSync(root) !== join(parent, name) || !lstatSync(root).isDirectory()) {
+    || !match || realpathSync(root) !== join(parent, name) || !lstatSync(root).isDirectory()) {
     throw new Error("Larva child capsule is not an owned directory under LARVA_HOME/state/capsules.");
   }
+
+  const owner = await readCapsuleOwner(root);
+  const token = process.env.LARVA_PI_CAPSULE_TOKEN;
+  if (String(owner.owner_pid) !== match[1] || token === undefined || token !== owner.spawn_token) {
+    throw new Error("Invalid Larva child capsule token.");
+  }
+  const identity = await captureProcessIdentity();
+  if (!identity) throw new Error("Could not verify Larva child process identity.");
 
   // Publish a complete record without following or overwriting a pre-existing file.
   // Leave it for the supervisor/GC even if the child exits before its parent records the PID.
@@ -37,7 +47,7 @@ function recordChildPid(): void {
   const fd = openSync(staging, "wx", 0o600);
   try {
     try {
-      writeFileSync(fd, `${JSON.stringify({ pid: process.pid })}\n`);
+      writeFileSync(fd, `${JSON.stringify(identity)}\n`);
     } finally {
       closeSync(fd);
     }
@@ -58,7 +68,7 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 type Frame = Record<string, unknown>;
 
 function excerpt(value: unknown, limit = 1000): string | undefined {
-  return typeof value === "string" ? value.slice(0, limit).toWellFormed() : undefined;
+  return typeof value === "string" ? clipCodePoints(redactCredentials(value), limit).toWellFormed() : undefined;
 }
 
 function textParts(value: unknown): Frame[] | undefined {
@@ -105,18 +115,18 @@ function project(frame: Frame): Frame | undefined {
     case "tool_execution_end": {
       const key = type === "tool_execution_update" ? "partialResult" : "result";
       const result = frame[key];
-      return { type, toolCallId: excerpt(frame.toolCallId), toolName: excerpt(frame.toolName),
+      return { type, toolCallId: frame.toolCallId, toolName: excerpt(frame.toolName),
         isError: typeof frame.isError === "boolean" ? frame.isError : undefined,
         durationMs: typeof frame.durationMs === "number" ? frame.durationMs : undefined,
         ...(frame.args !== undefined && { args: isRecord(frame.args) ? Object.fromEntries(Object.entries(frame.args).slice(0, 8)
-          .map(([key, value]) => [key.slice(0, 160), excerpt(value, 160)])) : excerpt(frame.args, 160) }),
+          .map(([key, value]) => [excerpt(key, 160), isCredentialKey(key) ? "[REDACTED]" : excerpt(value, 160)])) : excerpt(frame.args, 160) }),
         [key]: isRecord(result) ? { content: textParts(result.content) } : undefined };
     }
   }
 }
 
-function install(): void {
-  recordChildPid();
+async function install(): Promise<void> {
+  await recordChildPid();
   const nativeWrite = process.stdout.write.bind(process.stdout);
   const pending: Buffer[] = [];
   let transform!: (frame: Frame) => readonly Frame[];
@@ -174,7 +184,11 @@ function install(): void {
       }
       if (oversized) {
         const summary = project(frame);
-        if (!summary) return nativeWrite(`${OVERSIZED}\n`, "utf8");
+        if (!summary) {
+          if (typeof frame.type === "string" && !["response", "larva_rpc_frame_error"].includes(frame.type)
+            && !(frame.type === "extension_ui_request" && frame.statusKey === PARENT_UPLINK_STATUS_KEY)) return true;
+          return nativeWrite(`${OVERSIZED}\n`, "utf8");
+        }
         frame = summary;
       }
     }
@@ -225,7 +239,7 @@ const mode = argv.indexOf("--mode");
 if (!Object.hasOwn(globalThis, BRIDGE) && process.env.LARVA_PI_LAUNCHED === "1"
   && mode !== -1 && argv[mode + 1] === "rpc" && argv.includes("--larva-persona")) {
   try {
-    install();
+    await install();
   } catch {
     // Do not echo untrusted paths or let a child advertise capability without PID evidence.
     throw new Error("Larva child RPC preload could not record child_self.json in the owned capsule.");

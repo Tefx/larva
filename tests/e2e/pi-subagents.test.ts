@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { probeProcessIdentity } from "../../src/store/process-identity.ts";
 import { fixture, tool } from "./fixture.ts";
 
 const spawn = "larva_subagent";
@@ -68,9 +69,11 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   const leafLease = JSON.parse(await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8"));
   assert.equal(workerLease.owner_pid, pi.child.pid);
   assert.equal(leafLease.owner_pid, workerLease.child_pid);
-  for (const { capsule_root, child_pid } of [workerLease, leafLease]) {
+  for (const { capsule_root, child_pid, child_start_token } of [workerLease, leafLease]) {
     assert.equal(capsule_root, await realpath(capsule_root));
-    assert.deepEqual(JSON.parse(await readFile(join(capsule_root, "child_self.json"), "utf8")), { pid: child_pid });
+    assert.equal(typeof child_start_token, "string");
+    assert.deepEqual(JSON.parse(await readFile(join(capsule_root, "child_self.json"), "utf8")), { pid: child_pid, start_token: child_start_token });
+    assert.equal(await probeProcessIdentity(child_pid, child_start_token), "alive_same");
     assert.equal(await readFile(join(capsule_root, "agent", "models.json"), "utf8"), catalog);
   }
   if (base === "relative") {
@@ -78,7 +81,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
     assert.equal(dirname(task), f.sessions);
     const old = new Date(Date.now() - 3 * 86_400_000);
     await utimes(task, old, old);
-    const disk = f.mcp(); // Open the same running lease via the configured symlink.
+    const disk = f.cliMcp(); // Read the live lease through a reader built from the same checkout.
     await disk.initialize();
     const status = await disk.ok("larva_subagent_status", { task_id: task });
     assert.equal(status.disk_sessions[0].lock_state, "active_external");
@@ -95,7 +98,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
     assert.deepEqual(reports[0].unreconciled_capsules, []);
   }
   const record = join(workerLease.capsule_root, "descendants", `${basename(leafLease.capsule_root)}.json`);
-  assert.deepEqual(JSON.parse(await readFile(record, "utf8")), { capsule_root: leafLease.capsule_root, pid: leafLease.child_pid });
+  assert.deepEqual(JSON.parse(await readFile(record, "utf8")), { capsule_root: leafLease.capsule_root, pid: leafLease.child_pid, start_token: leafLease.child_start_token });
   assert.deepEqual(await pi.reload(), { persona_id: "parent", switch_mode: "confirm" });
   assert.equal(await readFile(lock, "utf8"), ownership);
   assert.equal((await snapshot()).run_epoch, accepted.run_epoch);
@@ -227,7 +230,7 @@ export default pi => pi.on('before_provider_request', async () => {
   await writeFile(${JSON.stringify(promptReceipt)}, JSON.stringify(replies));
 });`);
   await f.config({ subagent: { extension_sources: [peer] } });
-  const mcp = f.mcp();
+  const mcp = f.cliMcp();
   await mcp.initialize();
   const args = { persona_id: "worker", cwd: f.cwd };
   const receipt = await mcp.ok(spawn, { ...args, task: "Return no assistant text" });
