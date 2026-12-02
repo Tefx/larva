@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { captureProcessIdentity } from "../../src/store/process-identity.ts";
 import { fixture, tool } from "./fixture.ts";
 
 const spawn = "larva_subagent", wait = "larva_subagent_wait", cancel = "larva_subagent_cancel",
@@ -635,7 +636,10 @@ test("MCP stale epochs cannot cancel replacements; a live deep descendant retain
   for (const root of [midRoot, leafRoot]) await mkdir(join(root, "descendants"), { recursive: true, mode: 0o700 });
   await writeFile(join(midRoot, "owner.json"), JSON.stringify({ owner_pid: child_pid, child_pid: midPid, state: "running" }));
   await writeFile(join(leafRoot, "owner.json"), JSON.stringify({ owner_pid: midPid, state: "spawning" }));
-  await writeFile(join(leafRoot, "child_self.json"), JSON.stringify({ pid: leafPid }));
+  // A live PID alone is not a verified identity and cannot authorize signaling.
+  const leafIdentity = await captureProcessIdentity(leafPid);
+  assert.ok(leafIdentity, "The fixture must record the live leaf's start token");
+  await writeFile(join(leafRoot, "child_self.json"), JSON.stringify(leafIdentity));
   const evidence = join(capsule_root, "descendants", `child-${child_pid}-aa.json`);
   await writeFile(evidence, JSON.stringify({ pid: midPid, capsule_root: midRoot }));
   await writeFile(join(midRoot, "descendants", `child-${midPid}-bb.json`), JSON.stringify({ capsule_root: leafRoot }));
