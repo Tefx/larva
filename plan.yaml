@@ -161025,7 +161025,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     name: Harden PersonaStore APFS/locking, model-map casing, artifacts, and session-index
       paging
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161109,6 +161109,16 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:29:58.883047Z'
+    done_at: '2026-12-02T05:40:06.035191+00:00'
+    evidence: Hardened `src/store/persona-store.ts` (ProcessIdentity lock reclamation,
+      orphaned staging debris sweep, `.json <-> .md` concurrent read retry, exact-case
+      APFS guards), `src/store/model-map.ts` (exact-case APFS guard), `src/store/artifacts.ts`
+      (lone-surrogate rejection + optional `{ bytes, sha256 }` verification), `src/store/session-index.ts`
+      (canonical session path validation + newest-mtime-first bounded cursor paging),
+      and `tests/unit/store-personas-artifacts.test.ts` (including updating 250-char
+      fixture to 128-char bound). Committed and fast-forwarded onto `v0.9` at `c1bbbae1`.
+      Verified `npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts`
+      (18 passed, 0 failed) plus 28 tests in lease/GC/routing suites.
   - id: larva_0_9_pre_cutover_closure.pi_extension_projection_session_and_reload
     name: Converge Pi extension projection, borrow lifecycle, reload hydration, and
       commands/tools
