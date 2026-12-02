@@ -163197,7 +163197,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.fix_gate_f1_f2_f3_closure
     name: Fix gate findings F1 (GC descendant retention), F2 (APFS symlink case),
       F3 (persona schema marker)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163300,3 +163300,13 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:59:53.141144Z'
+    done_at: '2026-12-02T19:04:32.620310+00:00'
+    evidence: 'Closed gate findings F1 (transitive descendant retention from retained
+      capsules in `src/store/gc.ts` + `src/store/capsule.ts`), F2 (APFS exact-case
+      symlink check without directory scan on regular files in `src/store/model-map.ts`),
+      and F3 (`not: { pattern: "<!--\\s*larva:" }` on `$defs.personaText` in `contracts/persona_spec.schema.json`),
+      with paired regressions in `tests/unit/store-leases-gc.test.ts`, `tests/unit/store-personas-artifacts.test.ts`,
+      and `tests/unit/core-persona.test.ts`. Rebuilt `dist/` and `plugins/codex/dist/`
+      and fast-forwarded onto `v0.9` at `c4e479a3`. Verified `npm run typecheck &&
+      npm run build`, clean `plugins/codex/`, and 54/54 + 32/32 tests passed (0 failed,
+      0 skipped).'
