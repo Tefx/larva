@@ -163197,7 +163197,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.fix_gate_f1_f2_f3_closure
     name: Fix gate findings F1 (GC descendant retention), F2 (APFS symlink case),
       F3 (persona schema marker)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163298,3 +163298,5 @@ phases:
     - design/larva-0.9-architecture.md
     - contracts/persona_spec.schema.json
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T18:59:53.141144Z'
