@@ -162140,3 +162140,155 @@ phases:
       and `plugins/codex/dist/pi-extension.js`, and fast-forwarded onto `v0.9` at
       `73259f15`. Verified `npm run typecheck && npm run build`, `node --test tests/integration/pi-extension-surface.test.ts`
       (32 passed, 0 failed), and clean `plugins/codex/` status.
+  - id: larva_0_9_pre_cutover_closure.fix_gate_schema_slices_and_fleet_map
+    name: Fix persona_id schema maxLength, artifact slice source_version, and starting-fleet
+      profile snapshot
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [PERSONA_ID_SCHEMA_DRIFT] contracts/persona_spec.schema.json:$defs.personaId
+      — enforce `maxLength: 128` on persona ID definitions so schema validation matches
+      parser/CLI limits (128-char IDs accepted; 129-char IDs rejected across both
+      Ajv schema and parser/CLI), covered in `tests/unit/foundation-schema.test.ts`.
+
+      - [RUN_TEXT_SLICE_VERSION_SEAM] src/runtime/supervisor.ts:SubagentSupervisor.readRunTextSlice
+      — emit a deterministic `source_version` on artifactized output slices and validate
+      caller-supplied `query.source_version` (accepting matching continuation pages
+      and returning `{ state: "unavailable" }` on mismatch or stale version), covered
+      in `tests/unit/supervisor.test.ts`.
+
+      - [STARTING_FLEET_PROFILE_SNAPSHOT_LOST] src/pi-extension.ts & src/runtime/session-context.ts
+      — construct `SubagentSupervisor` with the shared `PersonaStore` instance and
+      pass the exact committed `ModelMapDoc` snapshot to `supervisor.commitProfile(profile,
+      fleet, map)` across all profile commit paths so post-commit disk model-map replacement
+      cannot alter starting children, covered in `tests/integration/pi-extension-surface.test.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Check `src/runtime/supervisor.ts:readRunTextSlice` (artifactized output branch
+      currently gates on `query.source_version === undefined` and omits `source_version`
+      from returned slices).
+
+      - Check all `new SubagentSupervisor(...)` and `commitProfile(...)` call sites
+      in `src/pi-extension.ts` (including initial default/saved profile commit and
+      live profile transitions) and confirm `SessionContext` exposes or returns the
+      exact committed `ModelMapDoc` snapshot.
+
+      - Keep `src/core/**` pure, zero runtime npm deps, and hermetic temp `LARVA_HOME`
+      fixtures.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["contracts/persona_spec.schema.json", "src/runtime/supervisor.ts",
+      "src/pi-extension.ts", "src/runtime/session-context.ts", "tests/unit/foundation-schema.test.ts",
+      "tests/unit/supervisor.test.ts", "tests/integration/pi-extension-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Owner: software-engineer; repo edits limited to listed source/contract/test
+      files; no host `~/.larva` or `~/.pi/agent/settings.json` mutation; rollback
+      via worktree discard or git revert.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/foundation-schema.test.ts tests/unit/supervisor.test.ts
+      tests/integration/pi-extension-surface.test.ts` exits 0 with 0 failures and
+      0 skipped tests.
+
+
+      Recovery:
+
+      - Preserve failing command output and worktree state; stop and report `BLOCKED`
+      if an unexpected contract conflict arises outside `allowed_paths`.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/supervisor.test.ts tests/integration/pi-extension-surface.test.ts
+    refs:
+    - contracts/persona_spec.schema.json
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.fix_gate_tui_slice_and_chromium_e2e
+    name: Fix TUI disk-prompt source_version pagination, Chromium workbench E2E timeout,
+      and rebuild bundles
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [RUN_TEXT_SLICE_VERSION_SEAM_TUI] src/ui/pi-subagent-console-tui.ts:openSubagentConsole
+      — store `source_version` from `readRunTextSlice` responses and forward it on
+      `N` (next page) requests across disk prompts and artifactized/in-memory slices,
+      with unit coverage in `tests/unit/codex-ui-and-plugin.test.ts`.
+
+      - [CHROMIUM_FULL_SUITE_DID_NOT_SETTLE] tests/e2e/codex-mcp.test.ts & tests/e2e/fixture.ts
+      — diagnose and resolve the 40s Chromium workbench journey timeout so the real-Chrome
+      E2E journey settles deterministically without weakening assertions or leaving
+      orphan processes.
+
+      - [BUNDLE_SYNC_AND_FULL_SUITE] dist/** & plugins/codex/dist/** — rebuild committed
+      bundles via `npm run typecheck && npm run build`, verify `test -z "$(git status
+      --porcelain --untracked-files=all plugins/codex/)"` on the committed tree, and
+      pass full `LARVA_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google
+      Chrome" npm test` with 0 failures, 0 cancelled, and 0 skipped tests.
+
+
+      Implementation Notes (Non-Binding):
+
+      - In `src/ui/pi-subagent-console-tui.ts`, check `readPage` and the `N` key handler
+      so `textPage.result.source_version` is preserved and forwarded on continuation
+      requests while resetting cleanly on selection/tab changes.
+
+      - In `tests/e2e/codex-mcp.test.ts` and `tests/e2e/fixture.ts`, inspect why the
+      Chromium workbench journey exceeds 40s under full-suite execution (readiness
+      wait, event/polling race, or CDP/child teardown contention) and fix the root
+      cause hermetically.
+
+      - Verify no `.mjs` bundle contains `@earendil-works/pi-tui` references.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/ui/pi-subagent-console-tui.ts", "tests/e2e/codex-mcp.test.ts",
+      "tests/e2e/fixture.ts", "tests/unit/codex-ui-and-plugin.test.ts", "dist/**",
+      "plugins/codex/dist/**"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Owner: software-engineer; hermetic temp `LARVA_HOME` and headless Chrome only;
+      never modify host `~/.larva` or `~/.pi/agent/settings.json`; rollback via worktree
+      discard or git revert.
+
+
+      Admit:
+
+      - `npm run typecheck && npm run build` exits 0; `test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)"` exits 0 after committing build outputs;
+      and `LARVA_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google
+      Chrome" npm test` exits 0 with 0 failures, 0 cancelled, and 0 skipped tests.
+
+
+      Recovery:
+
+      - Tear down any spawned Chrome/child processes in `try/finally`, preserve logs
+      and worktree state, and stop/report `BLOCKED` if the Chromium timeout stems
+      from an out-of-scope production file.'
+    verification: npm run typecheck && npm run build && test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)" && LARVA_TEST_CHROME="/Applications/Google
+      Chrome.app/Contents/MacOS/Google Chrome" npm test
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    depends_on:
+    - larva_0_9_pre_cutover_closure.fix_gate_schema_slices_and_fleet_map
+    agent: software-engineer
