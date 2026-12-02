@@ -161684,7 +161684,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
     name: Consolidate bundles, real browser-to-MCP seam E2E, USAGE docs, full Chrome
       suite, and pi-nunc smoke
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161782,6 +161782,16 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T06:15:56.614664Z'
+    done_at: '2026-12-02T07:03:32.022087+00:00'
+    evidence: Consolidated bundles (`npm run typecheck && npm run build`, exact 7-file
+      `npm pack --dry-run`, 0 `@earendil-works/pi-tui` in `.mjs` bundles, clean `plugins/codex/`),
+      removed `[DEFER_TO_CONSOLIDATE]` `readConfigTextIfPresent` alias in `src/surfaces/doctor.ts`,
+      synchronized `docs/guides/USAGE.md`, added real Chromium browser-to-MCP E2E
+      journey + dynamic version checks in `tests/e2e/fixture.ts` and `tests/e2e/codex-mcp.test.ts`,
+      and verified `LARVA_TEST_CHROME` full `npm test` (**306 passed, 0 failed, 0
+      cancelled, 0 skipped**), packaged live prompt paging (`9,031` code points across
+      3 pages with `source_version`), and dual-load-order `pi-larva` x `pi-nunc@0.3.5`
+      smoke. Fast-forwarded onto `v0.9` at `67d806ac`.
   - id: larva_0_9_pre_cutover_closure.black_box_blind_verification
     name: Run source-isolated black-box adversarial verification against built bundles
     status: pending
