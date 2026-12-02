@@ -163417,3 +163417,100 @@ phases:
       Verified `npm run typecheck && npm run build`, clean `plugins/codex/`, `tests/unit/store-leases-gc.test.ts`
       (21 passed, 0 failed, 0 skipped), and store+supervisor suites (59 passed, 0
       failed, 0 skipped).'
+  - id: larva_0_9_native_substrate_debloat.fix_gc_malformed_manifest_and_codex_build_paths
+    name: Fix GC malformed descendant JSON isolation and Codex worktree build paths
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - `[F1-SYNTAX]` `src/store/capsule.ts` and `src/store/gc.ts:runGc`: distinguish
+      readable-but-malformed JSON (`SyntaxError`) in `descendants/*.json` from filesystem
+      read failures (`EACCES`/`EPERM`/non-`ENOENT` I/O errors). A `SyntaxError` in
+      `descendants/*.json` must mark only that capsule `unreconciled` (retaining it
+      and still honoring any other valid `descendants/*.json` links in the same directory)
+      without setting `unknownReferences = true`, so unrelated proven-dead capsules
+      remain collectable; filesystem read failures on `descendants/` or `descendants/*.json`
+      must continue setting `unknownReferences = true`.
+
+      - `[F1-SYNTAX-TEST]` `tests/unit/store-leases-gc.test.ts`: add a regression
+      test proving that a capsule with a malformed JSON file (`SyntaxError`) in `descendants/*.json`
+      is reported in `unreconciled_capsules` and retained while an unrelated proven-dead
+      capsule is still collected, alongside preserving the existing `EACCES` unreadable-manifest
+      blocking behavior.
+
+      - `[BUILD-PATHS]` `dist/**` and `plugins/codex/dist/**`: symlink `/Users/tefx/Projects/larva/node_modules`
+      into the worktree root during `npm run typecheck && npm run build` and remove
+      the temporary symlink before `git commit`, so `plugins/codex/dist/*.mjs` resolves
+      `node_modules/yaml/...` identically to a fresh `npm ci` build with zero `../../../node_modules`
+      paths.
+
+      - Verify `test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"`
+      and `node --test tests/unit/store-leases-gc.test.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - In `src/store/capsule.ts:readDescendants`, `readMetadata` throws `SyntaxError`
+      on invalid JSON and `ErrnoException` on I/O failures; `linkedCapsuleRoots` currently
+      rethrows every `{ error }` record, which `src/store/gc.ts:runGc` treats identically
+      by setting `unknownReferences = true`. Notice that schema-invalid JSON already
+      yields `undefined` (causing `inspectCapsule` to fail closed and mark that root
+      `retained` + `unreconciled` while `linkedCapsuleRoots` skips it without aborting
+      sibling entries or triggering `unknownReferences`). Ensure `inspectCapsule`
+      and `inspectDescendantPids` retain fail-closed behavior on malformed JSON.
+
+      - Remove the temporary worktree `node_modules` symlink before committing so
+      no stray symlink enters git status or commits.
+
+
+      Boundary:
+
+      - Owner: `software-engineer`
+
+      - Authority: repo source, unit tests, and committed build artifacts (`dist/**`,
+      `plugins/codex/dist/**`) within `allowed_paths`.
+
+      - `scope.allowed_paths`: `["src/store/gc.ts", "src/store/capsule.ts", "tests/unit/store-leases-gc.test.ts",
+      "dist/**", "plugins/codex/dist/**"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json"]`
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; keep `src/core/**`
+      pure with zero I/O, zero runtime npm deps, and zero `@earendil-works/pi-tui`
+      references in non-TUI layers or `.mjs` bundles.
+
+      - Rollback class: reversible git commit/worktree.
+
+
+      Admit:
+
+      - `npm run typecheck && npm run build` exits 0 with zero `../../../node_modules`
+      in `plugins/codex/dist/*.mjs`.
+
+      - `test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"`
+      exits 0 on the committed tree after build.
+
+      - `node --test tests/unit/store-leases-gc.test.ts` passes with 0 failures and
+      0 skips.
+
+      - Downstream consumer: `larva_0_9_native_substrate_debloat.phase_full_acceptance_gate`
+      (`gate-reviewer` DELTA re-check).
+
+
+      Recovery:
+
+      - Preserve worktree and failing output on any test or build failure; remove
+      any temporary `node_modules` symlink before staging/commit; do not weaken assertions
+      or edit `plan.yaml`.'
+    verification: npm run typecheck && npm run build && test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)" && ! grep -q '\.\./\.\./\.\./node_modules'
+      plugins/codex/dist/*.mjs && node --test tests/unit/store-leases-gc.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    agent: software-engineer
