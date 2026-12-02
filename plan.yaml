@@ -163527,7 +163527,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.fix_gc_corrupt_manifest_stem_and_utf8
     name: Fix GC corrupt descendant manifest UTF-8 handling and reservation stem retention
       (F1-ISOLATION)
-    status: claimed
+    status: done
     description: '```yaml
 
       step_type: implementation
@@ -163618,3 +163618,14 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T19:29:04.427165Z'
+    done_at: '2026-12-02T19:32:59.677830+00:00'
+    evidence: Classified invalid UTF-8 (`TypeError` / `ERR_ENCODING_INVALID_ENCODED_DATA`)
+      alongside `SyntaxError` as readable-but-corrupt manifest (marking only that
+      capsule unreconciled without blocking unrelated dead capsule GC), and retained
+      valid named reservation stem `join(capsulesRoot, stem)` when `descendants/<stem>.json`
+      is corrupt (without treating stem as exit proof) in `src/store/capsule.ts` +
+      `src/store/gc.ts`. Added both regression tests in `tests/unit/store-leases-gc.test.ts`
+      (failed before fix, passed after). Verified `npm run typecheck && npm run build`,
+      clean `plugins/codex/` (0 `../../../node_modules` paths), and `tests/unit/store-leases-gc.test.ts`
+      + `tests/unit/supervisor.test.ts` (60 passed, 0 failed, 0 skipped). Fast-forwarded
+      onto `v0.9` at `e12da43c`.
