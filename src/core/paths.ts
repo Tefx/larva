@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { LarvaError } from "./errors.ts";
@@ -40,6 +41,13 @@ export function getLarvaHomePaths(home: string): LarvaHomePaths {
     artifacts: join(state, "artifacts"),
     capsules: join(state, "capsules"),
   };
+}
+
+/** Check session-handle spelling only; existence, realpath and containment are separate. */
+export function isCanonicalSessionPathSyntax(value: unknown, maxBytes = 4096): value is string {
+  return typeof value === "string" && value.length <= maxBytes && value.endsWith(".jsonl")
+    && !value.includes("\0") && value.isWellFormed() && Buffer.byteLength(value, "utf8") <= maxBytes
+    && isAbsolute(value) && normalize(value) === value;
 }
 
 /** Strict descendant, not the root itself. Neither input is interpreted against cwd. */

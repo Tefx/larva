@@ -1,4 +1,4 @@
-import type { ErrorInfo, LarvaError } from "./errors.ts";
+import type { CliErrorEnvelope, ErrorInfo, LarvaError } from "./errors.ts";
 import type { THINKING_LEVELS } from "./predicates.ts";
 
 declare global {
@@ -165,6 +165,7 @@ export type RunTextSliceQuery = {
   task_id: string;
   run_epoch?: string;
   source: "prompt" | "output";
+  source_version?: string;
   /** Zero-based code point offset. */
   offset?: number;
   /** Requested code points, 1..4000 when supplied. */
@@ -191,6 +192,8 @@ export type ActivityQuery = {
   length?: number;
   source_version?: string;
 };
+/** Internal read seam; cancellation is not part of the activity tool's wire input. */
+export type ActivityReadQuery = ActivityQuery & { signal?: AbortSignal };
 export type ActivityCallItem = {
   call_id: string;
   action: string;
@@ -330,12 +333,20 @@ export type SubagentStatusOutput = {
 export type SubagentActivityToolInput = ActivityQuery;
 export type SubagentActivityOutput = ActivityResponse;
 export type RunEpochGuard = { task_id: string; run_epoch: string };
+export type CommitProfileArgs = [profile: string, fleet?: RunEpochGuard[], map?: ModelMapDoc];
 export type SubagentCancelToolInput = { task_ids: string[]; reason: string; expected_run_epochs?: RunEpochGuard[] };
 export type SubagentCancelItem = { task_id: string; outcome: CancelOutcome; error?: ErrorInfo };
 export type SubagentCancelOutput = { results: SubagentCancelItem[]; isError: boolean };
-export type SubagentPanelToolInput = SubagentStatusToolInput & { run_epochs?: RunEpochGuard[]; slice?: RunTextSliceQuery };
+export type SubagentPanelToolInput =
+  | (SubagentStatusToolInput & { cursor?: string; include_fleet_epochs?: boolean; run_epochs?: never; slice?: never })
+  | ({ task_id?: never; scope?: never; limit?: never; cursor?: never; include_fleet_epochs?: never } & (
+    | { run_epochs: RunEpochGuard[]; slice?: never }
+    | { slice: RunTextSliceQuery; run_epochs?: never }
+  ));
 export type SubagentPanelOutput = SubagentStatusOutput & {
-  terminal_outputs?: Record<string, SubagentTerminalOutput>;
+  row_errors?: (RunEpochGuard & CliErrorEnvelope)[];
+  next_cursor?: string;
+  active_epochs?: RunEpochGuard[];
   slice?: RunTextSliceResult;
 };
 export type SearchMentionsToolInput = { query: string; preload?: boolean; path?: string[] };

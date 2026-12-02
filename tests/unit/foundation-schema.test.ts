@@ -9,8 +9,15 @@ import { runInNewContext } from "node:vm";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { transformSync } from "esbuild";
 import { ACTIVITY_WIRE_MAX_BYTES, utf8ByteLength } from "../../src/core/activity-wire.ts";
-import { ALL_LARVA_ERROR_CODES, exitCodeForError, isLarvaError, LarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
-import type { ParentToolInput, PersonaSpec, RunTextSliceQuery, SubagentPanelToolInput, SubagentSendToolInput, ThinkingLevel } from "../../src/core/types.ts";
+import { ALL_LARVA_ERROR_CODES, exitCodeForError, isLarvaError, LarvaError, normalizeLegacyLarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
+import { isCanonicalSessionPathSyntax } from "../../src/core/paths.ts";
+import { parsePersonaInput } from "../../src/core/persona.ts";
+import { clipCodePoints, isPlainObject, isThinkingLevel, isValidPersonaId } from "../../src/core/predicates.ts";
+import { isCredentialKey, redactCredentials } from "../../src/core/redact.ts";
+import type {
+  ActivityQuery, ActivityReadQuery, CommitProfileArgs, ParentToolInput, PersonaSpec, RunTextSliceQuery,
+  SubagentPanelOutput, SubagentPanelToolInput, SubagentSendToolInput, ThinkingLevel,
+} from "../../src/core/types.ts";
 import { admitToolInput, commonToolSchemas, parentToolSchema, personaSwitchSchema, searchMentionsSchema, subagentPanelSchema } from "../../src/surfaces/tool-schemas.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -40,8 +47,10 @@ test("Draft 2020-12 admits minimal and canonical personas at all seven thinking 
       tools: { allow: ["read", "mcp_*"], deny: ["write", "read"] },
       spec_digest: `sha256:${"a0".repeat(32)}`,
     };
+    assert.ok(isThinkingLevel(thinking));
     accept(canonical);
   }
+  for (const invalid of [undefined, 0, "MAX", "medium ", "ultra"]) assert.equal(isThinkingLevel(invalid), false);
   accept({ ...required, can_spawn: true, tools: {} });
   accept({ ...required, can_spawn: false, tools: { deny: [] } });
   accept({ ...required, can_spawn: Array.from({ length: 100 }, (_, i) => `agent-${i}`) });
@@ -78,6 +87,60 @@ test("persona admission rejects malformed model routes, tool patterns, and diges
   for (const spec_digest of ["", "sha256:abcd", `sha256:${"A".repeat(64)}`, `md5:${"a".repeat(64)}`, `sha256:${"a".repeat(64)}\n`]) {
     reject({ ...required, spec_digest });
   }
+});
+
+test("core shape and persona predicates distinguish plain records and bound IDs", () => {
+  for (const plain of [{}, JSON.parse('{"__proto__":{"id":"alice"}}'), Object.create(null)]) {
+    assert.ok(isPlainObject(plain));
+  }
+  for (const other of [null, [], new Date(), Object.create({ id: "alice" }), new (class Persona {})()]) {
+    assert.equal(isPlainObject(other), false);
+  }
+  const maxId = "a".repeat(128);
+  const oversized = `${maxId}a`;
+  for (const id of ["alice-123", maxId]) assert.ok(isValidPersonaId(id));
+  for (const id of [undefined, "", "Alice", "alice--bob", "alice\n", oversized]) {
+    assert.equal(isValidPersonaId(id), false);
+  }
+  const parse = (fields: object) => parsePersonaInput(JSON.stringify({ ...required, ...fields }));
+  assert.equal(parse({ id: maxId, can_spawn: [maxId] }).id, maxId);
+  assert.throws(() => parse({ id: oversized }), { code: "LARVA_PERSONA_INVALID" });
+  assert.throws(() => parse({ can_spawn: [oversized] }), { code: "LARVA_PERSONA_INVALID" });
+});
+
+test("preview clipping preserves surrogate pairs at the code-point boundary", () => {
+  assert.equal(clipCodePoints("a🔎b", 2), "a🔎");
+  assert.equal(clipCodePoints("🔎b", 1), "🔎");
+  assert.equal(clipCodePoints("🔎", 0), "");
+  assert.equal(clipCodePoints("🔎", 1), "🔎");
+  assert.equal(clipCodePoints("plain", 10), "plain");
+});
+
+test("session path syntax requires canonical absolute JSONL spelling and bounds UTF-8 bytes", () => {
+  for (const invalid of [undefined, "child.jsonl", "/tmp/child.JSONL", "/tmp/child.jsonl/", "/tmp/./child.jsonl",
+    "/tmp/sub/../child.jsonl", "/tmp//child.jsonl", "/tmp/child\0.jsonl", "/tmp/\uD800.jsonl"]) {
+    assert.equal(isCanonicalSessionPathSyntax(invalid), false);
+  }
+  const unicode = "/tmp/🔎.jsonl";
+  assert.ok(isCanonicalSessionPathSyntax(unicode, 15));
+  assert.equal(isCanonicalSessionPathSyntax(unicode, 14), false);
+  const exact = `/${"a".repeat(4089)}.jsonl`;
+  assert.ok(isCanonicalSessionPathSyntax(exact));
+  assert.equal(isCanonicalSessionPathSyntax(`/a${exact.slice(1)}`), false);
+  assert.ok(isCanonicalSessionPathSyntax(`/a${exact.slice(1)}`, 4097));
+});
+
+test("provider token names are redacted in key checks and text assignments", () => {
+  for (const key of ["ANTHROPIC_AUTH_TOKEN", "anthropic_auth_token", "AWS_BEARER_TOKEN_BEDROCK", "service_bearer_token", "api_key"]) {
+    assert.ok(isCredentialKey(key));
+    assert.equal(redactCredentials(`before ${key}=placeholder after`), "before [REDACTED] after");
+    assert.equal(redactCredentials(`{"${key}": "placeholder with spaces", "keep": true}`), '{[REDACTED], "keep": true}');
+  }
+  for (const key of ["ANTHROPIC_AUTH_TOKEN_STATUS", "AWS_BEARER_TIMEOUT", "AUTH_TOKEN", "tokenizer"]) {
+    assert.equal(isCredentialKey(key), false);
+    assert.equal(redactCredentials(`${key}=visible`), `${key}=visible`);
+  }
+  assert.equal(redactCredentials("Authorization: Bearer placeholder"), "[REDACTED]");
 });
 
 test("CLI envelopes preserve typed details and map success, domain failure and usage to 0, 1 and 2", () => {
@@ -133,6 +196,66 @@ test("issued Larva errors retain their code and exit status across module realms
     assert.equal(exitCodeForError(invalid), 1);
   }
 });
+
+test("trusted legacy SessionContext errors are explicitly reissued across reload realms", () => {
+  // Match the pre-brand constructor's own properties, in a separate module realm.
+  const legacy: unknown = runInNewContext(`new class LarvaError extends Error {
+    constructor() {
+      super('Route unavailable.');
+      this.name = 'LarvaError';
+      this.code = 'LARVA_MODEL_UNAVAILABLE';
+      this.details = { profile: 'work' };
+      this.exitCode = 2;
+    }
+  }`);
+  const internal = { ok: false, error: { code: "LARVA_INTERNAL_ERROR", message: "An internal error occurred." } };
+  assert.deepEqual(toErrorEnvelope(legacy), internal);
+  const normalized = normalizeLegacyLarvaError(legacy);
+  assert.ok(isLarvaError(normalized));
+  assert.deepEqual(JSON.parse(JSON.stringify(toErrorEnvelope(normalized))), {
+    ok: false, error: { code: "LARVA_MODEL_UNAVAILABLE", message: "Route unavailable.", details: { profile: "work" } },
+  });
+  assert.equal(exitCodeForError(normalized), 2);
+  assert.equal(normalizeLegacyLarvaError(normalized), normalized);
+  const usage = normalizeLegacyLarvaError(Object.assign(new Error("Unknown option."), { code: "LARVA_CLI_USAGE" }));
+  assert.equal(exitCodeForError(usage), 2);
+
+  for (const foreign of [{ code: "LARVA_BAD_INPUT", message: "untrusted" },
+    Object.assign(new Error("untrusted"), { code: "ENOENT" }),
+    Object.assign(new Error(), { code: "LARVA_BAD_INPUT", message: null })]) {
+    assert.equal(normalizeLegacyLarvaError(foreign), foreign);
+    assert.deepEqual(toErrorEnvelope(foreign), internal);
+  }
+});
+
+// The next-wave fields are checked here at the type seam; the current wire schema has not adopted them.
+type ExpectFalse<T extends false> = T;
+type ExpectTrue<T extends true> = T;
+type Epoch = { task_id: string; run_epoch: string };
+type PanelStatusQuery = ExpectTrue<
+  { scope: "disk"; cursor: string; include_fleet_epochs: boolean } extends SubagentPanelToolInput ? true : false
+>;
+type PanelSliceVersion = ExpectTrue<
+  "source_version" extends keyof NonNullable<SubagentPanelToolInput["slice"]> ? true : false
+>;
+type PanelModesAreExclusive = ExpectFalse<
+  { slice: RunTextSliceQuery; run_epochs: Epoch[] } extends SubagentPanelToolInput ? true : false
+>;
+type PanelCursorIsStatusOnly = ExpectFalse<
+  { cursor: string; run_epochs: Epoch[] } extends SubagentPanelToolInput ? true : false
+>;
+type PanelOutputMetadata = ExpectTrue<Pick<SubagentPanelOutput, "next_cursor" | "active_epochs" | "row_errors"> extends {
+  next_cursor?: string;
+  active_epochs?: Epoch[];
+  row_errors?: (Epoch & { ok: false; error: { code: string; message: string } })[];
+} ? true : false>;
+type PanelTerminalOutputsRemoved = ExpectFalse<"terminal_outputs" extends keyof SubagentPanelOutput ? true : false>;
+type ActivitySignalIsNotOnTheWire = ExpectFalse<"signal" extends keyof ActivityQuery ? true : false>;
+type ActivityReadSignal = ExpectTrue<ActivityReadQuery["signal"] extends AbortSignal | undefined ? true : false>;
+type ProfileMap = ExpectTrue<
+  [string, Epoch[], { models: { alias: { provider: string; model_id: string } } }] extends CommitProfileArgs ? true : false
+>;
+type ProfileMapOptional = ExpectTrue<[string, Epoch[]] extends CommitProfileArgs ? true : false>;
 
 test("advertised tool schemas contain no patterns or surrogate escapes", () => {
   for (const [name, schema] of Object.entries({

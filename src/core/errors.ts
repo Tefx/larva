@@ -31,6 +31,10 @@ export const ALL_LARVA_ERROR_CODES = [
 
 export type LarvaErrorCode = (typeof ALL_LARVA_ERROR_CODES)[number];
 
+function isLarvaErrorCode(value: unknown): value is LarvaErrorCode {
+  return ALL_LARVA_ERROR_CODES.some(code => code === value);
+}
+
 // A private key shared across reload epochs. Bind the own brand to the issued
 // instance so copying its properties does not transfer issuance.
 const larvaErrorBrand = Symbol.for("pi-larva.LarvaError.issued.v1");
@@ -58,8 +62,19 @@ export class LarvaError extends Error {
 export function isLarvaError(err: unknown): err is LarvaError {
   // Native Error identity is realm-independent and cannot be copied to a plain object.
   return types.isNativeError(err) && Object.getOwnPropertyDescriptor(err, larvaErrorBrand)?.value === err
-    && "code" in err && ALL_LARVA_ERROR_CODES.some(code => code === err.code)
+    && "code" in err && isLarvaErrorCode(err.code)
     && typeof err.message === "string" && "exitCode" in err && (err.exitCode === 1 || err.exitCode === 2);
+}
+
+/** Adapt errors only at the trusted pre-brand SessionContext reload boundary. */
+export function normalizeLegacyLarvaError(err: unknown): unknown {
+  if (isLarvaError(err) || !types.isNativeError(err) || Object.hasOwn(err, larvaErrorBrand)) return err;
+  const code: unknown = Object.getOwnPropertyDescriptor(err, "code")?.value;
+  const message: unknown = Object.getOwnPropertyDescriptor(err, "message")?.value;
+  if (!isLarvaErrorCode(code) || typeof message !== "string") return err;
+  const details: unknown = Object.getOwnPropertyDescriptor(err, "details")?.value;
+  const exitCode: unknown = Object.getOwnPropertyDescriptor(err, "exitCode")?.value;
+  return new LarvaError(code, message, details, exitCode === 1 || exitCode === 2 ? exitCode : undefined);
 }
 
 export type ErrorInfo = { code: string; message: string; details?: unknown };
