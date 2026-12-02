@@ -190,10 +190,18 @@ export async function readCapsuleOwner(root: string): Promise<CapsuleOwner> {
 
 type DescendantRecord = { child?: ProcessReference; linked?: { root: string; owner: number } };
 
-async function* readDescendants(home: string, dir: string, names: readonly string[]): AsyncGenerator<DescendantRecord | undefined> {
+async function* readDescendants(
+  home: string, dir: string, names: readonly string[],
+): AsyncGenerator<DescendantRecord | { error: unknown } | undefined> {
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
-    const record = await readMetadata(join(dir, name)).catch(() => undefined);
+    let record: unknown;
+    try {
+      record = await readMetadata(join(dir, name));
+    } catch (error) {
+      yield isErrno(error, "ENOENT") ? undefined : { error };
+      continue;
+    }
     if (!isRecord(record) || Object.keys(record).some(key => key !== "pid" && key !== "start_token" && key !== "capsule_root")) {
       yield undefined;
       continue;
@@ -215,15 +223,17 @@ export async function* linkedCapsuleRoots(home: string, root: string): AsyncGene
   const dir = join(root, "descendants");
   let names: string[];
   try {
-    if (capsuleParentPid(home, root) === undefined || !(await lstat(root)).isDirectory()
-        || !(await lstat(dir)).isDirectory()) return;
+    if (capsuleParentPid(home, root) === undefined || !(await lstat(root)).isDirectory()) return;
+    if (!(await lstat(dir)).isDirectory()) throw new Error("Invalid descendant directory.");
     names = await readdir(dir);
-  } catch {
-    // Missing or unreadable evidence here cannot freeze unrelated capsules.
-    return;
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return;
+    throw error;
   }
   for await (const record of readDescendants(home, dir, names)) {
-    if (record?.linked) yield record.linked.root;
+    if (!record) continue;
+    if ("error" in record) throw record.error;
+    if (record.linked) yield record.linked.root;
   }
 }
 
@@ -286,7 +296,7 @@ export async function inspectDescendantPids(home: string, root: string): Promise
     const names = await records(dir);
     if (state === "reserving" && names.length !== 0) complete = false;
     for await (const record of readDescendants(canonicalHome, dir, names)) {
-      if (!record) { complete = false; continue; }
+      if (!record || "error" in record) { complete = false; continue; }
       const { child, linked } = record;
       if (!linked) {
         if (child) await observe(child);
@@ -353,7 +363,7 @@ export async function inspectCapsule(
     const names = await records(descendants);
     if (owner.state === "reserving" && names.length !== 0) return proof;
     for await (const record of readDescendants(canonicalHome, descendants, names)) {
-      if (!record) throw new Error("Invalid descendant record.");
+      if (!record || "error" in record) throw new Error("Invalid descendant record.");
       const { child, linked } = record;
       if (!linked) {
         if (!child || await probe(child) !== "exited") return proof;

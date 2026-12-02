@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
-import { lstat, readdir, rename, rm, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { constants, type Stats } from "node:fs";
+import { access, lstat, readdir, rename, rm, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { parseLarvaConfig } from "../core/config.ts";
 import { isLarvaError } from "../core/errors.ts";
 import { getLarvaHomePaths } from "../core/paths.ts";
@@ -35,6 +35,7 @@ const GUARD_DEBRIS = /^(?:[\s\S]*\.jsonl\.lock)?\.guard\.tmp\.([1-9][0-9]{0,9})\
 // Public lease detachment is the commit point; no PID proof is needed afterward.
 const RETIRED_LEASE = /^[\s\S]*\.jsonl\.lock\.retired\.([1-9][0-9]{0,9})\.[a-f0-9]{32}$/;
 const CAPSULE_DEBRIS = /^\.child-([1-9][0-9]{0,9})-[a-f0-9]{32}\.tmp$/;
+const RETIRED_CAPSULE = /^\.child-[1-9][0-9]*-[a-f0-9]+\.retired$/;
 const ARTIFACT_DEBRIS = /^\.artifact\.tmp\.([1-9][0-9]{0,9})\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const PERSONA_STAGE = /^\.write\.([1-9][0-9]{0,9})\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
 const PERSONA_RETIRED = /^\.write\.([1-9][0-9]{0,9})\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.retired$/;
@@ -56,6 +57,26 @@ async function names(path: string): Promise<string[]> {
     if (absent(error)) return [];
     throw error;
   }
+}
+
+async function retireCapsule(root: string): Promise<void> {
+  const retired = join(dirname(root), `.${basename(root)}.retired`);
+  try {
+    // Recursive removal can partially succeed. Remove disposable payload first
+    // while keeping ownership and links intact until the atomic detach commits.
+    await access(root, constants.W_OK | constants.X_OK);
+    await access(join(root, "descendants"), constants.W_OK | constants.X_OK);
+    for (const name of await readdir(root)) {
+      if (name === "owner.json" || name === "descendants") continue;
+      await rm(join(root, name), { recursive: true, force: true });
+    }
+    await rename(root, retired);
+  } catch (error) {
+    if (!absent(error) || await entry(root)) throw error;
+    // Another collector already detached this root.
+    return;
+  }
+  await rm(retired, { recursive: true, force: true }).catch(() => {});
 }
 
 async function cleanDebris(
@@ -133,14 +154,16 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
   // Snapshot capsule proof before sweeping leases. Reap only proven-dead
   // roots that no remaining lease or retained capsule depends on.
   const capsuleNames = await names(paths.capsules);
-  const provenDead: string[] = [];
+  const roots = new Set<string>();
+  const provenDead = new Set<string>();
   const retained = new Set<string>();
   const unreconciled = new Set<string>();
   for (const name of capsuleNames) {
     const root = join(paths.capsules, name);
     if (capsules.capsuleParentPid(canonicalHome, root) === undefined) continue;
+    roots.add(root);
     const proof = await capsules.inspectCapsule(canonicalHome, root);
-    if (proof?.all_exited) provenDead.push(root);
+    if (proof?.all_exited) provenDead.add(root);
     else {
       retained.add(root);
       if (proof?.owner_status !== "alive_same") unreconciled.add(root);
@@ -162,20 +185,50 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     if (inspection.disposition === "uncertain") unreconciled.add(root);
   }
 
-  // A retained ancestor may still need even a dead reservation as exit evidence.
-  // Set iteration visits newly added roots and deduplicates shared links and cycles.
-  for (const root of retained) {
-    for await (const descendant of capsules.linkedCapsuleRoots(canonicalHome, root)) retained.add(descendant);
+  const links = new Map<string, Set<string>>();
+  const incoming = new Map<string, number>();
+  let unknownReferences = false;
+  for (const root of retained) roots.add(root);
+  for (const root of roots) {
+    const descendants = new Set<string>();
+    try {
+      for await (const descendant of capsules.linkedCapsuleRoots(canonicalHome, root)) descendants.add(descendant);
+    } catch {
+      // An unreadable manifest could name any otherwise collectable reservation.
+      unreconciled.add(root);
+      unknownReferences = true;
+    }
+    links.set(root, descendants);
+    for (const descendant of descendants) {
+      roots.add(descendant);
+      incoming.set(descendant, (incoming.get(descendant) ?? 0) + 1);
+    }
   }
 
-  report.unreconciled_capsules = [...unreconciled].sort();
-  for (const root of provenDead) {
-    if (retained.has(root)) continue;
-    if (!dry_run) await rm(root, { recursive: true, force: true });
-    report.deleted_capsules++;
+  if (!unknownReferences) {
+    const eligible = (root: string) => provenDead.has(root) && !retained.has(root) && !incoming.get(root);
+    const ready = [...provenDead].filter(eligible);
+    for (const root of ready) {
+      try {
+        if (!dry_run) await retireCapsule(root);
+      } catch {
+        unreconciled.add(root);
+        continue;
+      }
+      report.deleted_capsules++;
+      // Retained and failed roots never release their outgoing edges.
+      for (const descendant of links.get(root) ?? []) {
+        incoming.set(descendant, (incoming.get(descendant) ?? 0) - 1);
+        if (eligible(descendant)) ready.push(descendant);
+      }
+    }
   }
+  report.unreconciled_capsules = [...unreconciled].sort();
 
   if (!dry_run) {
+    for (const name of capsuleNames) {
+      if (RETIRED_CAPSULE.test(name)) await rm(join(paths.capsules, name), { recursive: true, force: true }).catch(() => {});
+    }
     await cleanDebris(paths.sessions, sessionNames, LEASE_DEBRIS, "lease");
     await cleanDebris(paths.sessions, sessionNames, GUARD_DEBRIS, "guard");
     await cleanDebris(paths.sessions, sessionNames, RETIRED_LEASE, "retired");

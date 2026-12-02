@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -395,6 +395,24 @@ test("GC preserves a pre-spawn grandchild reservation until the active ancestor 
   assert.equal(proof?.all_exited, true);
 
   const gc = { leases, capsules };
+  const descendants = join(ancestor.root, "descendants");
+  for (const [path, mode, read] of [
+    [manifest, 0o600, () => readFile(manifest)],
+    [descendants, 0o700, () => readdir(descendants)],
+  ] as const) {
+    await chmod(path, 0o000);
+    try {
+      await assert.rejects(read(), { code: "EACCES" });
+      assert.notEqual((await capsules.inspectCapsule(home, ancestor.root, pid, "live"))?.all_exited, true);
+      const blocked = await runGc(gc);
+      assert.equal(blocked.deleted_capsules, 0);
+      assert.deepEqual(blocked.unreconciled_capsules, [ancestor.root]);
+      assert.ok((await lstat(grandchild)).isDirectory());
+      assert.equal((await leases.inspect(task)).disposition, "active");
+    } finally {
+      await chmod(path, mode);
+    }
+  }
   const preview = await runGc({ ...gc, dry_run: true });
   const applied = await runGc(gc);
   await assert.rejects(lstat(unrelated), { code: "ENOENT" });
@@ -408,6 +426,44 @@ test("GC preserves a pre-spawn grandchild reservation until the active ancestor 
   assert.equal((await leases.inspect(task)).disposition, "missing");
   assert.equal((await runGc(gc)).deleted_capsules, 1);
   await assert.rejects(lstat(grandchild), { code: "ENOENT" });
+}));
+
+test("GC preserves a reservation when deletion of its later-sorting ancestor fails", () => fixture(async ({ paths, leases, piAgentDir }) => {
+  const home = paths.home;
+  const { pid, start_token } = await selfIdentity();
+  const previous = `${start_token}-previous`;
+  async function reservation() {
+    const { root } = await capsules.createCapsule({ home, pi_agent_dir: piAgentDir, extension_sources: [] });
+    await capsules.writeMetadata(join(root, "owner.json"), { owner_pid: pid, owner_start_token: previous, state: "reserving" });
+    return root;
+  }
+  const [descendant, ancestor] = [await reservation(), await reservation()].sort();
+  await capsules.writeMetadata(join(ancestor, "owner.json"), {
+    owner_pid: pid, owner_start_token: previous, state: "running", child_pid: pid, child_start_token: previous,
+  });
+  const manifests = join(ancestor, "descendants");
+  await capsules.writeMetadata(join(manifests, `${basename(descendant)}.json`), { capsule_root: descendant });
+  const gc = { leases, capsules };
+  // Exercise both a non-writable manifest directory and an rm failure inside the payload.
+  for (const path of [manifests, join(ancestor, "agent")]) {
+    const unrelated = await reservation();
+    assert.equal((await runGc({ ...gc, dry_run: true })).deleted_capsules, 3);
+    await chmod(path, 0o500);
+    try {
+      const blocked = await runGc(gc);
+      assert.equal(blocked.deleted_capsules, 1);
+      assert.deepEqual(blocked.unreconciled_capsules, [ancestor]);
+      assert.deepEqual(await fileNames(paths.capsules), [basename(descendant), basename(ancestor)]);
+    } finally {
+      await chmod(path, 0o700);
+    }
+    await assert.rejects(lstat(unrelated), { code: "ENOENT" });
+    assert.equal((await capsules.inspectCapsule(home, ancestor))?.all_exited, true);
+  }
+  const retried = await runGc(gc);
+  assert.equal(retried.deleted_capsules, 2);
+  assert.deepEqual(retried.unreconciled_capsules, []);
+  assert.deepEqual(await fileNames(paths.capsules), []);
 }));
 
 test("capsule settings are private copies and extension paths resolve before startup", () => fixture(async ({ paths, leases, piAgentDir }) => {
