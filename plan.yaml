@@ -161896,7 +161896,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
     name: Fix MCP fake-Pi CLI parsing, supervisor text-slice source_version, and deep-descendant
       shutdown E2E
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161965,10 +161965,12 @@ phases:
     - tests/unit/supervisor.test.ts
     - tests/e2e/pi-subagents.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T06:45:35.728436Z'
   - id: larva_0_9_pre_cutover_closure.fix_pi_extension_tui_test_alignment
     name: Align Pi extension TUI surface assertions with Wave 2 rendering and fix
       unretained-startup wait timeout
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162028,3 +162030,5 @@ phases:
     - src/pi-extension.ts
     - src/surfaces/pi-tools.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T06:45:35.729189Z'
