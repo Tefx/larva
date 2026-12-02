@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
-import { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, link, mkdir, mkdtemp, realpath, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ACTIVITY_WIRE_MAX_BYTES, fitsActivityWire, inspectSubagentActivity, mcpActivityResult, piActivityResult } from "../../src/activity/inspector.ts";
+import { inspectSubagentActivity, mcpActivityResult, piActivityResult } from "../../src/activity/inspector.ts";
 import type { ActivityReadQuery, ActivityResponse, ActivitySegment } from "../../src/core/types.ts";
 
 const day = "2026-08-21";
@@ -17,9 +18,9 @@ const header = line(headerRow);
 const call = (id: string, ids: string[], args: unknown = {}, timestamp = stamp, name = "tool") =>
   line({ type: "message", id, parentId: null, timestamp, message: { role: "assistant",
     content: ids.map(id => ({ type: "toolCall", id, name, arguments: args })) } });
-const result = (toolCallId: string, content: string, parentId: string, timestamp = later) =>
+const result = (toolCallId: string, content: unknown, parentId: string, timestamp = later, toolName = "tool") =>
   line({ type: "message", id: `result-${toolCallId}-${parentId}`, parentId, timestamp, message: {
-    role: "toolResult", toolCallId, toolName: "tool", content, isError: false,
+    role: "toolResult", toolCallId, toolName, content, isError: false,
   } });
 
 async function fixture(run: (home: string, path: string) => Promise<void>) {
@@ -32,17 +33,11 @@ async function fixture(run: (home: string, path: string) => Promise<void>) {
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
-function wireSizes(response: ActivityResponse) {
-  return [piActivityResult(response), mcpActivityResult(response)].map(envelope => Buffer.byteLength(JSON.stringify(envelope), "utf8"));
+function inspect(home: string, path: string, query: Omit<ActivityReadQuery, "task_id"> = {}) {
+  return inspectSubagentActivity(home, { task_id: path, ...query });
 }
 
-async function inspect(home: string, path: string, query: Omit<ActivityReadQuery, "task_id"> = {}) {
-  const response = await inspectSubagentActivity(home, { task_id: path, ...query });
-  assert.ok(wireSizes(response).every(size => size <= ACTIVITY_WIRE_MAX_BYTES));
-  return response;
-}
-
-function listing(value: Awaited<ReturnType<typeof inspectSubagentActivity>>) {
+function listing(value: ActivityResponse) {
   assert.equal(value.status, "success", JSON.stringify(value));
   assert.ok("items" in value);
   return value;
@@ -70,7 +65,8 @@ test("activity admits only canonical contained task IDs and rejects retired or m
   failed(await inspectSubagentActivity(home, { session_path: outside }), "LARVA_BAD_INPUT");
   failed(await inspectSubagentActivity(home, { task_id: path, session_path: path }), "LARVA_BAD_INPUT");
   failed(await inspectSubagentActivity(home, { task_id: path, limit: null }), "LARVA_BAD_INPUT");
-  failed(await inspect(home, path, { since_timestamp: "2026-02-30T00:00:00Z" }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { since_timestamp: "2026-08-21T10:00:00" }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { since_timestamp: "2026-13-21T10:00:00Z" }), "LARVA_BAD_INPUT");
   failed(await inspect(home, join(home, "\ud800.jsonl")), "LARVA_BAD_INPUT");
   await rm(path);
   await writeFile(path, header + call("recorded", ["inside"]));
@@ -83,116 +79,122 @@ test("activity admits only canonical contained task IDs and rejects retired or m
   await rm(path);
   failed(await inspect(alias, linked), "LARVA_SESSION_INVALID"); // dangling entry is not absence
   failed(await inspect(alias, path), "LARVA_SESSION_NOT_FOUND");
+  await rename(join(home, "state", "sessions"), join(home, "relocated"));
+  await writeFile(join(home, "relocated", "child.jsonl"), header + call("secret", ["relocated"]));
+  await symlink(join(home, "relocated"), join(home, "state", "sessions"), "dir");
+  failed(await inspect(home, path), "LARVA_SESSION_INVALID");
 }));
 
-test("byte-limited cursor drains the frozen window exactly once, then includes newly appended events", () => fixture(async (home, path) => {
-  const ids = Array.from({ length: 20 }, (_, index) => `id-${index}`);
-  const text = '漢😀"\\\n'.repeat(140);
-  await writeFile(path, header + call("entry", ids, { text }) + ids.map(id => result(id, text, "entry")).join(""));
-  let page = listing(await inspect(home, path, { limit: 20 }));
-  assert.ok(page.has_more && page.items.length > 0 && page.items.length < 20);
-  const seen = page.items.map(x => x.call_id);
-  await appendFile(path, call("arrived", ["arrival"]));
-  for (let i = 0; page.has_more; i++) {
-    assert.ok(i < 20);
-    page = listing(await inspect(home, path, { cursor: page.cursor, limit: 20 }));
-    assert.ok(page.items.length);
-    seen.push(...page.items.map(x => x.call_id));
+test("entry and preview bounds do not depend on envelope bytes or cut surrogate pairs", () => fixture(async (home, path) => {
+  const ids = Array.from({ length: 21 }, (_, index) => `id-${index}`);
+  const name = "漢".repeat(199) + "😀";
+  const text = "漢".repeat(499) + "😀" + "more";
+  await writeFile(path, header + call("entry", ids, {}, stamp, name)
+    + ids.map(id => result(id, [{ type: "text", text }, { type: "text", text: "later" }], "entry", later, name)).join(""));
+  failed(await inspect(home, path, { limit: 21 }), "LARVA_BAD_INPUT");
+  const response = listing(await inspect(home, path, { limit: 20 }));
+  assert.deepEqual(response.items.map(x => x.call_id), ids.slice(1));
+  assert.equal(response.has_more, false);
+  for (const item of response.items) {
+    assert.equal(item.action, name.slice(0, 199));
+    assert.equal(item.action_truncated, true);
+    assert.equal(item.result, text.slice(0, 499));
+    assert.equal(item.result_truncated, true);
   }
-  assert.deepEqual(seen, ids);
-  assert.deepEqual(listing(await inspect(home, path, { cursor: page.cursor })).items.map(x => x.call_id), ["arrival"]);
-  await writeFile(path, header + call("metadata", ["漢".repeat(4000)]));
-  const unpageable = await inspect(home, path);
-  failed(unpageable, "LARVA_SESSION_INVALID");
-  assert.ok(!("cursor" in unpageable));
+  const pi = piActivityResult(response);
+  assert.ok(Buffer.byteLength(pi.content[0].text) > 8192);
+  assert.deepEqual(JSON.parse(pi.content[0].text), JSON.parse(JSON.stringify(response)));
+  const mcp = mcpActivityResult(response);
+  assert.ok(Buffer.byteLength(JSON.stringify(mcp)) > 8192);
+  assert.deepEqual(mcp.structuredContent, response);
+  await appendFile(path, call("args-boundary", ["args"], "a".repeat(193) + "😀")
+    + call("exact-fit", ["fit"], "a".repeat(193)) + result("fit", "a".repeat(498) + "😀", "exact-fit"));
+  const [args, fit] = listing(await inspect(home, path, { cursor: response.cursor })).items;
+  assert.equal(args.action, `tool "${"a".repeat(193)}`);
+  assert.equal(args.action_truncated, true);
+  assert.equal(fit.action.length, 200);
+  assert.equal(fit.action_truncated, undefined);
+  assert.equal(fit.result, "a".repeat(498) + "😀");
+  assert.equal(fit.result_truncated, undefined);
 }));
 
-test("wire budget includes structured data and JSON-string escaping at the byte boundary", () => {
-  const response: ActivityResponse = { status: "success", cursor: "cursor", has_more: false,
-    items: [{ call_id: "tool-id", action: '😀漢\\"\n\ud800'.repeat(20) }] };
-  if (wireSizes(response)[0] % 2) response.items[0].action += "\n"; // Five escaped wire bytes in Pi.
-  const [initial] = wireSizes(response);
-  response.items[0].action += "a".repeat((ACTIVITY_WIRE_MAX_BYTES - initial) / 2);
-  assert.equal(wireSizes(response)[0], ACTIVITY_WIRE_MAX_BYTES);
-  assert.equal(fitsActivityWire(response), true);
-  assert.deepEqual(JSON.parse(piActivityResult(response).content[0].text), response);
-  assert.deepEqual(mcpActivityResult(response).structuredContent, response);
-  response.items[0].action += "a";
-  const [pi, mcp] = wireSizes(response);
-  assert.ok(pi > ACTIVITY_WIRE_MAX_BYTES && mcp <= ACTIVITY_WIRE_MAX_BYTES);
-  assert.equal(fitsActivityWire(response), false);
-});
+test("cursor drains a frozen call window exactly once before seeing new appends", () => fixture(async (home, path) => {
+  await writeFile(path, header + call("entry", ["initial"]));
+  const initial = listing(await inspect(home, path));
+  await appendFile(path, call("batch", ["a", "b", "c"]));
+  const first = listing(await inspect(home, path, { cursor: initial.cursor, limit: 1 }));
+  assert.equal(first.has_more, true);
+  assert.deepEqual(first.items.map(x => x.call_id), ["a"]);
+  await appendFile(path, call("arrived", ["arrival"]));
+  const rest = listing(await inspect(home, path, { cursor: first.cursor, limit: 2 }));
+  assert.equal(rest.has_more, false);
+  assert.deepEqual(rest.items.map(x => x.call_id), ["b", "c"]);
+  assert.deepEqual(listing(await inspect(home, path, { cursor: rest.cursor })).items.map(x => x.call_id), ["arrival"]);
+}));
 
-test("incremental pages include old-call results and filter inclusively on either endpoint", () => fixture(async (home, path) => {
+test("incremental pages do not replay old calls and filter new calls on either endpoint", () => fixture(async (home, path) => {
   await writeFile(path, header + call("old", ["late"]) + call("inside", ["matches-call"], {}, later)
     + call("excluded", ["other"], {}, later, "different"));
   const filter = { tool_name: "tool", since_timestamp: later, until_timestamp: later };
-  let page = listing(await inspect(home, path, { ...filter, limit: 1 }));
-  assert.deepEqual(page.items.map(x => [x.call_id, x.matched_by, x.update_type]), [["matches-call", "call_timestamp", undefined]]);
+  const initial = listing(await inspect(home, path, filter));
+  assert.deepEqual(initial.items.map(x => x.call_id), ["matches-call"]);
   await appendFile(path, call("new", ["new"], {}, later) + result("late", "at-boundary", "old")
-    + result("matches-call", "match retained", "inside", latest));
-  const cursor = page.cursor;
-  failed(await inspect(home, path, { cursor }), "LARVA_BAD_INPUT");
-  const updates: unknown[] = [];
-  do {
-    assert.ok(updates.length < 3);
-    page = listing(await inspect(home, path, { ...filter, cursor: page.cursor, limit: 1 }));
-    updates.push(...page.items.map(item => [item.call_id, item.result, item.update_type, item.matched_by]));
-  } while (page.has_more);
-  assert.deepEqual(updates, [["new", undefined, undefined, "call_timestamp"],
-    ["late", "at-boundary", "late_result", "result_timestamp"],
-    ["matches-call", "match retained", "late_result", "call_timestamp"]]);
+    + result("matches-call", "match retained", "inside", latest)
+    + call("new-result", ["result-hit"]) + result("result-hit", "new result", "new-result", later));
+  failed(await inspect(home, path, { cursor: initial.cursor }), "LARVA_BAD_INPUT");
+  const page = listing(await inspect(home, path, { ...filter, cursor: initial.cursor }));
+  assert.deepEqual(page.items.map(item => [item.call_id, item.result]), [["new", undefined], ["result-hit", "new result"]]);
   assert.deepEqual(listing(await inspect(home, path, { ...filter, cursor: page.cursor })).items, []);
+  assert.equal(JSON.parse(detail(await inspect(home, path, { tool_call_id: "late" })).segment?.text ?? "").content, "at-boundary");
 }));
 
-test("timestamp ranges and cursors distinguish sub-millisecond instants without rejecting equivalent spellings", () => fixture(async (home, path) => {
-  const at = (digit: number) => `${day}T10:00:00.123000000000000000${digit}Z`;
-  const filter = { since_timestamp: at(2), until_timestamp: at(2) };
-  await writeFile(path, header + call("before", ["result-hit"], {}, at(1)) + call("hit", ["call-hit"], {}, at(2))
-    + call("after", ["outside"], {}, at(3)) + result("result-hit", "included", "before", at(2)));
+test("timestamp ranges use native millisecond precision and bind equivalent instants to the same cursor", () => fixture(async (home, path) => {
+  const at = (millis: number) => `${day}T10:00:00.${millis}Z`;
+  const filter = { since_timestamp: at(123), until_timestamp: at(123) };
+  await writeFile(path, header + call("before", ["result-hit"], {}, at(122))
+    + call("hit", ["call-hit"], {}, `${day}T10:00:00.1239Z`) + call("after", ["outside"], {}, at(124))
+    + result("result-hit", "included", "before", at(123)));
   const page = listing(await inspect(home, path, filter));
-  assert.deepEqual(page.items.map(item => [item.call_id, item.matched_by]),
-    [["result-hit", "result_timestamp"], ["call-hit", "call_timestamp"]]);
-  failed(await inspect(home, path, { since_timestamp: at(3), until_timestamp: at(2) }), "LARVA_BAD_INPUT");
-  failed(await inspect(home, path, { ...filter, since_timestamp: at(1), cursor: page.cursor }), "LARVA_BAD_INPUT");
-  failed(await inspect(home, path, { ...filter, until_timestamp: at(3), cursor: page.cursor }), "LARVA_BAD_INPUT");
-  await appendFile(path, call("next", ["next"], {}, at(2)));
-  const sameInstant = `${day}T11:00:00.12300000000000000020+01:00`;
+  assert.deepEqual(page.items.map(item => item.call_id), ["result-hit", "call-hit"]);
+  failed(await inspect(home, path, { since_timestamp: at(124), until_timestamp: at(123) }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { ...filter, since_timestamp: at(122), cursor: page.cursor }), "LARVA_BAD_INPUT");
+  await appendFile(path, call("next", ["next"], {}, at(123)));
+  const sameInstant = `${day}T11:00:00.123+01:00`;
   assert.deepEqual(listing(await inspect(home, path, { since_timestamp: sameInstant, until_timestamp: sameInstant,
     cursor: page.cursor })).items.map(item => item.call_id), ["next"]);
+  const epoch = "1970-01-01T00:00:00Z";
+  await appendFile(path, call("epoch", ["epoch"], {}, epoch));
+  assert.deepEqual(listing(await inspect(home, path, { since_timestamp: epoch, until_timestamp: epoch })).items.map(item => item.call_id), ["epoch"]);
 }));
 
-test("cancellation stops at the current chunk during scan, selected-record read, and prefix rehash", () => fixture(async (home, path) => {
+test("cancellation stops the sequential scan while a chunk is in flight", () => fixture(async (home, path) => {
   await writeFile(path, header + call("entry", ["target"], { text: "x".repeat(256 * 1024) }));
-  for (const phase of ["readSnapshot", "savedSegment", "prefixDigest"]) {
-    const controller = new AbortController();
-    const reason = new Error(`Cancelled during ${phase}`);
-    let requests = 0;
-    // Observe real filesystem submissions: abort with the first chunk in flight.
-    const hook = createHook({ init(_id, type) {
-      if (type === "FSREQPROMISE" && new Error().stack?.includes(`at ${phase} (`)) {
-        if (++requests === 1) controller.abort(reason);
-      }
-    } }).enable();
-    try {
-      await assert.rejects(inspect(home, path, { tool_call_id: "target", segment_part: "args", signal: controller.signal }),
-        error => error === reason);
-      assert.equal(requests, 1, `${phase} must not submit another chunk after cancellation`);
-    } finally { hook.disable(); }
-  }
+  const controller = new AbortController();
+  const reason = new Error("Cancelled during transcript read");
+  let requests = 0;
+  const hook = createHook({ init(_id, type) {
+    if (type === "FSREQPROMISE" && new Error().stack?.includes("at readSnapshot (")) {
+      if (++requests === 1) controller.abort(reason);
+    }
+  } }).enable();
+  try {
+    await assert.rejects(inspect(home, path, { tool_call_id: "target", segment_part: "args", signal: controller.signal }),
+      error => error === reason);
+    assert.equal(requests, 1);
+  } finally { hook.disable(); }
 }));
 
 test("timestamp filtering preserves result ambiguity when only one endpoint is in range", () => fixture(async (home, path) => {
   await writeFile(path, header + call("early", ["match"])
     + result("match", "outside", "early", stamp) + result("match", "inside", "early", later));
   const [item] = listing(await inspect(home, path, { since_timestamp: later, until_timestamp: later })).items;
-  assert.equal(item.matched_by, "result_timestamp");
+  assert.equal(item.call_id, "match");
   assert.equal(item.result_state, "ambiguous");
   assert.equal(item.result_candidates_count, 2);
   assert.equal(item.result, undefined);
 }));
 
-test("duplicate call selectors and zero-based result indexes follow recorded ancestry", () => fixture(async (home, path) => {
+test("duplicate call selectors and result indexes use file order with direct-parent disambiguation", () => fixture(async (home, path) => {
   await writeFile(path, header + call("branch-a", ["same", "unique"]) + call("branch-b", ["same"])
     + result("same", "first-a", "branch-a") + result("same", "only-b", "branch-b") + result("same", "second-a", "branch-a"));
   const exact = { tool_call_id: "same" };
@@ -210,17 +212,41 @@ test("duplicate call selectors and zero-based result indexes follow recorded anc
   assert.equal(second.call_location.entry_id, "branch-b");
   assert.equal(JSON.parse(second.segment?.text ?? "").content, "only-b");
   failed(await inspect(home, path, { ...exact, entry_id: "branch-b", result_index: 1 }), "LARVA_BAD_INPUT");
-  await appendFile(path, result("same", "unresolved", "missing-parent"));
+  await appendFile(path, result("same", "unresolved", "missing-parent") + result("same", "next-b", "branch-b") + call("later-branch", ["same"]));
   const unresolved = detail(await inspect(home, path, { ...exact, disambiguation_index: 1 }));
-  assert.equal(unresolved.result_association, "ambiguous");
-  assert.equal(unresolved.unassociated_results_count, 1);
+  assert.equal(unresolved.result_state, "ambiguous");
   assert.equal(unresolved.segment, undefined);
+  assert.deepEqual(unresolved.result_candidates?.map(c => [c.index, c.parent_id]), [[0, "branch-b"], [1, "missing-parent"], [2, "branch-b"]]);
+  for (const [result_index, content] of [[1, "unresolved"], [2, "next-b"]] as const) {
+    const explicit = detail(await inspect(home, path, { ...exact, entry_id: "branch-b", result_index }));
+    assert.equal(JSON.parse(explicit.segment?.text ?? "").content, content);
+  }
+  assert.equal(detail(await inspect(home, path, { ...exact, entry_id: "later-branch" })).result_state, "not_observed");
+  await appendFile(path, [3, 4, 5, 6].map(index => result("same", `candidate ${index}`, "branch-b")).join(""));
+  const highIndex = detail(await inspect(home, path, { ...exact, entry_id: "branch-b", result_index: 6 }));
+  assert.equal(highIndex.result_candidates?.length, 5);
+  assert.equal(highIndex.result_candidates_count, 7);
+  assert.ok(highIndex.segment);
+  assert.equal(JSON.parse(highIndex.segment.text).content, "candidate 6");
+  failed(await inspect(home, path, { ...exact, entry_id: "branch-b", result_index: 5,
+    source_version: highIndex.segment.source_version }), "LARVA_BAD_INPUT");
+}));
+
+test("entry_id does not choose between duplicate call blocks in one entry", () => fixture(async (home, path) => {
+  await writeFile(path, header + call("target", ["same", "same"]) + result("same", "not uniquely attributable", "target"));
+  const ambiguous = await inspect(home, path, { tool_call_id: "same", entry_id: "target" });
+  assert.equal(ambiguous.status, "ambiguous");
+  assert.deepEqual(ambiguous.candidates.map(c => [c.index, c.content_index]), [[0, 0], [1, 1]]);
+  const candidate = detail(await inspect(home, path, { tool_call_id: "same", disambiguation_index: 1 }));
+  assert.equal(candidate.result_state, "ambiguous");
+  assert.equal(candidate.result_candidates_count, 1);
+  assert.equal(candidate.segment, undefined);
 }));
 
 test("oversized records in sessions larger than 128 MiB do not abort a filtered one-item scan", () => fixture(async (home, path) => {
   await writeFile(path, header + call("first", ["same"], {}, stamp, "other") + call("before-gap", ["old"]));
   await truncate(path, 129 * 1024 * 1024); // Sparse oversized record, terminated below.
-  await appendFile(path, "\n" + result("old", "unproven across gap", "omitted-parent")
+  await appendFile(path, "\n" + result("old", "matched by ID across gap", "omitted-parent")
     + call("target", ["same"], { text: "x".repeat(250) })
     + line({ type: "custom", id: "intermediate", parentId: "target" })
     + result("same", "verified", "intermediate") + call("too-late", ["out-of-range"], {}, latest)
@@ -234,32 +260,12 @@ test("oversized records in sessions larger than 128 MiB do not abort a filtered 
   assert.equal(item.disambiguation_index, 1); // Full exact-lookup index, even under a tool filter.
   assert.equal(item.action.length, 200);
   assert.equal(item.action_truncated, true);
-  assert.equal(item.matched_by, "result_timestamp");
   assert.equal(item.result, "verified");
-  assert.equal(item.update_type, undefined);
   const old = detail(await inspect(home, path, { tool_call_id: "old" }));
-  assert.equal(old.result_association, "ambiguous");
-  assert.equal(old.unassociated_results_count, 1);
-  assert.equal(old.segment, undefined);
+  assert.equal(JSON.parse(old.segment?.text ?? "").content, "matched by ID across gap");
 }));
 
-test("a single matching call still requires a unique, earlier parent chain", () => fixture(async (home, path) => {
-  await writeFile(path, header + call("target", ["unique"]) + call("other-branch", ["different"])
-    + result("unique", "wrong branch", "other-branch")
-    + line({ type: "custom", id: "link", parentId: "target" })
-    + result("unique", "proved", "link")
-    + line({ type: "custom", id: "link", parentId: "target" })
-    + result("unique", "duplicate link", "link", latest));
-  const exact = { tool_call_id: "unique" };
-  const callDetail = detail(await inspect(home, path, exact));
-  assert.equal(callDetail.unassociated_results_count, 2);
-  assert.equal(callDetail.result_candidates_count, 3);
-  assert.equal(callDetail.segment, undefined);
-  const verified = detail(await inspect(home, path, { ...exact, result_index: 1 }));
-  assert.equal(JSON.parse(verified.segment?.text ?? "").content, "proved");
-}));
-
-test("activity uses the shared Pi header admission and requires a complete session ID", () => fixture(async (home, path) => {
+test("activity checks Pi header admission and requires a complete session ID", () => fixture(async (home, path) => {
   for (const invalid of [{ cwd: "relative" }, { cwd: "/bad\0cwd" }, { cwd: undefined }, { version: 1 }, { id: undefined }]) {
     await writeFile(path, line({ ...headerRow, ...invalid }) + call("entry", ["id"]));
     failed(await inspect(home, path), "LARVA_SESSION_INVALID");
@@ -270,11 +276,12 @@ test("activity uses the shared Pi header admission and requires a complete sessi
   assert.equal(listing(await inspect(home, path)).items[0].call_id, "id");
 }));
 
-test("UTF-16 segments bind exact selections and validate the consumed prefix across append and rewrite", () => fixture(async (home, path) => {
+test("UTF-16 segments bind exact selections and remain pinned across append", () => fixture(async (home, path) => {
   const content = { value: "😀漢" + '\\"漢😀'.repeat(2000) };
   await writeFile(path, header + call("entry", ["a", "b"], content) + result("a", "result", "entry"));
   const query = { tool_call_id: "a", segment_part: "args" as const };
   const expected = JSON.stringify(content);
+  failed(await inspect(home, path, { ...query, length: 4001 }), "LARVA_BAD_INPUT");
   const split = expected.indexOf("😀") + 1;
   const first = detail(await inspect(home, path, { ...query, length: split })).segment;
   assert.ok(first);
@@ -296,7 +303,8 @@ test("UTF-16 segments bind exact selections and validate the consumed prefix acr
     const segment: ActivitySegment | undefined = detail(await inspect(home, path, {
       ...query, offset, length: 4000, source_version: first.source_version,
     })).segment;
-    assert.ok(segment && segment.length > 0);
+    assert.ok(segment && segment.length > 0 && segment.length <= 4000);
+    if (expected.length - offset >= 4000) assert.ok(segment.length >= 3999);
     assert.equal(segment.offset, offset);
     assert.equal(segment.source_version, first.source_version);
     assert.equal(segment.total_chars, expected.length);
@@ -306,30 +314,47 @@ test("UTF-16 segments bind exact selections and validate the consumed prefix acr
     assert.equal(segment.continuation_offset, segment.has_more ? offset : undefined);
   }
   assert.equal(text, expected);
-  const copy = `${path}.replacement`;
-  await writeFile(copy, header + call("entry", ["a", "b"], content) + result("a", "result", "entry") + call("new-entry", ["a"]));
-  await rename(copy, path);
-  failed(await inspect(home, path, { ...query, offset: pairStart, source_version: first.source_version }), "LARVA_SESSION_INVALID");
-  const replaced = detail(await inspect(home, path, { ...query, disambiguation_index: 0, length: split })).segment;
-  assert.ok(replaced);
-  await writeFile(path, header + call("entry", ["a", "b"], { value: content.value.replace("漢", "字") }) + result("a", "result", "entry") + call("new-entry", ["a"]));
-  failed(await inspect(home, path, { ...query, disambiguation_index: 0, offset: pairStart, source_version: replaced.source_version }), "LARVA_SESSION_INVALID");
 }));
 
-test("exact lookup preserves identities when they fit and fails within the wire cap when they do not", () => fixture(async (home, path) => {
-  const id = '漢"'.repeat(220), name = '😀\\'.repeat(220);
-  await writeFile(path, header + call("entry", [id], { text: "漢".repeat(4000) }, stamp, name));
-  const expanded = detail(await inspect(home, path, { tool_call_id: id, segment_part: "args", length: 4000 }));
-  assert.equal(expanded.call_id, id);
-  assert.equal(expanded.tool_name, name);
-  assert.ok(expanded.segment?.has_more);
-  for (const [oversizedId, oversizedName] of [["漢".repeat(2500), "tool"], ["id", '😀\\'.repeat(1800)]]) {
-    await writeFile(path, header + call("entry", [oversizedId], {}, stamp, oversizedName));
-    for (const segment_part of ["args", "result"] as const) {
-      const response = await inspect(home, path, { tool_call_id: oversizedId, segment_part });
-      assert.match(failed(response, "LARVA_SESSION_INVALID").message, /metadata exceeds the wire byte limit/);
+test("cursor and source version bind the path, device, inode and last complete byte offset", () => fixture(async (home, path) => {
+  const original = header + call("entry", ["id"], { text: "original" });
+  await writeFile(path, original);
+  const query = { tool_call_id: "id", segment_part: "args" as const };
+  const { cursor } = listing(await inspect(home, path));
+  const segment = detail(await inspect(home, path, { ...query, length: 1 })).segment;
+  assert.ok(segment);
+  const { dev, ino } = await stat(path, { bigint: true });
+  const checkStale = async (target = path, transform = (token: string) => token) => {
+    for (const response of [await inspect(home, target, { cursor: transform(cursor) }),
+      await inspect(home, target, { ...query, offset: 1, source_version: transform(segment.source_version) })]) {
+      assert.match(failed(response, "LARVA_SESSION_INVALID").message, /snapshot changed/);
     }
-  }
+  };
+  // Change only the device in the identity represented by a real token; no test mounts needed.
+  await checkStale(path, token => {
+    const data = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
+    const fingerprint = (device: bigint) => createHash("sha256").update(JSON.stringify([path, String(device), String(ino)])).digest("hex");
+    assert.equal(data.file, fingerprint(dev));
+    data.file = fingerprint(dev + 1n);
+    return Buffer.from(JSON.stringify(data)).toString("base64url");
+  });
+  const alias = join(home, "state", "sessions", "hardlink.jsonl");
+  await link(path, alias);
+  await checkStale(alias);
+  // Same-size edits on the same inode are not content-digest checked.
+  await writeFile(path, original.replace("original", "modified"));
+  assert.equal((await stat(path, { bigint: true })).ino, ino);
+  assert.deepEqual(listing(await inspect(home, path, { cursor })).items, []);
+  const continued = detail(await inspect(home, path, { ...query, offset: 1, source_version: segment.source_version })).segment;
+  assert.ok(continued);
+  assert.deepEqual(JSON.parse(segment.text + continued.text), { text: "modified" });
+  await truncate(path, Buffer.byteLength(original) - 1);
+  await checkStale();
+  const replacement = `${path}.replacement`;
+  await writeFile(replacement, original);
+  await rename(replacement, path);
+  assert.notEqual((await stat(path, { bigint: true })).ino, ino);
+  await checkStale();
 }));
 
 test("compact projection preserves result flags while detail returns the saved result message", () => fixture(async (home, path) => {

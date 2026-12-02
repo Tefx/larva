@@ -1,21 +1,19 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, stat, type FileHandle } from "node:fs/promises";
+import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
+import { basename, dirname, isAbsolute } from "node:path";
 import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
-import { isCanonicalSessionPathSyntax } from "../core/paths.ts";
+import { getLarvaHomePaths, isCanonicalSessionPathSyntax } from "../core/paths.ts";
 import { isRecord } from "../core/predicates.ts";
-import type {
-  ActivityCallDetail, ActivityCallItem, ActivityLocation, ActivityReadQuery, ActivityResponse, ActivitySegment,
-} from "../core/types.ts";
-import { isErrno } from "../store/capsule.ts";
-import { readSessionHeader, resolveCanonicalSessionPath } from "../store/session-index.ts";
+import type { ActivityCallDetail, ActivityCallItem, ActivityLocation, ActivityReadQuery, ActivityResponse } from "../core/types.ts";
+import { canonicalPath, isErrno, requireStateDirectory } from "../store/bounded-read.ts";
+import { MAX_SESSION_NAME_BYTES } from "../store/session-index.ts";
 
-export const ACTIVITY_WIRE_MAX_BYTES = 8192;
 const READ_BYTES = 64 * 1024;
 const HEADER_BYTES = 1024 * 1024;
 const RECORD_BYTES = 8 * 1024 * 1024;
 const ACTION_CHARS = 200;
-const JOIN_STEPS = 1_000_000;
+const RESULT_CHARS = 500;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -25,23 +23,11 @@ function badInput(message: string): never { throw new LarvaError("LARVA_BAD_INPU
 function invalidSession(message: string): never { throw new LarvaError("LARVA_SESSION_INVALID", message); }
 function stale(): never { return invalidSession("The recorded session snapshot changed."); }
 
-type Timestamp = readonly [wholeMilliseconds: number, fraction: string];
-
-function timestamp(value: unknown): Timestamp | undefined {
-  if (typeof value !== "string" || value.length > 128) return;
-  const match = /^(\d{4})-(\d\d)-(\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
-  if (!match) return;
-  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
-  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) return;
-  const ms = Date.parse(value.slice(0, 19) + match[5]);
-  // Canonicalize equal instants for cursor binding without rounding fractional digits.
-  if (Number.isFinite(ms)) return [ms, (match[4] ?? "").replace(/0+$/, "")];
-}
-
-function compareTime([a, fractionA]: Timestamp, [b, fractionB]: Timestamp): number {
-  return a - b || (fractionA < fractionB ? -1 : fractionA > fractionB ? 1 : 0);
+function timestamp(value: unknown): number | undefined {
+  if (typeof value !== "string" || value.length > 128
+      || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return;
+  const time = Date.parse(value);
+  if (Number.isFinite(time)) return time;
 }
 
 const queryKeys = {
@@ -50,9 +36,9 @@ const queryKeys = {
   offset: true, length: true, source_version: true, signal: true,
 } satisfies Record<keyof ActivityReadQuery, true>;
 
-type Position = [eventOffset: number, callOffset: number, contentIndex: number];
-const compare = (a: Position, b: Position) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-type Source = { file: string; end: number; digest: string };
+type Position = [callOffset: number, contentIndex: number];
+const compare = (a: Position, b: Position) => a[0] - b[0] || a[1] - b[1];
+type Source = { file: string; end: number };
 type Cursor = Source & { filter: string; base: number; after?: Position };
 type Version = Source & { selection: string };
 const encode = (value: Cursor | Version) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -64,13 +50,12 @@ function token(value: unknown, extraKeys: string[]): Record<string, unknown> & S
   let data: unknown;
   try { data = JSON.parse(Buffer.from(value, "base64url").toString("utf8")); }
   catch { badInput("Invalid activity continuation token."); }
-  const keys = ["file", "end", "digest", ...extraKeys];
+  const keys = ["file", "end", ...extraKeys];
   if (!isRecord(data) || Object.keys(data).some(key => !keys.includes(key)) || !uint(data.end)
-      || typeof data.file !== "string" || !/^[a-f0-9]{64}$/.test(data.file)
-      || typeof data.digest !== "string" || !/^[a-f0-9]{64}$/.test(data.digest)) {
+      || typeof data.file !== "string" || !/^[a-f0-9]{64}$/.test(data.file)) {
     badInput("Invalid activity continuation fields.");
   }
-  return { ...data, file: data.file, end: data.end, digest: data.digest };
+  return { ...data, file: data.file, end: data.end };
 }
 
 function parse(input: unknown) {
@@ -94,31 +79,30 @@ function parse(input: unknown) {
   if (segment_part !== undefined && segment_part !== "args" && segment_part !== "result") badInput("Invalid segment_part.");
   const since = timestamp(since_timestamp), until = timestamp(until_timestamp);
   if ((since_timestamp !== undefined && since === undefined) || (until_timestamp !== undefined && until === undefined)
-      || (since && until && compareTime(since, until) > 0)) badInput("Expected an ordered range of timezone-qualified ISO timestamps.");
+      || (since !== undefined && until !== undefined && since > until)) badInput("Expected an ordered range of timezone-qualified ISO timestamps.");
   if (tool_call_id === undefined) {
     if ([entry_id, disambiguation_index, result_index, segment_part, input.offset, input.length, source_version]
       .some(value => value !== undefined)) badInput("Detail parameters require tool_call_id.");
   } else if ([cursor, tool_name, since, until].some(value => value !== undefined)) {
     badInput("Exact lookup does not take listing parameters.");
   }
-  const filter = hash(JSON.stringify([tool_name ?? null, since ?? null, until ?? null]));
+  const filter = hash(JSON.stringify([tool ?? null, since ?? null, until ?? null]));
   let page: Cursor | undefined;
   if (cursor !== undefined) {
     const data = token(cursor, ["filter", "base", "after"]);
     const { base, after } = data;
     if (data.filter !== filter || !uint(base) || base > data.end
-        || (after !== undefined && (!Array.isArray(after) || after.length !== 3 || !after.every(uint)
-          || after[0] >= data.end || after[1] > after[0])) || (after === undefined && base !== data.end)) {
+        || (after !== undefined && (!Array.isArray(after) || after.length !== 2 || !after.every(uint)
+          || after[0] < base || after[0] >= data.end)) || (after === undefined && base !== data.end)) {
       badInput("Cursor does not match this activity query or position.");
     }
-    page = { file: data.file, digest: data.digest, end: data.end, filter, base,
-      after: after === undefined ? undefined : [after[0], after[1], after[2]] };
+    page = { file: data.file, end: data.end, filter, base, after: after && [after[0], after[1]] };
   }
   let version: Version | undefined;
   if (source_version !== undefined) {
     const data = token(source_version, ["selection"]);
     if (typeof data.selection !== "string" || !/^[a-f0-9]{64}$/.test(data.selection)) badInput("Invalid source_version selection.");
-    version = { file: data.file, digest: data.digest, end: data.end, selection: data.selection };
+    version = { file: data.file, end: data.end, selection: data.selection };
   }
   if (offset > 0 && !version) badInput("Continued segments require source_version.");
   const part: "args" | "result" = segment_part ?? "result";
@@ -127,11 +111,12 @@ function parse(input: unknown) {
 }
 type Query = ReturnType<typeof parse>;
 
-type Provenance = { location: ActivityLocation; timestamp?: string; inRange: boolean; messageTime?: number; recordDigest?: string };
-type Call = Provenance & { location: ActivityLocation & { content_index: number }; id: string; name: string;
-  index: number; action: string; results: { result: Result; uncertain: boolean }[]; uncertain: number };
+type Provenance = { location: ActivityLocation; timestamp?: string; inRange: boolean; messageTime?: number };
+type Action = Pick<ActivityCallItem, "action" | "action_truncated">;
+type Call = Provenance & Action & { location: ActivityLocation & { content_index: number }; id: string; name: string;
+  index: number; results: Result[]; matches: Matches; unresolvedStart: number };
 type Result = Provenance & { preview: Omit<ActivityCallItem, "call_id" | "action"> };
-type Ancestor = { parent?: Ancestor; calls: Call[] };
+type Matches = { only?: Call | null; byEntry: Map<string, Call | null>; unresolved: Result[]; lastInRange: number };
 type Diagnostics = NonNullable<ActivityResponse["diagnostics"]>;
 
 function record(bytes: Buffer): { value: unknown } | { kind: string; message: string } {
@@ -142,6 +127,27 @@ function record(bytes: Buffer): { value: unknown } | { kind: string; message: st
   catch { return { kind: "malformed_json", message: "Malformed JSON record." }; }
 }
 
+function serialize(value: unknown): string {
+  try { return JSON.stringify(value); }
+  catch { return invalidSession("Recorded payload exceeds the supported JSON nesting depth."); }
+}
+
+function splitsPair(text: string, at: number): boolean {
+  const before = text.charCodeAt(at - 1), after = text.charCodeAt(at);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+function previewPrefix(text: string, length: number): string {
+  return text.slice(0, splitsPair(text, length) ? length - 1 : length);
+}
+
+function actionPreview(name: string, args: unknown): Action {
+  const remaining = ACTION_CHARS - name.length - 1;
+  if (remaining < 0) return { action: previewPrefix(name, ACTION_CHARS), action_truncated: true };
+  const text = serialize(args);
+  return { action: `${name} ${previewPrefix(text, remaining)}`, action_truncated: text.length > remaining || undefined };
+}
+
 function substantialDetails(details: unknown): boolean {
   if (isRecord(details)) return Object.entries(details).some(([key, value]) =>
     key !== "truncated" && key !== "fullOutputPath" && value != null
@@ -150,17 +156,17 @@ function substantialDetails(details: unknown): boolean {
   return typeof details === "number" || typeof details === "boolean";
 }
 
-// Detach bounded previews from large V8 string slices without replacing lone surrogates.
-const detached = (value: string): string => Buffer.from(value, "utf16le").toString("utf16le");
-
 function resultPreview(content: string | unknown[], details: unknown, isError: boolean | undefined): Result["preview"] {
   let text = "", chars = 0, pieces = 0;
   let hasImage = false, nonText = false;
   for (const part of typeof content === "string" ? [content] : content) {
     const value = typeof part === "string" ? part : isRecord(part) && part.type === "text" ? part.text : undefined;
     if (typeof value === "string") {
-      if (pieces++ && chars++ < 500) text += "\n";
-      text += value.slice(0, Math.max(0, 500 - chars));
+      if (pieces++ > 0) {
+        if (chars < RESULT_CHARS) text += "\n";
+        chars++;
+      }
+      if (chars < RESULT_CHARS) text += previewPrefix(value, RESULT_CHARS - chars);
       chars += value.length;
     } else if (isRecord(part) && part.type === "image") hasImage = true;
     else if (part != null) nonText = true;
@@ -169,26 +175,29 @@ function resultPreview(content: string | unknown[], details: unknown, isError: b
   const nested = isRecord(details) && isRecord(details.truncation) ? details.truncation.truncated : undefined;
   const upstream = top === true || nested === true ? true : top === false || nested === false ? false : undefined;
   const hasDetails = substantialDetails(details);
-  return { result: detached(text), is_error: isError, result_truncated: chars > 500 || hasImage || nonText || hasDetails || undefined,
+  return { result: text, is_error: isError, result_truncated: chars > RESULT_CHARS || hasImage || nonText || hasDetails || undefined,
     has_image: hasImage || undefined, non_text: nonText || undefined, has_details: hasDetails || undefined, upstream_truncated: upstream };
 }
 
-// Retain compact projections and backward-only ancestry links, not raw rows.
-async function readSnapshot(file: FileHandle, size: number, q: Query,
-  header: Awaited<ReturnType<typeof readSessionHeader>>, prior?: Source) {
-  const pagingBase = q.page?.base ?? 0;
-  const byId = new Map<string, { count: number; calls: Call[] }>();
-  const entries = new Map<string, Ancestor | undefined>();
+function callMatches(call: Call, q: Query): boolean {
+  return (q.callIndex === undefined || q.callIndex === call.index) && (q.entryId === undefined || q.entryId === call.location.entry_id);
+}
+
+// Keep projections and at most one saved payload, all from the same sequential scan.
+async function readSnapshot(file: FileHandle, size: number, q: Query, prior?: Source) {
+  const base = q.page?.base ?? 0;
+  const byId = new Map<string, { count: number; calls: Call[]; byName: Map<string, Matches> }>();
   const diagnostics: Diagnostics = [];
-  let diagnosticCount = 0, remainingAmbiguous = JOIN_STEPS;
+  let diagnosticCount = 0;
   const diagnose = (kind: string, message: string, location: ActivityLocation) => {
     diagnosticCount++;
     if (diagnostics.length < 5) diagnostics.push({ kind, message, byte_offset: location.byte_offset,
       line_byte_length: location.line_byte_length, line_number: location.line_number, content_index: location.content_index });
   };
-  const inRange = (time: Timestamp | undefined) => (!q.since && !q.until)
-    || (time !== undefined && (!q.since || compareTime(time, q.since) >= 0) && (!q.until || compareTime(time, q.until) <= 0));
-  let sessionId: string | undefined;
+  const inRange = (time: number | undefined) => (q.since === undefined && q.until === undefined)
+    || (time !== undefined && (q.since === undefined || time >= q.since) && (q.until === undefined || time <= q.until));
+  let sessionId: string | undefined, selectedCall: Call | undefined, argsValue: unknown;
+  let selectedResult: { result: Result; message?: Record<string, unknown> } | undefined;
   const accept = (parts: Buffer[], location: ActivityLocation) => {
     const bytes = parts.length === 1 ? parts[0] : parts.length > 1 ? Buffer.concat(parts, location.line_byte_length) : undefined;
     const parsed = bytes ? record(bytes) : { kind: "oversized_record", message: "Record exceeds the inspection byte limit." };
@@ -199,39 +208,26 @@ async function readSnapshot(file: FileHandle, size: number, q: Query,
     }
     const row = parsed.value;
     if (location.line_number === 1) {
-      // Reconcile the shared header reader with the bytes on the scan's open
-      // descriptor. Activity additionally needs the session ID and a newline.
-      if (!isRecord(row) || row.type !== "session" || !nonempty(row.id)) invalidSession("Pi session header lacks an ID.");
-      if (row.version !== header.version || row.cwd !== header.cwd) stale();
+      if (!isRecord(row) || row.type !== "session" || !nonempty(row.id) || (row.version !== 2 && row.version !== 3)
+          || typeof row.cwd !== "string" || !isAbsolute(row.cwd) || row.cwd.includes("\0")) invalidSession("Invalid Pi session header.");
       sessionId = row.id;
       return;
     }
     if (!isRecord(row)) { diagnose("malformed_record", "Record must be an object.", location); return; }
-    if (nonempty(row.id)) location.entry_id = row.id;
-    if (typeof row.parentId === "string" || row.parentId === null) location.parent_id = row.parentId;
-    // Resolve a parent against the preceding records only. A missing or
-    // duplicate parent cuts the chain; a later duplicate cannot rewrite an
-    // already observed link. Non-call entries can share their parent's link.
-    const parent = typeof location.parent_id === "string" ? entries.get(location.parent_id) : undefined;
-    const id = location.entry_id;
-    const unique = id !== undefined && !entries.has(id);
-    if (id !== undefined) entries.set(id, unique ? parent : undefined);
     if (row.type !== "message") return;
     const m = row.message;
     if (!isRecord(m)) { diagnose("malformed_record", "Missing message payload.", location); return; }
     if (m.role !== "assistant" && m.role !== "toolResult") return;
+    if (nonempty(row.id)) location.entry_id = row.id;
+    if (typeof row.parentId === "string" || row.parentId === null) location.parent_id = row.parentId;
     const time = timestamp(row.timestamp);
     if (!location.entry_id || time === undefined || (row.parentId !== undefined && location.parent_id === undefined)) {
       diagnose("malformed_provenance", "Missing or invalid recorded provenance.", location);
     }
     const provenance = { location, inRange: inRange(time), timestamp: time === undefined ? undefined : String(row.timestamp),
       messageTime: typeof m.timestamp === "number" && Number.isFinite(m.timestamp) ? m.timestamp : undefined };
-    let digest: string | undefined;
-    const recordDigest = (id: string) => id === q.callId && bytes
-      ? (digest ??= createHash("sha256").update(bytes).digest("hex")) : undefined;
     if (m.role === "assistant") {
       if (!Array.isArray(m.content)) { diagnose("malformed_record", "Assistant content must be an array.", location); return; }
-      const ancestor: Ancestor = { parent, calls: [] };
       for (const [contentIndex, block] of m.content.entries()) {
         if (!isRecord(block) || block.type !== "toolCall") continue;
         const callLocation = { ...location, content_index: contentIndex };
@@ -241,64 +237,46 @@ async function readSnapshot(file: FileHandle, size: number, q: Query,
         }
         if (q.callId !== undefined && q.callId !== block.id) continue;
         let group = byId.get(block.id);
-        if (!group) byId.set(block.id, group = { count: 0, calls: [] });
+        if (!group) byId.set(block.id, group = { count: 0, calls: [], byName: new Map() });
         // Listing filters must not renumber exact-lookup indexes.
         const index = group.count++;
         if (q.tool !== undefined && q.tool !== block.name) continue;
-        const action = q.callId !== undefined ? "" : detached(block.name.length >= ACTION_CHARS + 1
-          ? block.name.slice(0, ACTION_CHARS + 1)
-          : `${block.name} ${serialize(block.arguments).slice(0, ACTION_CHARS - block.name.length)}`);
-        const call: Call = { ...provenance, location: callLocation, id: block.id, name: block.name,
-          index, action, recordDigest: recordDigest(block.id), results: [], uncertain: 0 };
+        let matches = group.byName.get(block.name);
+        if (!matches) group.byName.set(block.name, matches = { byEntry: new Map(), unresolved: [], lastInRange: -1 });
+        const action = q.callId === undefined && location.byte_offset >= base
+          ? actionPreview(block.name, block.arguments) : { action: "" };
+        const call: Call = { ...provenance, ...action, location: callLocation, id: block.id, name: block.name, index,
+          results: [], matches, unresolvedStart: matches.unresolved.length };
         group.calls.push(call);
-        ancestor.calls.push(call);
+        matches.only = matches.only === undefined ? call : null;
+        const id = location.entry_id;
+        if (id !== undefined) matches.byEntry.set(id, matches.byEntry.has(id) ? null : call);
+        if (q.callId !== undefined && !selectedCall && callMatches(call, q)) {
+          selectedCall = call;
+          if (q.part === "args") argsValue = block.arguments;
+        }
       }
-      if (unique && ancestor.calls.length) entries.set(id, ancestor);
     } else if (nonempty(m.toolCallId) && nonempty(m.toolName) && (typeof m.content === "string" || Array.isArray(m.content))
         && (m.isError === undefined || typeof m.isError === "boolean")) {
-      if ((q.tool !== undefined && q.tool !== m.toolName) || location.byte_offset < pagingBase) return;
-      const { toolCallId, toolName, content, details, isError } = m;
-      const group = byId.get(toolCallId);
-      if (!group?.calls.length) return;
-      let remaining = JOIN_STEPS;
-      const step = () => {
-        if (--remaining < 0) invalidSession("Activity association exceeds the inspection work limit.");
-      };
-      let assigned: Call | undefined;
-      ancestry: for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
-        for (const call of ancestor.calls) {
-          step();
-          if (call.id !== toolCallId || call.name !== toolName) continue;
-          // A duplicate match in this entry is not resolved by older ancestors.
-          if (assigned) { assigned = undefined; break ancestry; }
-          assigned = call;
-        }
-        if (assigned) break;
+      const matches = byId.get(m.toolCallId)?.byName.get(m.toolName);
+      if (!matches) return;
+      // A direct parent can distinguish duplicate IDs. Otherwise keep the
+      // unresolved result once, available for explicit selection, not as proof.
+      const parent = location.parent_id;
+      const call = matches.only ?? (typeof parent === "string" ? matches.byEntry.get(parent) : undefined);
+      const result: Result = { ...provenance, preview: resultPreview(m.content, m.details, m.isError) };
+      if (selectedCall?.matches === matches && (!call || call === selectedCall)
+          && resultCount(selectedCall) === (q.resultIndex ?? 0)) {
+        selectedResult = { result, message: q.part === "result" ? m : undefined };
       }
-      // Old calls only need newly observed events that match at either endpoint.
-      // For new calls, out-of-range results still count for disambiguation.
-      let result: Result | undefined;
-      const attach = (call: Call, uncertain: boolean) => {
-        if (call.location.byte_offset < pagingBase && !call.inRange && !provenance.inRange) return;
-        result ??= { ...provenance, preview: {}, recordDigest: recordDigest(toolCallId) };
-        if (result.preview.result === undefined && (q.callId !== undefined || (!uncertain && (call.inRange || provenance.inRange)))) {
-          result.preview = resultPreview(content, details, isError);
-        }
-        if (uncertain) {
-          if (--remainingAmbiguous < 0) invalidSession("Activity association exceeds the inspection work limit.");
-          call.uncertain++;
-        }
-        call.results.push({ result, uncertain });
-      };
-      if (assigned) attach(assigned, false);
-      else for (const call of group.calls) {
-        step();
-        if (call.name === toolName) attach(call, true);
+      if (call) call.results.push(result);
+      else {
+        if (result.inRange) matches.lastInRange = matches.unresolved.length;
+        matches.unresolved.push(result);
       }
     } else diagnose("malformed_record", "Tool result requires an ID, name, content and an optional boolean error marker.", location);
   };
-  let hasher = createHash("sha256"), pendingHash: typeof hasher | undefined;
-  let pos = 0, end = 0, line = 0, pending = 0, priorVerified = !prior, sawBase = pagingBase === 0;
+  let pos = 0, end = 0, line = 0, pending = 0, sawPrior = !prior, sawBase = base === 0;
   let parts: Buffer[] = [];
   q.signal?.throwIfAborted();
   while (pos < size) {
@@ -312,21 +290,13 @@ async function readSnapshot(file: FileHandle, size: number, q: Query,
       const next = nl === -1 ? bytesRead : nl + 1;
       const piece = chunk.subarray(from, next);
       pending += piece.length;
-      if (nl === -1) (pendingHash ??= hasher.copy()).update(piece);
-      else {
-        if (pendingHash) { hasher = pendingHash; pendingHash = undefined; }
-        hasher.update(piece);
-      }
       if (pending <= (line === 0 ? HEADER_BYTES + 1 : RECORD_BYTES)) parts.push(piece);
       else parts = [];
       if (nl !== -1) {
         const location = { byte_offset: end, line_number: ++line, line_byte_length: pending };
         end = pos + next;
-        if (end === pagingBase) sawBase = true;
-        if (!priorVerified && prior && end >= prior.end) {
-          if (end !== prior.end || hasher.copy().digest("hex") !== prior.digest) stale();
-          priorVerified = true;
-        }
+        if (end === base) sawBase = true;
+        if (end === prior?.end) sawPrior = true;
         accept(parts, location);
         pending = 0;
         parts = [];
@@ -335,32 +305,14 @@ async function readSnapshot(file: FileHandle, size: number, q: Query,
     }
     pos += bytesRead;
   }
-  if (!priorVerified) stale();
+  if (!sawPrior) stale();
   if (!sawBase) badInput("Cursor base is not a recorded line boundary.");
   if (!sessionId) invalidSession("No complete Pi session header.");
   if (pending) diagnose("unterminated_tail", "Pending tail has no terminating newline.",
     { byte_offset: end, line_number: line + 1, line_byte_length: pending });
-  return { sessionId, end, digest: hasher.digest("hex"), byId, diagnosticCount, diagnostics };
+  return { sessionId, end, byId, argsValue, selectedResult, diagnosticCount, diagnostics };
 }
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
-
-function serialize(value: unknown): string {
-  try { return JSON.stringify(value); }
-  catch { return invalidSession("Recorded payload exceeds the supported JSON nesting depth."); }
-}
-
-async function prefixDigest(file: FileHandle, end: number, signal?: AbortSignal): Promise<string> {
-  signal?.throwIfAborted();
-  const buffer = Buffer.allocUnsafe(READ_BYTES), hasher = createHash("sha256");
-  for (let position = 0; position < end;) {
-    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, end - position), position);
-    signal?.throwIfAborted();
-    if (!bytesRead) stale();
-    hasher.update(buffer.subarray(0, bytesRead));
-    position += bytesRead;
-  }
-  return hasher.digest("hex");
-}
 
 function diagnosticsFor(snapshot: Snapshot) {
   const { diagnosticCount, diagnostics } = snapshot;
@@ -382,75 +334,53 @@ export function mcpActivityResult(response: ActivityResponse) {
   return { content, structuredContent: response, isError };
 }
 
-/** Budget both actual wire envelopes before emitting a cursor or segment extent. */
-export function fitsActivityWire(response: ActivityResponse): boolean {
-  return [piActivityResult, mcpActivityResult].every(format =>
-    Buffer.byteLength(JSON.stringify(format(response)), "utf8") <= ACTIVITY_WIRE_MAX_BYTES);
+function resultCount(call: Call): number {
+  return call.results.length + call.matches.unresolved.length - call.unresolvedStart;
 }
 
-function boundedActivity(response: ActivityResponse): ActivityResponse {
-  if (!fitsActivityWire(response)) invalidSession("Required activity metadata exceeds the wire byte limit.");
-  return response;
-}
-
-async function savedSegment(file: FileHandle, call: Call, result: Result | undefined, q: Query): Promise<string> {
-  const target = q.part === "args" ? call : result;
-  if (!target?.recordDigest) stale();
-  const { byte_offset, line_byte_length } = target.location;
-  q.signal?.throwIfAborted();
-  const buffer = Buffer.allocUnsafe(line_byte_length), hasher = createHash("sha256");
-  for (let at = 0; at < buffer.length;) {
-    const { bytesRead } = await file.read(buffer, at, Math.min(READ_BYTES, buffer.length - at), byte_offset + at);
-    q.signal?.throwIfAborted();
-    if (!bytesRead) stale();
-    hasher.update(buffer.subarray(at, at + bytesRead));
-    at += bytesRead;
-  }
-  if (hasher.digest("hex") !== target.recordDigest) stale();
-  const row = record(buffer);
-  if (!("value" in row) || !isRecord(row.value) || !isRecord(row.value.message)) stale();
-  const message = row.value.message;
-  if (q.part === "result") return serialize(message);
-  const block: unknown = Array.isArray(message.content) ? message.content[call.location.content_index] : undefined;
-  if (!isRecord(block) || !Object.hasOwn(block, "arguments")) stale();
-  return serialize(block.arguments);
-}
-
-async function detail(file: FileHandle, snapshot: Snapshot, source: Source, q: Query): Promise<ActivityResponse> {
+function detail(snapshot: Snapshot, source: Source, q: Query): ActivityResponse {
   const group = q.callId === undefined ? [] : snapshot.byId.get(q.callId)?.calls ?? [];
   const diagnostics = diagnosticsFor(snapshot);
   if (!group.length) {
     if (q.version) badInput("source_version does not match the selected call.");
-    return boundedActivity({ status: snapshot.diagnosticCount ? "partial" : "not_found", ...diagnostics,
+    return { status: snapshot.diagnosticCount ? "partial" : "not_found", ...diagnostics,
       error: snapshot.diagnosticCount ? { code: "LARVA_SESSION_INVALID", message: "Call ID not observed; inspection was incomplete." }
-        : { code: "LARVA_SESSION_NOT_FOUND", message: "Call ID not found in recorded session." } });
+        : { code: "LARVA_SESSION_NOT_FOUND", message: "Call ID not found in recorded session." } };
   }
   const matching = q.callIndex !== undefined ? group.slice(q.callIndex, q.callIndex + 1)
-    : q.entryId !== undefined ? group.filter(call => call.location.entry_id === q.entryId) : group;
+    : q.entryId !== undefined ? group.filter(call => callMatches(call, q)) : group;
   if (!matching.length) badInput("Call selector is out of range or does not match.");
   if (matching.length > 1) {
     if (q.version) badInput("source_version requires an exact call selection.");
-    return boundedActivity({ status: "ambiguous", candidates: matching.slice(0, 5).map(c => ({ index: c.index, ...c.location,
+    return { status: "ambiguous", candidates: matching.slice(0, 5).map(c => ({ index: c.index, ...c.location,
       call_timestamp: c.timestamp })), total_candidates_count: matching.length, candidates_truncated: matching.length > 5,
-      selection: "Use the zero-based disambiguation_index or an entry_id that selects one call.", ...diagnostics });
+      selection: "Use the zero-based disambiguation_index or an entry_id that selects one call.", ...diagnostics };
   }
-  const call = matching[0], count = call.results.length;
-  const result = (q.resultIndex !== undefined ? call.results[q.resultIndex] : !call.uncertain && count === 1 ? call.results[0] : undefined)?.result;
-  if (q.resultIndex !== undefined && !result) badInput("result_index is out of range for recorded candidates.");
+  const call = matching[0], count = resultCount(call);
+  const ambiguous = count > 1 || count > call.results.length;
+  if (q.resultIndex !== undefined && q.resultIndex >= count) badInput("result_index is out of range for recorded candidates.");
+  const candidates: NonNullable<ActivityCallDetail["result_candidates"]> = [];
+  const result = !ambiguous || q.resultIndex !== undefined ? snapshot.selectedResult?.result : undefined;
+  // The requested result was captured in file order during the scan. Merge
+  // only the first few candidates needed for the chooser.
+  if (ambiguous) {
+    let attached = 0, unresolved = call.unresolvedStart;
+    for (let index = 0; index < Math.min(count, 5); index++) {
+      const direct = call.results[attached], shared = call.matches.unresolved[unresolved];
+      const next = direct && (!shared || direct.location.byte_offset < shared.location.byte_offset)
+        ? call.results[attached++] : call.matches.unresolved[unresolved++];
+      candidates.push({ ...next.location, index, result_timestamp: next.timestamp, is_error: next.preview.is_error });
+    }
+  }
   const response: ActivityResponse & { call: ActivityCallDetail } = { status: "success", session_id: snapshot.sessionId,
     ...diagnostics, call: {
       call_id: call.id, tool_name: call.name, call_location: call.location, call_timestamp: call.timestamp,
-      call_message_timestamp: call.messageTime,
-      result_state: call.uncertain || (count > 1 && !result) ? "ambiguous" : result ? undefined : missingResult(snapshot),
-      result_association: call.uncertain ? "ambiguous" : undefined, unassociated_results_count: call.uncertain || undefined,
+      call_message_timestamp: call.messageTime, result_state: result ? undefined : ambiguous ? "ambiguous" : missingResult(snapshot),
       result_location: result?.location, result_timestamp: result?.timestamp, result_message_timestamp: result?.messageTime,
       is_error: result?.preview.is_error, upstream_truncated: result?.preview.upstream_truncated,
-      result_candidates_count: count > 1 || call.uncertain ? count : undefined,
-      result_candidates: count > 1 || call.uncertain ? call.results.slice(0, 5).map(({ result: r }, index) => ({ index, ...r.location,
-        result_timestamp: r.timestamp, is_error: r.preview.is_error })) : undefined,
+      result_candidates_count: ambiguous ? count : undefined, result_candidates: ambiguous ? candidates : undefined,
       selected_result_index: q.resultIndex,
     } };
-  boundedActivity(response);
   if (q.part === "result" && !result) {
     if (q.version) badInput("source_version does not match an available segment.");
     return response;
@@ -458,92 +388,53 @@ async function detail(file: FileHandle, snapshot: Snapshot, source: Source, q: Q
   const selection = hash(JSON.stringify([call.location.byte_offset, call.location.content_index, q.part,
     q.part === "result" ? result?.location.byte_offset : null]));
   if (q.version && q.version.selection !== selection) badInput("source_version belongs to a different call, result or segment part.");
-  const text = await savedSegment(file, call, result, q);
+  const text = serialize(q.part === "args" ? snapshot.argsValue : snapshot.selectedResult?.message);
   if (q.offset > text.length) badInput("Offset exceeds saved data length.");
-  const splitsPair = (at: number) => {
-    const before = text.charCodeAt(at - 1), after = text.charCodeAt(at);
-    return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
-  };
-  if (splitsPair(q.offset)) badInput("Offset splits a UTF-16 surrogate pair.");
-  const source_version = encode({ ...source, selection });
-  const segment = (length: number): ActivitySegment => {
-    const next = q.offset + length;
-    return { part: q.part, encoding: "json", offset_units: "UTF-16 code units", text: text.slice(q.offset, next), offset: q.offset,
-      length, total_chars: text.length, has_more: next < text.length, continuation_offset: next < text.length ? next : undefined,
-      source_version, upstream_truncated: q.part === "result" ? result?.preview.upstream_truncated : undefined };
-  };
-  // A length of one at a non-BMP character still has to advance by the whole pair.
-  const minimum = q.offset === text.length ? 0 : splitsPair(q.offset + 1) ? 2 : 1;
-  let length = Math.max(minimum, Math.min(q.length, text.length - q.offset));
-  for (;;) {
-    if (splitsPair(q.offset + length)) length--;
-    response.call.segment = segment(length);
-    if (fitsActivityWire(response)) return response;
-    if (length === minimum) invalidSession("Required activity segment exceeds the wire byte limit.");
-    length = Math.max(minimum, Math.floor(length * 0.75));
-  }
+  if (splitsPair(text, q.offset)) badInput("Offset splits a UTF-16 surrogate pair.");
+  let next = Math.min(q.offset + q.length, text.length);
+  // A length of one at a non-BMP character must still advance by the whole pair.
+  if (splitsPair(text, next)) next += next === q.offset + 1 ? 1 : -1;
+  const more = next < text.length;
+  response.call.segment = { part: q.part, encoding: "json", offset_units: "UTF-16 code units",
+    text: text.slice(q.offset, next), offset: q.offset, length: next - q.offset, total_chars: text.length, has_more: more,
+    continuation_offset: more ? next : undefined, source_version: encode({ ...source, selection }),
+    upstream_truncated: q.part === "result" ? result?.preview.upstream_truncated : undefined };
+  return response;
 }
 
 function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse {
   const base = q.page?.base ?? 0, after = q.page?.after;
   let eligible = 0, sawAfter = !after;
-  const selected: { position: Position; item: ActivityCallItem }[] = [];
-  const timeFiltered = q.since !== undefined || q.until !== undefined;
-  const offer = (call: Call, position: Position, count: number, result?: Result, lateUncertain?: boolean) => {
-    if (after && compare(position, after) === 0) sawAfter = true;
-    if (after && compare(position, after) <= 0) return;
-    eligible++;
-    if (selected.length === q.limit && compare(position, selected[q.page ? q.limit - 1 : 0].position) * (q.page ? 1 : -1) >= 0) return;
-    const item: ActivityCallItem = { call_id: call.id, action: call.action.slice(0, ACTION_CHARS),
-      action_truncated: call.action.length > ACTION_CHARS || undefined,
-      disambiguation_index: count > 1 ? call.index : undefined,
-      update_type: lateUncertain === undefined ? undefined : "late_result",
-      matched_by: timeFiltered ? (call.inRange ? "call_timestamp" : "result_timestamp") : undefined };
-    if (lateUncertain ?? (call.uncertain > 0)) {
-      item.result_state = "ambiguous";
-      item.result_association = "ambiguous";
-      item.unassociated_results_count = lateUncertain ? undefined : call.uncertain;
-    } else if (!result && call.results.length > 1) {
-      item.result_state = "ambiguous";
-      item.result_candidates_count = call.results.length;
-      item.result_selection = "Use exact call lookup with result_index.";
-    } else if (!result) item.result_state = missingResult(snapshot);
-    else Object.assign(item, result.preview);
-    selected.push({ position, item });
-    selected.sort((a, b) => compare(a.position, b.position));
-    if (selected.length > q.limit) q.page ? selected.pop() : selected.shift();
-  };
+  const selected: { position: Position; call: Call; count: number }[] = [];
   for (const { calls, count } of snapshot.byId.values()) {
     for (const call of calls) {
       const start = call.location.byte_offset;
-      if (start < base) {
-        for (const { result, uncertain } of call.results) {
-          offer(call, [result.location.byte_offset, start, call.location.content_index], count, result, uncertain);
-        }
-      } else if (call.inRange || call.results.some(({ result }) => result.inRange)) {
-        offer(call, [start, start, call.location.content_index], count, call.results.length === 1 ? call.results[0].result : undefined);
-      }
+      if (start < base || !(call.inRange || call.matches.lastInRange >= call.unresolvedStart || call.results.some(r => r.inRange))) continue;
+      const position: Position = [start, call.location.content_index];
+      if (after && compare(position, after) === 0) sawAfter = true;
+      if (after && compare(position, after) <= 0) continue;
+      eligible++;
+      selected.push({ position, call, count });
+      selected.sort((a, b) => compare(a.position, b.position));
+      if (selected.length > q.limit) q.page ? selected.pop() : selected.shift();
     }
   }
-  if (!sawAfter) badInput("Cursor position does not identify a matching recorded event.");
-  if (!q.page) eligible = selected.length; // Fresh reads select only the most recent window.
-  const makeResponse = (): ActivityResponse => {
-    const more = eligible > selected.length;
-    return { status: "success", items: selected.map(x => x.item), has_more: more,
-      cursor: encode({ ...source, filter: q.filter, base: more ? base : source.end,
-        after: more ? selected.at(-1)?.position : undefined }), ...diagnosticsFor(snapshot) };
-  };
-  let response = makeResponse();
-  while (!fitsActivityWire(response) && selected.length > 1) { selected.pop(); response = makeResponse(); }
-  if (!fitsActivityWire(response) && selected.length) {
-    const item = selected[0].item;
-    if (item.result !== undefined) { delete item.result; item.result_state = "present_omitted"; item.result_truncated = true; }
-    if (!fitsActivityWire(response) && item.action.length > 50) {
-      item.action = item.action.slice(0, 50);
-      item.action_truncated = true;
-    }
-  }
-  return boundedActivity(response);
+  if (!sawAfter) badInput("Cursor position does not identify a matching recorded call.");
+  const more = q.page !== undefined && eligible > selected.length;
+  const items = selected.map(({ call, count }): ActivityCallItem => {
+    const item: ActivityCallItem = { call_id: call.id, action: call.action, action_truncated: call.action_truncated,
+      disambiguation_index: count > 1 ? call.index : undefined };
+    const resultCandidates = resultCount(call);
+    if (resultCandidates > 1 || resultCandidates > call.results.length) {
+      item.result_state = "ambiguous";
+      item.result_candidates_count = resultCandidates;
+      item.result_selection = "Use exact call lookup with result_index.";
+    } else if (resultCandidates === 0) item.result_state = missingResult(snapshot);
+    else Object.assign(item, call.results[0].preview);
+    return item;
+  });
+  return { status: "success", items, has_more: more, cursor: encode({ ...source, filter: q.filter,
+    base: more ? base : source.end, after: more ? selected.at(-1)?.position : undefined }), ...diagnosticsFor(snapshot) };
 }
 
 /** Read-only recorded evidence. The internal signal rejects with its abort reason. */
@@ -553,28 +444,31 @@ export async function inspectSubagentActivity(larvaHome: string, input: unknown)
     const q = parse(input);
     signal = q.signal;
     signal?.throwIfAborted();
-    const target = await resolveCanonicalSessionPath(larvaHome, q.path);
+    const target = q.path, root = getLarvaHomePaths(await canonicalPath(larvaHome)).sessions;
+    if (dirname(target) !== root || Buffer.byteLength(basename(target)) > MAX_SESSION_NAME_BYTES) {
+      invalidSession("Invalid Pi session transcript path.");
+    }
+    await requireStateDirectory(root).catch(error => {
+      if (isErrno(error, "ENOENT")) throw error;
+      invalidSession("Invalid Pi session transcript directory.");
+    });
+    // Bind the descriptor to the entry checked for containment before reading any bytes.
+    const entry = await lstat(target, { bigint: true });
+    if (!entry.isFile() || await realpath(target) !== target) invalidSession("Invalid Pi session transcript path.");
     const file = await open(target, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     let response: ActivityResponse;
     try {
       const initial = await file.stat({ bigint: true });
-      if (!initial.isFile()) invalidSession("Target is not a regular session file.");
-      const checkTarget = async () => {
-        const current = await resolveCanonicalSessionPath(larvaHome, target)
-          .then(path => stat(path, { bigint: true })).catch(stale);
-        if (current.dev !== initial.dev || current.ino !== initial.ino || current.size < initial.size) stale();
-      };
-      await checkTarget();
+      if (!initial.isFile() || entry.dev !== initial.dev || entry.ino !== initial.ino) stale();
       const identity = hash(JSON.stringify([target, String(initial.dev), String(initial.ino)]));
       const prior = q.version ?? q.page;
       if (prior && (prior.file !== identity || BigInt(prior.end) > initial.size)) stale();
       const size = q.version?.end ?? (q.page?.after ? q.page.end : Number(initial.size));
-      const header = await readSessionHeader(larvaHome, target);
-      const snapshot = await readSnapshot(file, size, q, header, prior);
-      const source = { file: identity, end: snapshot.end, digest: snapshot.digest };
-      response = q.callId !== undefined ? await detail(file, snapshot, source, q) : listing(snapshot, source, q);
-      if (await prefixDigest(file, snapshot.end, signal) !== snapshot.digest) stale();
-      await checkTarget();
+      if (!uint(size)) invalidSession("Session size exceeds the supported byte offset range.");
+      const snapshot = await readSnapshot(file, size, q, prior);
+      const source = { file: identity, end: snapshot.end };
+      signal?.throwIfAborted();
+      response = q.callId !== undefined ? detail(snapshot, source, q) : listing(snapshot, source, q);
     } finally { await file.close(); }
     signal?.throwIfAborted();
     return response;
@@ -586,8 +480,6 @@ export async function inspectSubagentActivity(larvaHome: string, input: unknown)
     if (isErrno(error, "ELOOP")) {
       return { status: "failed", error: { code: "LARVA_SESSION_INVALID", message: "Session path changed before opening." } };
     }
-    const failure: ActivityResponse = { status: "failed", error: toErrorEnvelope(error).error };
-    return fitsActivityWire(failure) ? failure
-      : { status: "failed", error: { code: failure.error.code, message: "Activity inspection failed; diagnostic exceeds the wire byte limit." } };
+    return { status: "failed", error: toErrorEnvelope(error).error };
   }
 }
