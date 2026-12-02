@@ -160741,7 +160741,7 @@ phases:
     claimed_at: '2026-12-02T05:18:53.230963Z'
   - id: larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
     name: Implement store process identity and authoritative bounded-read helpers
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -160813,6 +160813,13 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:18:53.231759Z'
+    done_at: '2026-12-02T05:24:02.153829+00:00'
+    evidence: Implemented `src/store/process-identity.ts` (`ProcessIdentity`, `captureProcessIdentity`,
+      `probeProcessIdentity`), added `verifyStateRootIfPresent` to `src/store/bounded-read.ts`,
+      and added hermetic unit tests in `tests/unit/process-identity.test.ts`. Committed
+      as `c0636cd9570b68f5749b4ff94731948c75b468ae` and fast-forwarded onto `v0.9`.
+      Verified `npm run typecheck && node --test tests/unit/process-identity.test.ts`
+      (4 passed, 0 failed on macOS and Linux; 42 tests passed in 3 adjacent unit suites).
   - id: larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
     name: Clean up core persona, config, digest, frontmatter, and model-map exports
     status: pending
