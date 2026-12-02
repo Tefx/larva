@@ -161794,7 +161794,7 @@ phases:
       smoke. Fast-forwarded onto `v0.9` at `67d806ac`.
   - id: larva_0_9_pre_cutover_closure.black_box_blind_verification
     name: Run source-isolated black-box adversarial verification against built bundles
-    status: claimed
+    status: done
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
       Deliver:\n- [BLIND-PROBE] Source-isolated black-box verification (Mode A, strictly\
       \ ZERO reads of `src/**`): inspect ONLY `design/larva-0.9-architecture.md`,\
@@ -161849,6 +161849,13 @@ phases:
     agent: blind-tester
     claimed_by: blind-tester
     claimed_at: '2026-12-02T07:03:43.924787Z'
+    done_at: '2026-12-02T07:53:19.421289+00:00'
+    evidence: 'Source-isolated black-box verification (`blind-tester`, Mode A, zero
+      `src/**` or `tests/**` reads) returned `verifier.report.v2` `POSITIVE_EVIDENCE`
+      (`COMPLETED + PROVEN` across all 8 requirements: `BLIND-PROBE` and `BLIND-MATRIX-1-PI-NUNC`
+      through `BLIND-MATRIX-7-TUI-PANEL`) at `git:8de43f777f7e2c7b7910c075259048bd4982ca39`,
+      validated by `review_report_validator.py --kind verifier --binding /tmp/larva-blind-binding-XXXXXX.json
+      /tmp/larva-blind-report-02.json` (`valid:true, binding_checked:true`).'
   - id: larva_0_9_pre_cutover_closure.phase_full_acceptance_gate
     name: Terminal FULL acceptance gate over 02715f9b..HEAD with Chrome, pack, and
       live cloud smoke
