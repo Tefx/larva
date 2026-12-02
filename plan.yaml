@@ -162404,7 +162404,7 @@ phases:
       0 cancelled), and clean `plugins/codex/` status.
 - id: larva_0_9_native_substrate_debloat
   name: Larva 0.9.0 Native-Substrate & Sub-Engine De-Bloat (Pi_down)
-  status: pending
+  status: in_progress
   gate: All P1..P11 Pi_down deletions and K1..K12 preserved invariants verified against
     pinned spec a5cefdf0b0e387da37f42f54759d3b6f2c50af98; npm run typecheck, npm run
     build, exact 7-file npm pack --dry-run, clean plugins/codex/ tree, zero @earendil-works/pi-tui
@@ -162415,7 +162415,7 @@ phases:
   steps:
   - id: larva_0_9_native_substrate_debloat.pi_extension_session_and_prompt_debloat
     name: Pi extension, session context, and system prompt de-bloat (P1/P2/P7/P11)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162510,9 +162510,11 @@ phases:
     - src/surfaces/pi-commands.ts
     - src/surfaces/pi-tools.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T18:02:02.009110Z'
   - id: larva_0_9_native_substrate_debloat.store_locks_gc_personas_and_artifacts_debloat
     name: Store locks, GC, persona store, and artifact slice de-bloat (P3/P4/P6/P7/P10)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162610,9 +162612,11 @@ phases:
     - src/store/artifacts.ts
     - src/core/persona.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T18:02:02.009951Z'
   - id: larva_0_9_native_substrate_debloat.activity_inspector_single_pass_debloat
     name: Activity inspector single-pass and O(1) bounds de-bloat (P5)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162685,9 +162689,11 @@ phases:
     - src/activity/inspector.ts
     - tests/unit/activity-inspector.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T18:02:02.010628Z'
   - id: larva_0_9_native_substrate_debloat.ui_and_panel_surface_debloat
     name: Codex panel, Pi TUI chrome, and MCP panel schema de-bloat (P8/P9/P11)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162775,6 +162781,8 @@ phases:
     - src/surfaces/mcp-tools.ts
     - src/surfaces/tool-schemas.ts
     agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-02T18:02:02.011300Z'
   - id: larva_0_9_native_substrate_debloat.supervisor_capsule_preload_and_rpc_debloat
     name: Supervisor, capsule, preload, RPC, and model-map de-bloat (P1/P4/P6/P10/P11)
     status: pending
