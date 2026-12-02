@@ -160615,7 +160615,7 @@ phases:
       - npm pack --dry-run -> 7 files; 0 pi-tui in .mjs; 0 YAML in child-rpc-preload.mjs.'
 - id: larva_0_9_pre_cutover_closure
   name: Larva 0.9.0 Pre-Cutover Unanchored Audit Closure & Simplification
-  status: in_progress
+  status: done
   gate: Terminal FULL acceptance gate (larva_0_9_pre_cutover_closure.phase_full_acceptance_gate)
     emits gate.report.v2 PASS over 02715f9b..HEAD with clean npm run typecheck + npm
     run build, exact 7-file npm pack --dry-run, zero @earendil-works/pi-tui references
@@ -161859,7 +161859,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.phase_full_acceptance_gate
     name: Terminal FULL acceptance gate over 02715f9b..HEAD with Chrome, pack, and
       live cloud smoke
-    status: claimed
+    status: done
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - [GATE-REPORT] Emit an independent terminal `FULL` acceptance review (`gate.report.v2`)\
       \ over the entire phase diff `02715f9b..HEAD` against `design/larva-0.9-architecture.md`,\
@@ -161915,6 +161915,16 @@ phases:
     agent: gate-reviewer
     claimed_by: gate-reviewer
     claimed_at: '2026-12-02T07:53:33.160422Z'
+    done_at: '2026-12-02T09:34:07.439597+00:00'
+    evidence: 'Terminal `gate-reviewer` DELTA acceptance gate (`gate.report.v2`) returned
+      `PASS` (`POSITIVE_GATE_EVIDENCE`, all 5 requirements `PROVEN`) at `git:f427707d28856b8aff88dcf8a4626d6799fde58a`,
+      validated by `review_report_validator.py --kind gate --binding /tmp/larva-gate-binding.json
+      /tmp/larva-gate-report-04.json` (`valid:true, binding_checked:true`). Verified:
+      `02715f9b..f427707d` diff invariants, `npm run typecheck && npm run build`,
+      exact 7-file `npm pack --dry-run`, clean `plugins/codex/`, full Chrome `npm
+      test` (310/310 + 39/39 supervisor + 87/87 affected delta tests, 0 failures/cancelled/skipped),
+      `blind-tester` `POSITIVE_EVIDENCE` (8/8 `PROVEN`), and live `openai/gpt-6.2-sol`
+      + `google-vertex/gemini-3.1-pro-preview` + `pi-nunc@0.3.5` interop smoke PASS.'
   - id: larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
     name: Fix MCP fake-Pi CLI parsing, supervisor text-slice source_version, and deep-descendant
       shutdown E2E
