@@ -190,36 +190,42 @@ export async function readCapsuleOwner(root: string): Promise<CapsuleOwner> {
 
 type DescendantRecord = { child?: ProcessReference; linked?: { root: string; owner: number } };
 
-// null means malformed content; undefined means the entry disappeared.
+// undefined means the entry disappeared.
 async function* readDescendants(
   home: string, dir: string, names: readonly string[],
-): AsyncGenerator<DescendantRecord | { error: unknown } | null | undefined> {
+): AsyncGenerator<DescendantRecord | { error: unknown } | { malformed: string } | undefined> {
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
     let record: unknown;
     try {
       record = await readMetadata(join(dir, name));
     } catch (error) {
-      yield isErrno(error, "ENOENT") ? undefined : error instanceof SyntaxError ? null : { error };
-      continue;
+      if (!(error instanceof SyntaxError)
+          && !(error instanceof TypeError && isErrno(error, "ERR_ENCODING_INVALID_ENCODED_DATA"))) {
+        yield isErrno(error, "ENOENT") ? undefined : { error };
+        continue;
+      }
     }
-    if (!isRecord(record) || Object.keys(record).some(key => key !== "pid" && key !== "start_token" && key !== "capsule_root")) {
-      yield null;
-      continue;
+    if (isRecord(record) && Object.keys(record).every(key => key === "pid" || key === "start_token" || key === "capsule_root")) {
+      const { pid, start_token, capsule_root: root } = record;
+      const child = parseProcessReference(record);
+      if (child || (pid === undefined && start_token === undefined)) {
+        const owner = typeof root === "string" ? capsuleParentPid(home, root) : undefined;
+        if (typeof root === "string" && owner !== undefined) {
+          yield { child, linked: { root, owner } };
+          continue;
+        }
+        if (root === undefined && child) {
+          yield { child };
+          continue;
+        }
+      }
     }
-    const { pid, start_token, capsule_root: root } = record;
-    const child = parseProcessReference(record);
-    const owner = typeof root === "string" ? capsuleParentPid(home, root) : undefined;
-    if ((!child && (pid !== undefined || start_token !== undefined)) || (!child && owner === undefined)) {
-      yield null;
-      continue;
-    }
-    yield typeof root === "string" && owner !== undefined ? { child, linked: { root, owner } }
-      : root === undefined ? { child } : null;
+    yield { malformed: name };
   }
 }
 
-/** Yield direct links and null for malformed entries; throw if the census is unreadable. */
+/** Yield direct links (including retention hints) and null for malformed entries; throw if unreadable. */
 export async function* linkedCapsuleRoots(home: string, root: string): AsyncGenerator<string | null> {
   const dir = join(root, "descendants");
   let names: string[];
@@ -231,11 +237,17 @@ export async function* linkedCapsuleRoots(home: string, root: string): AsyncGene
     if (isErrno(error, "ENOENT")) return;
     throw error;
   }
+  const capsulesRoot = getLarvaHomePaths(home).capsules;
   for await (const record of readDescendants(home, dir, names)) {
     if (record === undefined) continue;
-    if (record === null) yield null;
-    else if ("error" in record) throw record.error;
-    else if (record.linked) yield record.linked.root;
+    if ("error" in record) throw record.error;
+    if ("malformed" in record) {
+      yield null;
+      // The writer names the manifest after the reservation. Its stem can
+      // retain that capsule, but cannot serve as process or exit evidence.
+      const candidateRoot = join(capsulesRoot, record.malformed.slice(0, -".json".length));
+      if (capsuleParentPid(home, candidateRoot) !== undefined) yield candidateRoot;
+    } else if (record.linked) yield record.linked.root;
   }
 }
 
@@ -298,7 +310,7 @@ export async function inspectDescendantPids(home: string, root: string): Promise
     const names = await records(dir);
     if (state === "reserving" && names.length !== 0) complete = false;
     for await (const record of readDescendants(canonicalHome, dir, names)) {
-      if (!record || "error" in record) { complete = false; continue; }
+      if (!record || "error" in record || "malformed" in record) { complete = false; continue; }
       const { child, linked } = record;
       if (!linked) {
         if (child) await observe(child);
@@ -365,7 +377,7 @@ export async function inspectCapsule(
     const names = await records(descendants);
     if (owner.state === "reserving" && names.length !== 0) return proof;
     for await (const record of readDescendants(canonicalHome, descendants, names)) {
-      if (!record || "error" in record) throw new Error("Invalid descendant record.");
+      if (!record || "error" in record || "malformed" in record) throw new Error("Invalid descendant record.");
       const { child, linked } = record;
       if (!linked) {
         if (!child || await probe(child) !== "exited") return proof;

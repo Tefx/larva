@@ -194,7 +194,8 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     try {
       for await (const descendant of capsules.linkedCapsuleRoots(canonicalHome, root)) {
         if (descendant === null) {
-          // A malformed record withholds proof for this root, not for unrelated roots.
+          // Readable corruption retains this root and any linked reservations,
+          // without blocking collection of unrelated roots.
           retained.add(root);
           unreconciled.add(root);
         } else {

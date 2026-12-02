@@ -9594,21 +9594,27 @@ async function* readDescendants(home, dir, names) {
     try {
       record2 = await readMetadata(join6(dir, name));
     } catch (error) {
-      yield isErrno(error, "ENOENT") ? void 0 : error instanceof SyntaxError ? null : { error };
-      continue;
+      if (!(error instanceof SyntaxError) && !(error instanceof TypeError && isErrno(error, "ERR_ENCODING_INVALID_ENCODED_DATA"))) {
+        yield isErrno(error, "ENOENT") ? void 0 : { error };
+        continue;
+      }
     }
-    if (!isRecord(record2) || Object.keys(record2).some((key2) => key2 !== "pid" && key2 !== "start_token" && key2 !== "capsule_root")) {
-      yield null;
-      continue;
+    if (isRecord(record2) && Object.keys(record2).every((key2) => key2 === "pid" || key2 === "start_token" || key2 === "capsule_root")) {
+      const { pid, start_token, capsule_root: root } = record2;
+      const child = parseProcessReference(record2);
+      if (child || pid === void 0 && start_token === void 0) {
+        const owner = typeof root === "string" ? capsuleParentPid(home, root) : void 0;
+        if (typeof root === "string" && owner !== void 0) {
+          yield { child, linked: { root, owner } };
+          continue;
+        }
+        if (root === void 0 && child) {
+          yield { child };
+          continue;
+        }
+      }
     }
-    const { pid, start_token, capsule_root: root } = record2;
-    const child = parseProcessReference(record2);
-    const owner = typeof root === "string" ? capsuleParentPid(home, root) : void 0;
-    if (!child && (pid !== void 0 || start_token !== void 0) || !child && owner === void 0) {
-      yield null;
-      continue;
-    }
-    yield typeof root === "string" && owner !== void 0 ? { child, linked: { root, owner } } : root === void 0 ? { child } : null;
+    yield { malformed: name };
   }
 }
 async function* linkedCapsuleRoots(home, root) {
@@ -9622,11 +9628,15 @@ async function* linkedCapsuleRoots(home, root) {
     if (isErrno(error, "ENOENT")) return;
     throw error;
   }
+  const capsulesRoot = getLarvaHomePaths(home).capsules;
   for await (const record2 of readDescendants(home, dir, names)) {
     if (record2 === void 0) continue;
-    if (record2 === null) yield null;
-    else if ("error" in record2) throw record2.error;
-    else if (record2.linked) yield record2.linked.root;
+    if ("error" in record2) throw record2.error;
+    if ("malformed" in record2) {
+      yield null;
+      const candidateRoot = join6(capsulesRoot, record2.malformed.slice(0, -".json".length));
+      if (capsuleParentPid(home, candidateRoot) !== void 0) yield candidateRoot;
+    } else if (record2.linked) yield record2.linked.root;
   }
 }
 function descendantCensus() {
@@ -9679,7 +9689,7 @@ async function inspectDescendantPids(home, root) {
     const names = await records(dir);
     if (state === "reserving" && names.length !== 0) complete = false;
     for await (const record2 of readDescendants(canonicalHome, dir, names)) {
-      if (!record2 || "error" in record2) {
+      if (!record2 || "error" in record2 || "malformed" in record2) {
         complete = false;
         continue;
       }
@@ -9733,7 +9743,7 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
     const names = await records(descendants);
     if (owner.state === "reserving" && names.length !== 0) return proof;
     for await (const record2 of readDescendants(canonicalHome, descendants, names)) {
-      if (!record2 || "error" in record2) throw new Error("Invalid descendant record.");
+      if (!record2 || "error" in record2 || "malformed" in record2) throw new Error("Invalid descendant record.");
       const { child, linked } = record2;
       if (!linked) {
         if (!child || await probe(child) !== "exited") return proof;

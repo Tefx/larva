@@ -413,13 +413,18 @@ test("GC preserves a pre-spawn grandchild reservation until the active ancestor 
       await chmod(path, mode);
     }
   }
-  const preview = await runGc({ ...gc, dry_run: true });
-  const applied = await runGc(gc);
-  await assert.rejects(lstat(unrelated), { code: "ENOENT" });
-  assert.ok((await lstat(grandchild)).isDirectory());
-  assert.equal(applied.deleted_capsules, 1);
-  assert.deepEqual(applied, preview);
+  for (const contents of ["{invalid json", "null", '{"pid":"not-a-pid"}', '{"pid":1,"capsule_root":false}', Buffer.from([0xff])]) {
+    await writeFile(manifest, contents);
+    assert.notEqual((await capsules.inspectCapsule(home, ancestor.root, pid, "live"))?.all_exited, true);
+    const preview = await runGc({ ...gc, dry_run: true });
+    assert.deepEqual(preview.unreconciled_capsules, [ancestor.root]);
+    assert.deepEqual(await runGc(gc), preview);
+    assert.ok((await lstat(grandchild)).isDirectory());
+    await assert.rejects(lstat(unrelated), { code: "ENOENT" });
+  }
   assert.equal((await leases.inspect(nestedTask)).disposition, "missing");
+  await capsules.writeMetadata(manifest, { capsule_root: grandchild });
+  assert.deepEqual((await runGc(gc)).unreconciled_capsules, []);
   assert.equal((await capsules.inspectCapsule(home, ancestor.root, pid, "live"))?.all_exited, true);
   await rm(manifest);
   await lease.release();
@@ -443,12 +448,16 @@ test("GC isolates readable malformed descendant manifests without losing valid s
   const dir = join(root, "descendants");
   await capsules.writeMetadata(join(dir, "z-link.json"), { capsule_root: linked });
   const gc = { leases, capsules };
-  for (const contents of ["{invalid json", "null", '{"pid":"not-a-pid"}']) {
+  for (const [label, contents] of [
+    ["invalid JSON", "{invalid json"],
+    ["invalid record", "null"],
+    ["invalid UTF-8", Buffer.from([0xff])],
+  ] as const) {
     const unrelated = await reservation();
     await writeFile(join(dir, "a-malformed.json"), contents);
     const preview = await runGc({ ...gc, dry_run: true });
-    assert.equal(preview.deleted_capsules, 1, contents);
-    assert.deepEqual(preview.unreconciled_capsules, [root], contents);
+    assert.equal(preview.deleted_capsules, 1, label);
+    assert.deepEqual(preview.unreconciled_capsules, [root], label);
     await lstat(unrelated);
     assert.deepEqual(await runGc(gc), preview);
     assert.deepEqual(await fileNames(paths.capsules), [basename(root), basename(linked)].sort());
