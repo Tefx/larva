@@ -14524,7 +14524,7 @@ function registerPiTools(pi, bindings, launchedChild = false) {
     "larva_subagent_activity",
     "Inspect bounded recorded tool activity for an exact child task ID.",
     commonToolSchemas.larva_subagent_activity,
-    (input, { supervisor }) => inspectSubagentActivity(supervisor.home, input)
+    (input, { supervisor }, _ctx, _id, signal) => inspectSubagentActivity(supervisor.home, { ...input, signal })
   );
   register(
     "larva_subagent_cancel",

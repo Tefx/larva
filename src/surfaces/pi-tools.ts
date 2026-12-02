@@ -123,7 +123,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
   register<SubagentStatusToolInput>("larva_subagent_status", "Inspect local runs or recorded disk sessions by exact task ID or scope.",
     commonToolSchemas.larva_subagent_status, (input, { supervisor }) => supervisor.status(input));
   register<ActivityQuery>("larva_subagent_activity", "Inspect bounded recorded tool activity for an exact child task ID.",
-    commonToolSchemas.larva_subagent_activity, (input, { supervisor }) => inspectSubagentActivity(supervisor.home, input));
+    commonToolSchemas.larva_subagent_activity, (input, { supervisor }, _ctx, _id, signal) => inspectSubagentActivity(supervisor.home, { ...input, signal }));
   register<SubagentCancelToolInput>("larva_subagent_cancel", "Cancel active local runs by exact task_id (omit expected_run_epochs unless guarding against a concurrent resume).",
     commonToolSchemas.larva_subagent_cancel, (input, { supervisor }) => supervisor.cancel(input));
 }

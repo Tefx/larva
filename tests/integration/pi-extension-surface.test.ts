@@ -302,6 +302,29 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
   }
 });
 
+test("Pi activity inspection honors a pre-aborted tool signal", async t => {
+  const { home, workspace } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  const task_id = join(home, "state", "sessions", "activity.jsonl");
+  await mkdir(dirname(task_id), { recursive: true });
+  await writeFile(task_id, JSON.stringify({ type: "session", id: "activity", version: 3, cwd: workspace }) + "\n");
+  const f = tuiHost(workspace);
+  larvaExtension(f.pi);
+  try {
+    await f.emit("session_start", { reason: "startup" });
+    await f.commands.get("larva-persona").handler("alice", f.ctx);
+    const tool = f.tools.get("larva_subagent_activity");
+    const input = tool.prepareArguments({ task_id });
+    const result = await tool.execute("inspect", input, new AbortController().signal, undefined, f.ctx);
+    assert.deepEqual(result.details.items, [], JSON.stringify(result.details));
+
+    const aborted = await tool.execute("abort", input, AbortSignal.abort(), undefined, f.ctx);
+    assert.equal(aborted.isError, true, "a pre-aborted inspection must not return recorded activity");
+  } finally {
+    await f.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
 test("tree navigation refreshes live launch authority before the next prompt", async t => {
   const { home, workspace } = await fixture(t);
   const restoreEnv = isolateLarvaHome(home);
