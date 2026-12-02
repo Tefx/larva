@@ -160936,7 +160936,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
     name: Bind ProcessIdentity and spawn_token across capsule, session-lease, and
       GC stores
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161020,10 +161020,12 @@ phases:
     - larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
     - larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:29:58.882360Z'
   - id: larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
     name: Harden PersonaStore APFS/locking, model-map casing, artifacts, and session-index
       paging
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161105,6 +161107,8 @@ phases:
     - larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
     - larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:29:58.883047Z'
   - id: larva_0_9_pre_cutover_closure.pi_extension_projection_session_and_reload
     name: Converge Pi extension projection, borrow lifecycle, reload hydration, and
       commands/tools
