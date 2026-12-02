@@ -161684,7 +161684,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
     name: Consolidate bundles, real browser-to-MCP seam E2E, USAGE docs, full Chrome
       suite, and pi-nunc smoke
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161780,6 +161780,8 @@ phases:
     - larva_0_9_pre_cutover_closure.activity_inspector_build_and_ci_gates
     - larva_0_9_pre_cutover_closure.ui_pi_tui_and_codex_workbench_fidelity
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T06:15:56.614664Z'
   - id: larva_0_9_pre_cutover_closure.black_box_blind_verification
     name: Run source-isolated black-box adversarial verification against built bundles
     status: pending
