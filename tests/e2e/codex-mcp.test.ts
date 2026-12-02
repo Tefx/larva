@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn as launchBrowser } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -89,6 +90,162 @@ const timer = setInterval(() => {
   });
   assert.equal(/<div id="result">([^<]*)<\/div>/.exec(stdout)?.[1], "verified-browser-layout");
   assert.equal((await client.close()).code, 0);
+}));
+
+test("packaged Chromium workbench pages recorded prompts, activity and Disk while a real MCP resume races a read", {
+  skip: !process.env.LARVA_TEST_CHROME && "Set LARVA_TEST_CHROME to a Chromium executable.", timeout: 40_000,
+}, () => fixture(async f => {
+  const owner = f.mcp(), observer = f.mcp();
+  await Promise.all([owner.initialize(), observer.initialize()]);
+  const olderPrompt = "Older session\n" + "older é🙂\n".repeat(525) + "older tail";
+  const task = "Newest session\n" + "newest 🙂é\n".repeat(825) + "newest tail";
+  const evidence = Array.from({ length: 160 }, (_, line) => `Line ${line}: recorded é🙂 content`).join("\n");
+  await writeFile(join(f.cwd, "recording.txt"), evidence);
+  const seed = async (task: string, read = false) => {
+    const from = f.requests.length;
+    const run = await owner.ok(spawn, { ...worker, task, cwd: f.cwd });
+    const request = await f.provider(from, task.split("\n", 1)[0]);
+    if (read) request.reply([tool("read", { path: "recording.txt" })]);
+    (read ? await f.provider(from + 1, "Line 159: recorded") : request).reply("Seeded transcript");
+    assert.equal((await owner.ok(wait, { task_ids: [run.task_id] })).terminal_outputs[run.task_id].status, "success");
+    await owner.ok(cancel, { task_ids: [run.task_id], reason: "Join seed teardown" });
+    return run;
+  };
+  const older = await seed(olderPrompt), newest = await seed(task, true);
+  const { task_id, run_epoch } = newest;
+  const { contents } = await observer.request("resources/read", { uri: "ui://larva-pi-subagent/panel-v4" });
+  const literal = (value: unknown) => JSON.stringify(value).replaceAll("<", "\\u003c");
+  const html = `<!doctype html><meta charset="utf-8"><script type="module">
+const frame = document.createElement('iframe');
+const send = data => frame.contentWindow.postMessage({jsonrpc:'2.0', ...data}, '*');
+const post = async (url, data) => {
+  const response = await fetch(url, {method:'POST', body:JSON.stringify(data)});
+  if (!response.ok) throw Error(await response.text());
+  return response.json();
+};
+window.addEventListener('message', async ({source, data}) => {
+  if (source !== frame.contentWindow) return;
+  if (data.method === 'ui/initialize') send({id:data.id, result:{hostContext:{displayMode:'fullscreen'}}});
+  if (data.method === 'ui/notifications/initialized') send({method:'ui/notifications/tool-input', params:{arguments:{scope:'recent', limit:1}}});
+  if (data.method === 'tools/call') {
+    try { send({id:data.id, result:await post('/tool', data.params)}); }
+    catch (error) { send({id:data.id, error:{code:-32603, message:error.message}}); }
+  }
+});
+frame.srcdoc = ${literal(contents[0].text)};
+document.body.append(frame);
+const until = async (label, check) => {
+  const deadline = performance.now() + 10000;
+  do {
+    const found = check(frame.contentDocument);
+    if (found) return found;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  } while (performance.now() < deadline);
+  throw Error(label + ': ' + frame.contentDocument.body.innerText.slice(-2000));
+};
+const button = (doc, label) => [...doc.querySelectorAll('button')].find(b => b.textContent === label && !b.disabled);
+const click = async label => (await until(label, doc => button(doc, label))).click();
+const row = id => until('only session ' + id, doc => {
+  const rows = [...doc.querySelectorAll('button.run-card')];
+  return rows.length === 1 && rows[0].title === id;
+});
+const fullPrompt = async expected => {
+  await click('Load full prompt');
+  await until('exact reconstructed prompt', doc => [...doc.querySelectorAll('pre')].some(pre => pre.textContent === expected));
+};
+try {
+  await click('Timeline');
+  await click('Recorded result');
+  let recording = '', pages = 0;
+  for (;;) {
+    const page = await until('recorded result page', doc => {
+      const section = [...doc.querySelectorAll('section')].find(s => s.querySelector('h3')?.textContent.startsWith('Recorded result ·'));
+      return section?.querySelector('pre') && section;
+    });
+    recording += page.querySelector('pre').textContent; pages++;
+    const next = button(page, 'Next recorded page');
+    if (!next) break;
+    next.click();
+  }
+  if (pages <= 1 || JSON.parse(recording).content.map(part => part.text).join('') !== ${literal(evidence)}) throw Error('Recorded result was not reconstructed exactly');
+  await click('Disk');
+  await row(${literal(task_id)});
+  await fullPrompt(${literal(task)});
+  await click('Older sessions');
+  await row(${literal(older.task_id)});
+  await fullPrompt(${literal(olderPrompt)});
+  await click('Newer sessions');
+  await row(${literal(task_id)});
+  await click('Load full prompt');
+  await until('concurrent resume rejected the continuation', doc => [...doc.querySelectorAll('[role=alert]')].some(n => n.textContent === 'Full prompt is unavailable.'));
+  if (frame.contentDocument.querySelector('.prompt-box')) throw Error('Rendered a partial prompt after the source was locked');
+  await post('/done', {pages});
+} catch (error) { await post('/done', {error: String(error)}); }
+</script>`;
+  const done = Promise.withResolvers<{ pages: number; error?: string }>();
+  let attempt = 0, resumed = false, lastCall = "no tools/call";
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.url === "/") {
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
+        return;
+      }
+      if (request.url !== "/tool" && request.url !== "/done") { response.writeHead(404).end(); return; }
+      const body = JSON.parse(await text(request));
+      if (request.url === "/done") { done.resolve(body); response.end("{}"); return; }
+      const { name, arguments: args } = body;
+      assert.ok(name === panel || name === activity, name);
+      lastCall = JSON.stringify({ name, args });
+      const slice = args.slice;
+      if (slice?.task_id === task_id && slice.offset === 0) attempt++;
+      if (slice?.task_id === task_id && slice.offset > 0 && attempt === 2 && !resumed) {
+        assert.ok(slice.source_version, "the browser must bind the continuation to the first page");
+        const from = f.requests.length, replacement = "Hold concurrent resume through the Disk read";
+        const receipt = await owner.ok(spawn, { ...worker, task_id, task: replacement });
+        assert.equal(receipt.task_id, task_id);
+        assert.notEqual(receipt.run_epoch, run_epoch);
+        await f.provider(from, replacement);
+        assert.equal((await observer.ok(status, { task_id })).disk_sessions[0].lock_state, "active_external");
+        resumed = true;
+      }
+      const result = await (args.scope === "disk" || (slice && !slice.run_epoch) ? observer : owner).call(name, args);
+      response.end(JSON.stringify(result));
+    } catch (error) {
+      done.reject(error);
+      response.writeHead(500).end(String(error));
+    }
+  });
+  let browser: ReturnType<typeof launchBrowser> | undefined;
+  let browserClosed: Promise<unknown> | undefined;
+  let stderr = "";
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    browser = launchBrowser(process.env.LARVA_TEST_CHROME!, ["--headless", "--no-first-run", "--no-default-browser-check",
+      "--disable-gpu", "--disable-background-networking", "--disable-component-update", "--no-proxy-server", "--use-mock-keychain",
+      `--user-data-dir=${join(f.host, "seam-profile")}`, `http://127.0.0.1:${address.port}/`], { stdio: ["ignore", "ignore", "pipe"] });
+    browser.stderr?.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-3000); });
+    browserClosed = once(browser, "close");
+    const deadline = AbortSignal.timeout(20_000);
+    const finished = new AbortController();
+    const result = await Promise.race([done.promise,
+      browserClosed.then(code => assert.fail(`Chromium exited before the journey finished: ${code}; ${lastCall}; ${stderr}`)),
+      once(deadline, "abort", { signal: finished.signal }).then(() => assert.fail(`Chromium journey did not settle: ${lastCall}; ${stderr}`)),
+    ]).finally(() => finished.abort());
+    assert.equal(result.error, undefined);
+    assert.ok(result.pages > 1 && resumed);
+    await owner.ok(cancel, { task_ids: [task_id], reason: "Release browser resume gate" });
+    await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+  } finally {
+    browser?.kill();
+    const force = setTimeout(() => browser?.kill("SIGKILL"), 3_000);
+    try { await browserClosed?.catch(() => {}); }
+    finally { clearTimeout(force); }
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 }));
 
 test("packaged MCP detaches from each actionable ask and delivers follow-up to the same live run", { timeout: 30_000 }, () => fixture(async f => {

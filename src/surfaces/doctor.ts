@@ -15,8 +15,6 @@ import { PersonaStore } from "../store/persona-store.ts";
 type DoctorOptions = { env?: NodeJS.ProcessEnv; profile?: string };
 type Diagnostic = DoctorReport["diagnostics"][number];
 
-export { readTextIfPresent as readConfigTextIfPresent } from "../store/bounded-read.ts"; // [DEFER_TO_CONSOLIDATE]
-
 export async function runDoctor({ env = process.env, profile }: DoctorOptions = {}): Promise<DoctorReport> {
   const report: DoctorReport = {
     ok: false, larva_home: "", profile: profile ?? "default", pi: null, personas_checked: 0, diagnostics: [],

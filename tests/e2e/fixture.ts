@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { copyFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const dist = join(repo, "dist");
+const { version } = JSON.parse(await readFile(join(repo, "package.json"), "utf8"));
 const models = ["parent", "worker", "leaf", "native", "mapped-parent", "mapped-worker"];
 
 type Tool = { name: string; input: object };
@@ -65,7 +66,7 @@ type SetupOptions = { modelsOnly?: boolean; aliasedHome?: boolean };
 
 async function setup(root: string, cleanup: (() => Promise<unknown>)[], options: SetupOptions) {
   const home = join(root, "larva"), agent = join(root, "agent"), cwd = join(root, "workspace-é"),
-    host = join(root, "mcp-cwd"), cache = join(root, ".codex", "plugins", "cache", "larva", "0.9.0"),
+    host = join(root, "mcp-cwd"), cache = join(root, ".codex", "plugins", "cache", "larva", version),
     sessions = join(home, "state", "sessions");
   const checkout = resolve(repo.split(`${sep}.vectl${sep}worktrees${sep}`)[0]);
   assert.ok(root !== checkout && !root.startsWith(checkout + sep), "external cache must not be under the repository");
@@ -274,7 +275,7 @@ function mcpClient(p: Transport) {
   return { ...p, request, call, setRoots(...values: string[]) { roots = values.map(uri => ({ uri })); }, rootsCalls: () => rootsCalls,
     async initialize() {
       const init = await request("initialize", { protocolVersion: "2025-11-25", capabilities: { roots: {} }, clientInfo: { name: "e2e", version: "1" } });
-      assert.equal(init.serverInfo.version, "0.9.0");
+      assert.equal(init.serverInfo.version, version);
       p.send({ jsonrpc: "2.0", method: "notifications/initialized" });
     },
     async ok(name: string, args: object, timeout?: number) {

@@ -12,7 +12,9 @@ larva doctor --json
 
 The CLI prints human-readable summaries by default; use `--json` for scripts. Every subcommand supports `--help` (`-h`). `larva mcp --help` prints help without starting MCP; normal `larva mcp` traffic reserves stdout for the protocol.
 
-`larva doctor` is read-only. It diagnoses malformed definitions, dual-format conflicts, invalid route maps, Pi discovery, and unavailable models. It validates all maps and checks persona routes under `--profile <name>` when given, otherwise under `model-map.json` if present, or against literal routes when absent.
+`larva doctor` is read-only. It checks the home, runtime config, persona definitions (including `.md`/`.json` conflicts), and model maps. It checks that existing state directories are real directories with `0700` permissions, that Pi can be discovered, and that the base Pi `models.json` is safe to copy into child capsules. It validates all model maps, then resolves persona routes against the Pi registry using `--profile <name>` if supplied, the default map otherwise, or literal routes when the selected map is absent. Use the diagnostic `code`, `path`, or `persona_id` in `--json` output to locate the problem; a nonempty diagnostic list produces exit status `1`.
+
+If doctor finds no valid personas in the selected home and detects `$HOME/.larva/registry` or `$HOME/.pi/larva`, it reports a legacy-store diagnostic. Larva 0.9 does not read those stores as a fallback or migrate them automatically. Export or prepare the definitions in the current [persona format](../../contracts/persona_spec.schema.json), run `larva persona validate <file-or-dir>`, and import them with `larva persona put <file-or-dir>` under the intended `LARVA_HOME`. Rerun doctor before cutover.
 
 ### Runtime configuration
 
@@ -54,7 +56,15 @@ Register `larva mcp` as a stdio server and pass the same `LARVA_HOME` and Pi pro
 
 For a fresh spawn, supply an authorized, existing absolute `cwd` unless the host exposes exactly one usable local workspace root. Do not assume the server's own working directory is the workspace. For a resume, supply the exact `task_id` and omit `cwd` to use the recorded workspace.
 
-Use `larva_subagent_wait` with `return_when: "any"` to observe the next ready result in a batch and `larva_subagent_status` to inspect current ownership. `larva_subagent_activity` reads recorded tool traces, not live state, and caps the final serialized `ToolResult` at 8,192 UTF-8 bytes. To cancel, pass `task_ids` and `reason` to `larva_subagent_cancel`; include `expected_run_epochs` when acting on an earlier snapshot. `cleanup_unconfirmed` means Larva kept the ownership evidence and will recheck cleanup in the background; the consoles also offer **Retry cleanup**.
+Use `larva_subagent_wait` with `return_when: "any"` to observe the next ready result in a batch and `larva_subagent_status` to inspect current ownership. A child can pause with `awaiting_input`; answer through `larva_subagent_send` using its exact `task_id` and preferably `expected_run_epoch`. `larva_subagent_activity` reads recorded tool traces, not live state, and caps the final serialized `ToolResult` at 8,192 UTF-8 bytes. When continuing an exact recording, pass the preceding segment's `continuation_offset` as `offset` and reuse its `source_version`. To cancel, pass `task_ids` and `reason` to `larva_subagent_cancel`; include `expected_run_epochs` when acting on an earlier snapshot. `cleanup_unconfirmed` means Larva kept the ownership evidence and will recheck cleanup in the background; the consoles also offer **Retry cleanup**.
+
+### Codex cards and workbench
+
+Spawn and wait open inline cards tied to the run epochs they returned. **Details** expands a card; resuming the same `task_id` does not retarget it to the replacement run. A status card follows its original query instead. A disconnected card or expired snapshot is read-only. Closing a card or the workbench stops its polling, not the run. The views show pending questions, but do not send replies themselves.
+
+Open the standalone fullscreen workbench from the thread to browse the fleet. **Active** includes paused runs and is not limited to the first status page. **Done** filters the recent view; **Disk** lists recorded sessions newest first. Use **Older sessions** and **Newer sessions** to page through Disk. A recorded row can show a busy lease or missing workspace; a disk-only row does not offer cancellation. Use the exact `task_id` to resume through the spawn tool when the session is available.
+
+The inspector has **All**, **Timeline**, **Result**, and **Task & Session** tabs. Open recorded tool arguments or results in **Timeline** and use **Next recorded page** when offered. **Result** distinguishes inline output from artifactized output, eviction, and delivery failure. **Load full prompt** on a Disk row reads the transcript on demand; if a resume or another write changes that source between pages, the view reports it unavailable instead of showing a partial prompt. A disk-only transcript with multiple distinct task prompts may not have an unambiguous prompt to show.
 
 ## Inspect and retain state
 
