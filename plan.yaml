@@ -161834,6 +161834,8 @@ phases:
     - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
     depends_on:
     - larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
+    - larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
+    - larva_0_9_pre_cutover_closure.fix_pi_extension_tui_test_alignment
     agent: blind-tester
   - id: larva_0_9_pre_cutover_closure.phase_full_acceptance_gate
     name: Terminal FULL acceptance gate over 02715f9b..HEAD with Chrome, pack, and
@@ -161891,3 +161893,138 @@ phases:
     depends_on:
     - larva_0_9_pre_cutover_closure.black_box_blind_verification
     agent: gate-reviewer
+  - id: larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
+    name: Fix MCP fake-Pi CLI parsing, supervisor text-slice source_version, and deep-descendant
+      shutdown E2E
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [MCP-PISCRIPT] `tests/integration/mcp-server-surface.test.ts:piScript`: parse
+      `--provider <p> --model <m>` CLI flags (matching `src/runtime/child-rpc-client.ts`
+      Wave 2 invocation contract) so all 15 child-spawning MCP integration tests pass.
+
+      - [SUP-SLICE] `src/runtime/supervisor.ts:SubagentSupervisor.readRunTextSlice`
+      and `tests/unit/supervisor.test.ts`: return a consistent `source_version` on
+      page 1 for live epoch-bound prompt and inline output slices, validate `query.source_version`
+      across continuation pages (returning `"ok"` on matching version and `"unavailable"`
+      on mismatch or epoch drift instead of rejecting valid continuations), and cover
+      multi-page live continuations in unit tests.
+
+      - [E2E-SHUTDOWN] `tests/e2e/pi-subagents.test.ts` and `src/runtime/supervisor.ts`:
+      diagnose and fix the deep-descendant shutdown E2E failure so shutdown cleans
+      up descendants and exits `0` instead of `1`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep zero runtime npm deps and zero `@earendil-works/pi-tui` references in
+      `src/runtime/**`.
+
+      - Inspect both the live prompt branch and inline output branch in `src/runtime/supervisor.ts:readRunTextSlice`
+      so both emit and validate consistent epoch-bound `source_version` tokens.
+
+      - Keep all fixtures hermetic with temp `LARVA_HOME` and tear down spawned child
+      processes in `finally`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["tests/integration/mcp-server-surface.test.ts", "src/runtime/supervisor.ts",
+      "tests/unit/supervisor.test.ts", "tests/e2e/pi-subagents.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Target: isolated git worktree; rollback by discarding/resetting branch.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/integration/mcp-server-surface.test.ts
+      tests/unit/supervisor.test.ts tests/e2e/pi-subagents.test.ts` exits 0 with 0
+      failures.
+
+
+      Recovery:
+
+      - Clean up spawned child processes and temp dirs; revert incomplete edits and
+      report concrete blockers if an upstream Wave 2 contract conflicts.'
+    verification: npm run typecheck && node --test tests/integration/mcp-server-surface.test.ts
+      tests/unit/supervisor.test.ts tests/e2e/pi-subagents.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - tests/integration/mcp-server-surface.test.ts
+    - src/runtime/supervisor.ts
+    - tests/unit/supervisor.test.ts
+    - tests/e2e/pi-subagents.test.ts
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.fix_pi_extension_tui_test_alignment
+    name: Align Pi extension TUI surface assertions with Wave 2 rendering and fix
+      unretained-startup wait timeout
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [PI-TUI-ALIGN] `tests/integration/pi-extension-surface.test.ts`: align the
+      3 TUI assertions (`assertChrome` box-drawing `╭─`, literal `{"answer":42}` rendering
+      without pretty-print mutation, and `\x1b[38;5;116m` / `Page two`) with the Wave
+      2 `src/ui/pi-tui-chrome.ts`, `src/ui/pi-message-views.ts`, and `src/ui/pi-subagent-console-tui.ts`
+      rendering contract.
+
+      - [PI-WAIT-TIMEOUT] `tests/integration/pi-extension-surface.test.ts:721` (and
+      `src/pi-extension.ts` / `src/surfaces/pi-tools.ts` if runtime defect): diagnose
+      and fix the `ABORT_ERR` timeout in `"Pi all waits distinguish an unretained
+      startup failure from actual outbox eviction"` so the wait settles deterministically
+      while preserving startup-failure vs outbox-eviction semantics.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect `src/ui/pi-tui-chrome.ts`, `src/ui/pi-message-views.ts`, and `src/ui/pi-subagent-console-tui.ts`
+      read-only to confirm exact rendered outputs; do not weaken contract assertions
+      or edit `src/ui/**`.
+
+      - Keep all fixtures hermetic with temp `LARVA_HOME` and Pi agent directories.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["tests/integration/pi-extension-surface.test.ts", "src/pi-extension.ts",
+      "src/surfaces/pi-tools.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Target: isolated git worktree; rollback by discarding/resetting branch.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts`
+      exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Clean up temp dirs and child processes; revert incomplete edits and report
+      concrete blockers if an upstream Wave 2 contract conflicts.'
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - tests/integration/pi-extension-surface.test.ts
+    - src/pi-extension.ts
+    - src/surfaces/pi-tools.ts
+    agent: software-engineer
