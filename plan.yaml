@@ -162314,3 +162314,72 @@ phases:
       Verified `npm run typecheck && npm run build`, exact 7-file `npm pack --dry-run`,
       clean `plugins/codex/`, and full `LARVA_TEST_CHROME` `npm test` (**310 passed,
       0 failed, 0 cancelled, 0 skipped**).
+  - id: larva_0_9_pre_cutover_closure.fix_legacy_disk_prompt_version_bound
+    name: Restrict legacy prompt slice delegation to epoch-pinned runs and rebuild
+      bundles
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [LEGACY_DISK_PROMPT_CONTINUATION_UNBOUND] src/runtime/supervisor.ts:readRunTextSlice
+      — restrict `legacy.readRunTextSlice(query)` delegation to `source === "prompt"
+      && run_epoch !== undefined`, so unpinned disk prompt reads (`run_epoch === undefined`)
+      always route through the version-bound `diskPrompt` reader even while draining
+      a legacy `08141db6` supervisor.
+
+      - [REGRESSION_TEST] tests/unit/supervisor.test.ts — add a hermetic regression
+      test verifying that while draining a legacy driver whose `readRunTextSlice`
+      returns unversioned disk pages, `run_epoch === undefined` disk prompt reads
+      return `source_version` and reject replaced transcripts on continuation, while
+      epoch-pinned (`run_epoch !== undefined`) legacy prompt reads remain readable.
+
+      - [BUNDLE_SYNC] dist/** & plugins/codex/dist/** — run `npm run typecheck &&
+      npm run build` so built bundles include the fix and tracked `plugins/codex/`
+      artifacts stay clean with zero `@earendil-works/pi-tui` references in `.mjs`
+      bundles.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect `src/runtime/supervisor.ts` around line 964 (`else if (source ===
+      "prompt")` inside `readRunTextSlice`) and confirm `diskPrompt` (`run_epoch ===
+      undefined && exists && diskLockState === "unlocked"`) enforces `source_version`
+      and rejects replaced transcripts.
+
+      - Reuse existing legacy-drain test helpers in `tests/unit/supervisor.test.ts`;
+      use temporary `LARVA_HOME` fixtures only.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/runtime/supervisor.ts", "tests/unit/supervisor.test.ts",
+      "dist/**", "plugins/codex/dist/**"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Owner: software-engineer; repo policy: modifies_repo; never modify `~/.larva`,
+      `~/.pi/agent/settings.json`, completed steps, or `phase_full_acceptance_gate`.
+      Rollback via worktree discard or git revert.
+
+
+      Admit:
+
+      - `npm run typecheck && npm run build && node --test tests/unit/supervisor.test.ts`
+      exits 0 with 0 failures, and `test -z "$(git status --porcelain --untracked-files=all
+      plugins/codex/)"` passes on the committed tree.
+
+
+      Recovery:
+
+      - Preserve diagnostics and revert broken partial edits in the step worktree;
+      never edit `plan.yaml` directly or touch completed/claimed steps.'
+    verification: npm run typecheck && npm run build && node --test tests/unit/supervisor.test.ts
+      && test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"
+    refs:
+    - src/runtime/supervisor.ts
+    - tests/unit/supervisor.test.ts
+    agent: software-engineer
