@@ -5,14 +5,15 @@ import { toErrorEnvelope } from "../core/errors.ts";
 import type { ActivityCallItem, ActivityQuery, ActivitySegment, DiskSessionSummary, RunSnapshot, RunTextSliceResult, SubagentStatusOutput } from "../core/types.ts";
 import { isTerminal } from "../runtime/outbox.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
-import * as capsule from "../store/capsule.ts";
 import { scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
-import { centeredOverlay, fieldLines, modalFrame, presentSubagentResult, shortTaskId, terminalLines, terminalText } from "./pi-tui-chrome.ts";
+import { centeredOverlay, fieldLines, literalTerminalLines, modalFrame, shortTaskId, terminalLines, terminalText } from "./pi-tui-chrome.ts";
 
 type Row = RunSnapshot | DiskSessionSummary;
 const scopes = ["Active", "Recent", "Disk"] as const;
 const tabs = ["Summary", "Prompt", "Output", "Timeline", "Metadata"] as const;
+const tabKeys = ["1", "2", "3", "4", "5"] as const;
+const actionReason = (label: string) => label === "Cancel" ? "Cancelled from the Subagent Console." : "Retry cleanup from the Subagent Console.";
 const terminalMarker = { success: "✓", failed: "✗", cancelled: "⚠" } as const;
 const key = (row: Row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
 const actionFor = (row: Row | undefined) => row && "run_epoch" in row
@@ -21,7 +22,7 @@ const time = (value: string) => /^\d{4}-\d\d-\d\dT/.test(value) ? `${value.slice
 const diskStatus = (row: DiskSessionSummary) => row.lock_state === "unlocked" ? "Recorded session" : `Busy (${row.lock_state})`;
 
 async function listScope(supervisor: SubagentSupervisor, scope: typeof scopes[number]): Promise<SubagentStatusOutput> {
-  if (scope === "Disk") return { runs: [], startup_failures: [], disk_sessions: await scanDiskSessions(supervisor.home, createSessionLeaseStore(supervisor.home, capsule)) };
+  if (scope === "Disk") return { runs: [], startup_failures: [], disk_sessions: await scanDiskSessions(supervisor.home, createSessionLeaseStore(supervisor.home)) };
   const fleet = supervisor.captureFleet();
   const snapshot = await supervisor.status({ scope: scope === "Active" ? "active" : "recent", limit: 25 });
   const seen = new Set(snapshot.runs.map(key));
@@ -39,7 +40,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
   try {
     await ctx.ui.custom<void>((tui, theme, _keys, done) => {
       let scope = 1, tab = 0, exact = taskId;
-      let mode: "selector" | "detail" = taskId ? "detail" : "selector";
+      let mode: "selector" | "detail" | "failures" = taskId ? "detail" : "selector";
       const activeTab = () => tabs[tab];
       const textSource = () => activeTab() === "Prompt" ? "prompt" : activeTab() === "Output" ? "output" : undefined;
       const dim = (text: string) => theme.fg("dim", text);
@@ -48,15 +49,18 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
       let closed = false, generation = 0;
       let refresh: () => Promise<void>;
       let selected: string | undefined, scroll = 0, viewport = 1;
-      let action: { kind: "confirm" | "pending"; row: RunSnapshot; label: string } | undefined;
+      let action: ({ row: RunSnapshot; label: string } & ({ kind: "confirm"; offset: number } | { kind: "pending" })) | undefined;
       let actionStatus: string | undefined;
       type Hit = { row: Row; start: number; end: number; actionEnd: number };
       let pressed: { row: Row; button: boolean; x: number; y: number } | undefined;
       const hitRows = new Map<number, Hit>();
       let following = true;
-      let textPage: { result?: RunTextSliceResult; view?: ReturnType<typeof presentSubagentResult> } | undefined;
-      let recorded: { items: ActivityCallItem[]; index: number; cursor: string; more: boolean } | undefined;
-      let segment: { part: "args" | "result"; page?: ActivitySegment; message?: string } | undefined;
+      let textPage: { result?: RunTextSliceResult } | undefined;
+      let recorded: { items: ActivityCallItem[]; index: number; cursor: string; more: boolean; incomplete: boolean } | undefined;
+      type Selection = Pick<ActivityQuery, "disambiguation_index" | "result_index">;
+      type Recording = { part: "args" | "result"; selection: Selection; incomplete: boolean };
+      let segment: (Recording & ({ kind: "page"; page: ActivitySegment } | { kind: "error"; message: string }
+        | { kind: "choose"; coordinate: keyof Selection; index: number; count: number })) | undefined;
       let detailRequest = 0, detailLoading = false;
       const repaint = () => { if (!closed) tui.requestRender(); };
       const rows = (): Row[] => snapshot?.disk_sessions ?? snapshot?.runs ?? [];
@@ -74,7 +78,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         const result = await supervisor.readRunTextSlice({ task_id: current.task_id,
           run_epoch: "run_epoch" in current ? current.run_epoch : undefined, source, offset }).catch(() => ({ state: "unavailable" as const }));
         if (closed || detailRequest !== id) return;
-        textPage = { result, view: result.state === "ok" ? presentSubagentResult(result.text) : undefined };
+        textPage = { result };
         scroll = 0; repaint();
       };
       // Coalesce notifications even during the initial load, independently for each scope.
@@ -139,37 +143,41 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
       const ask = (target: Row | undefined) => {
         const label = actionFor(target);
         if (!label || !target || !("run_epoch" in target)) return;
-        action = { kind: "confirm", row: target, label }; actionStatus = undefined; repaint();
+        action = { kind: "confirm", row: target, label, offset: 0 }; actionStatus = undefined; repaint();
       };
       const cancel = async (target: RunSnapshot, label: string) => {
         action = { kind: "pending", row: target, label }; repaint();
         try {
           const { task_id, run_epoch } = target;
           const { results } = await supervisor.cancel({ task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }],
-            reason: label === "Cancel" ? "Cancelled from the Subagent Console." : "Retry cleanup from the Subagent Console." });
+            reason: actionReason(label) });
           actionStatus = `${label}: ${results[0].outcome.replaceAll("_", " ")}`;
         } catch (error) { actionStatus = toErrorEnvelope(error).error.message; }
         finally { action = undefined; if (!closed) { void refresh(); repaint(); } }
       };
-      const inspectRecorded = async (part?: "args" | "result", page?: ActivitySegment) => {
+      const inspectRecorded = async (part?: "args" | "result", page?: ActivitySegment, selection?: Selection) => {
         const current = row();
         if (!current || detailLoading) return;
         const id = ++detailRequest;
         detailLoading = true; repaint();
         const item = recorded?.items[recorded.index];
+        const coordinates = selection ?? { disambiguation_index: item?.disambiguation_index };
         const args: ActivityQuery = { task_id: current.task_id, ...(part && item ? {
-          tool_call_id: item.call_id, disambiguation_index: item.disambiguation_index, segment_part: part,
+          tool_call_id: item.call_id, ...coordinates, segment_part: part,
           ...(page?.continuation_offset !== undefined && { offset: page.continuation_offset, source_version: page.source_version }),
         } : { limit: 20, cursor: recorded?.cursor }) };
         try {
           const result = await inspectSubagentActivity(supervisor.home, args);
           if (closed || detailRequest !== id) return;
           if (result.status === "success" && "items" in result) {
-            recorded = { items: result.items, index: 0, cursor: result.cursor, more: result.has_more }; segment = undefined;
+            recorded = { items: result.items, index: 0, cursor: result.cursor, more: result.has_more, incomplete: result.inspection_complete === false }; segment = undefined;
           } else if (part) {
-            segment = result.status === "success" && "call" in result && result.call.segment
-              ? { part, page: result.call.segment }
-              : { part, message: "error" in result ? result.error.message : "No unambiguous saved segment." };
+            const base = { part, selection: coordinates, incomplete: result.inspection_complete === false };
+            if (result.status === "ambiguous") segment = { ...base, kind: "choose", coordinate: "disambiguation_index", index: 0, count: result.total_candidates_count };
+            else if (result.status === "success" && "call" in result && result.call.segment) segment = { ...base, kind: "page", page: result.call.segment };
+            else if (result.status === "success" && "call" in result && result.call.result_candidates_count) {
+              segment = { ...base, kind: "choose", coordinate: "result_index", index: 0, count: result.call.result_candidates_count };
+            } else segment = { ...base, kind: "error", message: "error" in result ? result.error.message : "No unambiguous saved segment." };
           } else actionStatus = "error" in result ? result.error.message : "No recorded activity.";
           scroll = 0;
         } catch (error) {
@@ -198,9 +206,16 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             ? fields(["Epoch", current.run_epoch], ["Started", current.started_at], ["Updated", current.updated_at])
             : fields(["Session", diskStatus(current)], ["Path status", current.cwd_exists ? "Present" : "Missing workspace"]))];
           case "Timeline": {
-            if (segment) return [accent(`Recorded ${segment.part} · Esc back${segment.page?.has_more ? " · N next page" : ""}`),
-              ...terminalLines(segment.page?.text ?? segment.message ?? "", inner)];
-            if (recorded) return [accent("Recorded tools · J/K select · Enter args · V result · Esc live"), ...recorded.items.map((item, i) => {
+            if (segment) {
+              const page = segment.kind === "page" ? segment.page : undefined;
+              return [accent(`Recorded ${segment.part} · Esc back${page?.has_more ? " · N next page" : ""}`),
+                ...(segment.incomplete ? [dim("Inspection incomplete")] : []),
+                ...(page?.upstream_truncated ? [dim("Recording truncated upstream")] : []),
+                ...terminalLines(segment.kind === "choose" ? `Candidate ${segment.index + 1}/${segment.count} · J/K select · Enter open`
+                  : segment.kind === "error" ? segment.message : segment.page.text, inner)];
+            }
+            if (recorded) return [accent("Recorded tools · J/K select · Enter args · V result · Esc live"),
+              ...(recorded.incomplete ? [dim("Inspection incomplete")] : []), ...recorded.items.map((item, i) => {
               const text = terminalText(`${i === recorded?.index ? "›" : " "} ↳ ${item.action} · ${item.is_error ? "error" : item.result_state ?? "recorded"}`);
               return theme.fg(i === recorded?.index ? "accent" : item.is_error ? "error" : "muted", text);
             }), ...(recorded.items.length ? [] : ["No recorded tool calls."])];
@@ -209,9 +224,10 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
               ...(run?.live_assistant_preview ? wrapTextWithAnsi(`${accent("• assistant")} ${terminalText(run.live_assistant_preview)}`, inner) : []),
               ...(run?.live_thinking ? [dim("~ thinking hidden")] : []),
               ...(run?.tool_snapshots ?? []).flatMap(item => [
-                theme.fg(item.status === "error" ? "error" : "muted", terminalText(`  ↳ ${item.name} (${item.status})${item.args_preview ? ` · ${item.args_preview}` : ""}`)),
+                ...terminalLines(`  ↳ ${item.name} (${item.status})${item.args_preview ? ` · ${item.args_preview}` : ""}`, inner)
+                  .map(line => theme.fg(item.status === "error" ? "error" : "muted", line)),
                 ...[item.output_preview, item.error_preview].filter((preview): preview is string => !!preview)
-                  .map(preview => dim(`    ${terminalText(preview)}`)),
+                  .flatMap(preview => terminalLines(`    ${preview}`, inner).map(dim)),
               ]),
               ...(run?.interactions ?? []).flatMap(item => {
                 const direction = item.direction === "child_to_parent" ? "Child → parent" : "Parent → child";
@@ -226,7 +242,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           case "Prompt":
           case "Output": {
             const page = textPage?.result;
-            const content = page?.state === "ok" ? textPage?.view?.render(inner) ?? []
+            const content = page?.state === "ok" ? literalTerminalLines(page.text, inner)
               : terminalLines(!page ? "Loading text…" : run && activeTab() === "Output" ? run.output_diagnostic?.message
                 ?? (run.output_state === "pending" ? "Output pending" : `Output ${run.output_state.replaceAll("_", " ")} (text unavailable)`)
                 : "Text unavailable for this run.", inner);
@@ -234,18 +250,12 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           }
         }
       };
-      const confirmation = (inner: number, target: NonNullable<typeof action>) => {
-        const title = target.label === "Cancel" ? "⚠ CANCEL SUBAGENT?" : "⚠ RETRY CLEANUP?";
-        const decision = `${theme.fg("error", "[ Enter / y ]")}     ${theme.fg("success", "[ Esc / n ]")}`;
-        return [theme.fg("warning", theme.bold(title)), decision,
-          ...terminalLines(`${target.row.persona_id} · ${target.row.task_id}`, inner), theme.fg("warning", "━".repeat(inner))];
-      };
       const changeScope = (delta: number) => {
         if (!exact) scope = (scope + delta + scopes.length) % scopes.length;
         exact = undefined; mode = "selector"; actionStatus = undefined; loadScope();
       };
       return {
-        invalidate() { textPage?.view?.invalidate(); }, dispose: cleanup,
+        invalidate() {}, dispose: cleanup,
         render(width) {
           const frame = modalFrame(width, tui.terminal.rows, 90);
           const { inner, room } = frame;
@@ -256,11 +266,14 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           const lines: string[] = [];
           hitRows.clear();
           if (action?.kind === "confirm") {
-            lines.push(...confirmation(inner, action));
-            return frame.render(title, lines);
+            const heading = action.label === "Cancel" ? "⚠ CANCEL SUBAGENT?" : "⚠ RETRY CLEANUP?";
+            const details = terminalLines(`${action.label}: ${action.row.persona_id} · ${action.row.task_id}\nReason: ${actionReason(action.label)}\nEnter/y confirm · Esc/n back`, inner);
+            action.offset = Math.min(action.offset, Math.max(0, details.length - room));
+            return frame.render(`${heading} · ↑↓ details`, details.slice(action.offset, action.offset + room));
           }
           if (room >= 3) {
-            if (mode === "selector") lines.push(accent(`Select subagent · [ / ] scope · ${scopes.map(name => name === scopeName ? `● ${name}` : `○ ${name}`).join("   ")}${exact ? "   ● Task" : ""}`));
+            if (mode === "failures") lines.push(accent("Startup failures · U back"));
+            else if (mode === "selector") lines.push(accent(`Select subagent · [ / ] scope · ${scopes.map(name => name === scopeName ? `● ${name}` : `○ ${name}`).join("   ")}${exact ? "   ● Task" : ""}`));
             else {
               const labels = tabs.map((label, i) => i === tab ? accent(`● ${i + 1} ${label}`) : dim(`○ ${i + 1} ${label}`));
               const bar = wrapTextWithAnsi(labels.join(inner >= 64 ? "   " : " "), inner);
@@ -270,16 +283,16 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           }
           const divider = room >= 7 ? lines.length : -1;
           if (divider >= 0) lines.push("");
-          const failures = (snapshot?.startup_failures ?? []).map(f => theme.fg("warning",
-            terminalText(`Startup failed · ${f.persona_id} · ${time(f.updated_at)} · ${f.error.message}`)));
+          const failures = snapshot?.startup_failures ?? [];
+          const failureLines = () => failures.flatMap(f => terminalLines(`Startup failed · ${f.persona_id} · ${time(f.updated_at)} · ${f.error.message}`, inner)
+            .map(line => theme.fg("warning", line)));
           const status = action ? `${action.label} in progress…` : actionStatus ?? (detailLoading ? "Loading recorded activity…" : undefined);
           if (status && room > lines.length) lines.push(accent(terminalText(status)));
           const footer = room >= 5;
           viewport = Math.max(0, room - lines.length - Number(footer));
-          if (viewport > 1 && failures.length && (active || list.length)) {
-            const budget = Math.min(2, viewport - 1);
-            lines.push(...failures.slice(0, budget));
-            viewport -= Math.min(budget, failures.length);
+          if (mode !== "failures" && viewport > 1 && failures.length && list.length) {
+            lines.push(theme.fg("warning", `${failures.length} startup failures · U inspect`));
+            viewport--;
           }
           let range = "";
           if (mode === "selector" && list.length && !loadError) {
@@ -298,19 +311,22 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             }
             if (list.length > viewport) range = ` · ${Math.max(0, index + 1)}/${list.length}`;
           } else {
-            const content = mode === "detail" && active && !loadError ? detailLines(active, inner, room < 3)
-              : [...terminalLines(unavailable(), inner), ...failures];
+            const content = mode === "failures" ? failures.length ? failureLines() : ["No startup failures."]
+              : mode === "detail" && active && !loadError ? detailLines(active, inner, room < 3)
+              : [...terminalLines(unavailable(), inner), ...failureLines()];
             const max = Math.max(0, content.length - viewport);
             const follow = mode === "detail" && active && activeTab() === "Timeline" && following && !recorded && !loadError;
             scroll = follow ? max : Math.min(scroll, max);
             lines.push(...content.slice(scroll, scroll + viewport));
             if (max > 0 && viewport > 0) range = ` · ${scroll + 1}–${Math.min(content.length, scroll + viewport)}/${content.length}`;
           }
-          const more = segment?.page?.has_more || (!segment && recorded?.more) || (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== undefined);
+          const more = (segment?.kind === "page" && segment.page.has_more) || (!segment && recorded?.more) || (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== undefined);
           if (footer) {
             while (lines.length < room - 1) lines.push("");
-            lines.push(dim((more ? "N next · " : "") + (mode === "selector" ? "Enter detail · S toggle · [/] scope · C action · Esc close"
-              : "1–5/←→/Tab tabs · S selector · [/] scope · C action · Esc") + range));
+            const controls = mode === "failures" ? "↑↓/PgUp/PgDn scroll · U back · Esc close"
+              : mode === "selector" ? "Enter detail · S toggle · [/] scope · C action · Esc close"
+              : "1–5/←→/Tab tabs · S selector · [/] scope · C action · Esc";
+            lines.push(dim((more ? "N next · " : "") + controls + range));
           }
           return frame.render(title, lines, divider);
         },
@@ -321,16 +337,21 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             if (action.kind === "confirm") {
               if (matchesKey(data, "y") || matchesKey(data, "enter")) void cancel(action.row, action.label);
               else if ((["n", "escape", "ctrl+c"] as const).some(k => matchesKey(data, k))) { action = undefined; repaint(); }
-            }
+              else if (matchesKey(data, "up") || matchesKey(data, "down")) {
+                action.offset = Math.max(0, action.offset + (matchesKey(data, "up") ? -1 : 1)); repaint();
+              }
+            } else if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) cleanup?.();
             return;
           }
+          const nextTab = tabKeys.findIndex(k => matchesKey(data, k));
           if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
             if (segment) { segment = undefined; detailRequest++; detailLoading = false; scroll = 0; repaint(); }
             else if (recorded) { resetDetail(); repaint(); }
             else cleanup?.();
           } else if (matchesKey(data, "s")) setMode(mode === "selector" ? "detail" : "selector");
-          else if (data === "[" || data === "]") changeScope(data === "[" ? -1 : 1);
-          else if (/^[1-5]$/.test(data)) changeTab(Number(data) - 1);
+          else if (matchesKey(data, "u")) setMode(mode === "failures" ? "selector" : "failures");
+          else if (matchesKey(data, "[") || matchesKey(data, "]")) changeScope(matchesKey(data, "[") ? -1 : 1);
+          else if (nextTab >= 0) changeTab(nextTab);
           else if (matchesKey(data, "tab") || matchesKey(data, "right")) changeTab((tab + 1) % tabs.length);
           else if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) changeTab((tab + tabs.length - 1) % tabs.length);
           else if (matchesKey(data, "r")) { actionStatus = undefined; resetDetail(); void refresh(); }
@@ -341,16 +362,23 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           else if (matchesKey(data, "pageDown")) scrollBy(Math.max(1, viewport));
           else if (matchesKey(data, "enter") && mode === "selector") { if (row()) setMode("detail"); }
           else if (matchesKey(data, "n")) {
-            if (segment?.page?.has_more) void inspectRecorded(segment.part, segment.page);
+            if (segment?.kind === "page" && segment.page.has_more) void inspectRecorded(segment.part, segment.page, segment.selection);
             else if (!segment && recorded?.more) void inspectRecorded();
             else if (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== undefined) void readPage(textPage.result.continuation_offset);
           } else if (mode === "detail" && activeTab() === "Timeline") {
-            if (matchesKey(data, "f")) { following = !following; repaint(); }
+            if (segment) {
+              if (segment.kind === "choose" && !detailLoading) {
+                if (matchesKey(data, "enter")) void inspectRecorded(segment.part, undefined, { ...segment.selection, [segment.coordinate]: segment.index });
+                else if (matchesKey(data, "j") || matchesKey(data, "k")) {
+                  segment.index = Math.max(0, Math.min(segment.count - 1, segment.index + (matchesKey(data, "j") ? 1 : -1))); repaint();
+                }
+              }
+            } else if (matchesKey(data, "f")) { following = !following; repaint(); }
             else if (matchesKey(data, "enter")) void inspectRecorded(recorded?.items.length ? "args" : undefined);
             else if (recorded?.items.length && matchesKey(data, "v")) void inspectRecorded("result");
-            else if (recorded && !segment && !detailLoading && (matchesKey(data, "j") || matchesKey(data, "k"))) {
+            else if (recorded && !detailLoading && (matchesKey(data, "j") || matchesKey(data, "k"))) {
               recorded.index = Math.max(0, Math.min(recorded.items.length - 1, recorded.index + (matchesKey(data, "j") ? 1 : -1)));
-              scroll = Math.max(0, recorded.index - viewport + 2); repaint();
+              scroll = Math.max(0, recorded.index - viewport + 2 + Number(recorded.incomplete)); repaint();
             }
           }
         },

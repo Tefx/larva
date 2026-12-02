@@ -2,7 +2,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { isRecord } from "../core/predicates.ts";
 import { isTerminal, waitStatusMatches } from "../runtime/outbox.ts";
-import { paintSurface, presentSubagentResult, shortTaskId, terminalLines, terminalText, truncatePlain } from "./pi-tui-chrome.ts";
+import { literalTerminalLines, paintSurface, presentSubagentResult, shortTaskId, terminalLines, terminalText, truncatePlain } from "./pi-tui-chrome.ts";
 
 const PREVIEW_LINES = 8;
 
@@ -149,10 +149,11 @@ export function piToolRenderers(name: string, description: string): Pick<ToolDef
         },
       };
     },
-    renderResult({ details, isError }, { expanded, isPartial }, theme, context) {
+    renderResult({ content, details, isError }, { expanded, isPartial }, theme, context) {
       const d = isRecord(details) ? details : {};
-      const error = isRecord(d.error) ? displayString(d.error.message) : "";
-      const failed = context?.isError || isError || !!error;
+      const declaredError = isRecord(d.error) ? displayString(d.error.message) : "";
+      const failed = context?.isError || isError || !!declaredError;
+      const error = declaredError || (failed ? content?.flatMap(item => item.type === "text" ? [item.text] : []).join("\n") : "");
       const runs = Array.isArray(d.runs) ? d.runs.filter(isRecord) : [];
       const args = isRecord(context?.args) ? context.args : undefined;
       const wait = name === "larva_subagent_wait" && (isPartial || typeof d.ready === "boolean");
@@ -176,15 +177,12 @@ export function piToolRenderers(name: string, description: string): Pick<ToolDef
       const { task_id, ...receipt } = d;
       const accepted = d.status === "accepted" && typeof task_id === "string";
       const json = expanded && details !== undefined && !isPartial ? JSON.stringify(accepted ? receipt : details, null, 2) : undefined;
-      // Keep coordination receipts plain so expansion also preserves the native tool background.
-      const coordination = name === "larva_subagent_send" || name === "larva_parent";
-      const body = json !== undefined && !coordination ? presentSubagentResult(json) : undefined;
       // Put actionable pauses inside the compact card's five-run window.
-      const compactRuns = wait && !body ? [...paused, ...runs.filter(run => run.status !== "awaiting_input")] : paused;
+      const compactRuns = wait && json === undefined ? [...paused, ...runs.filter(run => run.status !== "awaiting_input")] : paused;
       return {
-        invalidate() { body?.invalidate(); },
+        invalidate() {},
         render(width) {
-          const lines = [theme.fg(color, truncatePlain(summary, width))];
+          const lines = (error ? terminalLines(error, width) : [truncatePlain(summary, width)]).map(line => theme.fg(color, line));
           if (!failed) {
             for (const run of compactRuns.slice(0, 5)) {
               const line = truncatePlain(waitRunLine(run, observedAt), width);
@@ -196,8 +194,7 @@ export function piToolRenderers(name: string, description: string): Pick<ToolDef
             }
             if (compactRuns.length > 5) lines.push(truncatePlain(`… +${compactRuns.length - 5} more`, width));
           }
-          if (body) return [...lines, ...(accepted ? terminalLines(task_id, width) : []), ...body.render(width)];
-          if (json !== undefined && coordination) lines.push(...terminalLines(json, width).map(line => truncatePlain(line, width)));
+          if (json !== undefined) lines.push(...(accepted ? terminalLines(task_id, width) : []), ...literalTerminalLines(json, width));
           return lines;
         },
       };

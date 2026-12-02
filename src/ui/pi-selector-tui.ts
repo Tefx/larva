@@ -129,21 +129,22 @@ export function confirmPersonaSwitch(ctx: ExtensionContext, from: string | null)
         render(width) {
           const frame = modalFrame(width, tui.terminal.rows, 22);
           const { inner, room } = frame;
-          const route = terminalText(`${from ?? "None"} → ${persona_id}`);
-          const choiceHeight = Math.min(choices.length, Math.max(1, room - Number(room > 1)));
-          const spare = room - choiceHeight;
-          const parts = terminalLines(reason, inner);
-          reasonHeight = Math.max(0, Math.min(parts.length, spare - (spare >= 4 ? 3 : 2)));
+          const parts = terminalLines(`${from ?? "None"} → ${persona_id}\nReason: ${reason}`, inner);
+          const choiceHeight = Math.min(choices.length, Math.max(1, room - Math.ceil(room / 2)));
+          const start = Math.max(0, index - choiceHeight + 1);
+          const options = choices.slice(start, start + choiceHeight).map(({ label }, i) =>
+            i + start === index ? theme.fg("accent", theme.bold(`› ${label}`)) : `  ${label}`);
+          const title = "⚠ Borrow persona? · PgUp/PgDn details";
+          if (room === 1) {
+            reasonHeight = 1;
+            maxOffset = parts.length;
+            offset = Math.min(maxOffset, offset);
+            return frame.render(title, offset ? [parts[offset - 1]] : options);
+          }
+          reasonHeight = room - choiceHeight;
           maxOffset = Math.max(0, parts.length - reasonHeight);
           offset = Math.min(maxOffset, offset);
-          const start = Math.max(0, index - choiceHeight + 1);
-          const header = spare ? [theme.fg("accent", route) + (spare === 3 ? theme.fg("dim", " · Reason: PgUp/PgDn") : "")] : [];
-          if (spare >= 4) header.push(theme.fg("dim", "Reason · PgUp/PgDn"));
-          header.push(...parts.slice(offset, offset + reasonHeight));
-          const divider = spare >= 2 ? header.length : -1;
-          if (divider >= 0) header.push("");
-          return frame.render("⚠ Borrow persona?", [...header, ...choices.slice(start, start + choiceHeight).map(({ label }, i) =>
-            i + start === index ? theme.fg("accent", theme.bold(`› ${label}`)) : `  ${label}`)], divider);
+          return frame.render(title, [...parts.slice(offset, offset + reasonHeight), ...options]);
         },
         handleInput(data) {
           if (settled) return;

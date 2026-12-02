@@ -156,8 +156,11 @@ const app = String.raw`function (surface, modes, version) {
   const collapsedTools = new Map();
   const requests = new Map();
   const cancelNotices = new Map();
+  const copies = new Map();
+  const textReads = new Map();
   const tabs = ['All', 'Timeline', 'Result', 'Task & Session'];
-  let tab = tabs[0], doneOnly = false, activity, textRead;
+  let tab = tabs[0], doneOnly = false, activity;
+  let diskCursors = [], nextCursor;
   let sequence = 0, view = 0, renderVersion = 0, pollTimer, clockTimer, poll, displayRequest, mode = modes[0], availableModes = modes;
   let connection = 'connecting';
   let target = { kind: 'pending' };
@@ -205,8 +208,8 @@ const app = String.raw`function (surface, modes, version) {
     clockTimer = undefined;
     poll = undefined;
     clearActivity();
-    clearTextRead();
-    retireRequests(kind => kind === 'observer');
+    textReads.clear();
+    retireRequests(kind => kind === 'observer' || kind === 'slice');
   }
 
   function disconnect() {
@@ -254,7 +257,8 @@ const app = String.raw`function (surface, modes, version) {
   const errorOf = result => dataOf(result)?.error?.message ?? result?.content?.find?.(item => item.type === 'text')?.text;
   const tool = (name, args, kind) => rpc('tools/call', { name, arguments: args }, kind);
 
-  function terminalOutput(run, outputs) {
+  // Only MCP wait receipts carry terminal_outputs; panel/status snapshots do not.
+  function waitRun(run, outputs) {
     const output = outputs && Object.hasOwn(outputs, run.task_id) ? outputs[run.task_id] : undefined;
     if (!same(run, output) || !terminal.has(output.status)) return run;
     // Do not carry the run's stale preview/artifact into a different output state.
@@ -272,38 +276,29 @@ const app = String.raw`function (surface, modes, version) {
       rows = Array.from(target.pairs, ([id, epoch]) => {
         const run = runs.find(row => row.task_id === id && row.run_epoch === epoch);
         if (run) {
-          const current = terminalOutput(run, data.terminal_outputs);
-          if (isCaptured(current)) captured.set(id, current);
-          const saved = captured.get(id);
-          return { kind: 'run', run: saved ? { ...saved, ...current, ...(!isCaptured(current) && {
-            output_state: saved.output_state, result_text: saved.result_text, result_preview: saved.result_preview,
-            full_output_artifact: saved.full_output_artifact, output_diagnostic: saved.output_diagnostic,
-          }) } : current };
+          const { output_state, result_text, result_preview, full_output_artifact, output_diagnostic, ...live } = run;
+          const output = { output_state, result_text, result_preview, full_output_artifact, output_diagnostic };
+          if (isCaptured(run)) captured.set(id, output);
+          return { kind: 'run', run: { ...live, ...(captured.get(id) ?? output) } };
         }
-        const saved = captured.get(id);
-        const previous = rows.find(row => row.run?.task_id === id && row.run?.run_epoch === epoch)?.run ?? saved;
+        const previous = rows.find(row => row.run?.task_id === id && row.run?.run_epoch === epoch)?.run;
         const error = data.row_errors?.find(item => item.task_id === id && item.run_epoch === epoch)?.error;
         if (error) return { kind: 'fault', run: previous ?? { task_id: id, run_epoch: epoch }, error };
-        return saved ? { kind: 'run', run: saved }
+        // A successful exact lookup with no row means there is no live owner to retry.
+        return previous && captured.has(id) ? { kind: 'run', run: { ...previous, cleanup_unconfirmed: false } }
           : { kind: pinRefresh ? 'expired' : 'run', run: { task_id: id, run_epoch: epoch, output_state: 'pending' } };
       });
       return;
     }
     if (target.kind !== 'latest') return;
     const query = target.query;
-    failures = query.task_id || query.scope === 'disk' ? []
-      : (Array.isArray(data?.startup_failures) ? data.startup_failures.slice(0, 25) : []);
-    const live = runs.filter(run => !query.task_id || query.task_id === run.task_id)
-      .map(run => terminalOutput(run, data.terminal_outputs));
-    if (query.scope === 'disk' || (query.task_id && !live.length)) {
-      const disk = Array.isArray(data?.disk_sessions) ? data.disk_sessions.slice(0, 25) : [];
-      rows = disk.filter(row => typeof row?.task_id === 'string' && typeof row.cwd === 'string' &&
-        (!query.task_id || query.task_id === row.task_id)).map(disk => ({
-        kind: 'disk', disk, run: disk.lock_state === 'active_local' ? live.find(run => run.task_id === disk.task_id) : undefined,
-      }));
-    } else {
-      rows = live.filter(run => query.scope !== 'active' || !terminal.has(run.status) || run.cleanup_unconfirmed).map(run => ({ kind: 'run', run }));
-    }
+    failures = Array.isArray(data.startup_failures) ? data.startup_failures : [];
+    const live = runs.filter(run => !query.task_id || query.task_id === run.task_id);
+    nextCursor = panel && query.scope === 'disk' && typeof data.next_cursor === 'string' ? data.next_cursor : undefined;
+    rows = query.scope === 'disk' || (query.task_id && !live.length)
+      ? (data.disk_sessions ?? []).filter(row => typeof row?.task_id === 'string' && typeof row.cwd === 'string' &&
+        (!query.task_id || query.task_id === row.task_id)).map(disk => ({ kind: 'disk', disk }))
+      : live.map(run => ({ kind: 'run', run }));
   }
 
   function applyInvocation() {
@@ -323,12 +318,12 @@ const app = String.raw`function (surface, modes, version) {
       snapshots = [{ persona_id: toolInput.personaId, phase: data.status === 'accepted' ? 'starting' : data.status,
         output_state: 'pending', ...data }];
     } else if (waitResult) {
-      snapshots = runs.filter(row => toolInput.taskIds.includes(row?.task_id));
+      snapshots = runs.filter(row => toolInput.taskIds.includes(row?.task_id)).map(row => waitRun(row, data.terminal_outputs));
     }
     const pairs = new Map(snapshots.filter(pair).map(row => [row.task_id, row.run_epoch]));
     if (pairs.size) {
       target = { kind: 'pinned', pairs };
-      acceptSnapshot({ runs: snapshots, terminal_outputs: data.terminal_outputs });
+      acceptSnapshot({ runs: snapshots });
     } else if (initialResult.isError || data?.error || waitResult) {
       const message = errorOf(initialResult) ?? (waitResult ? 'No run snapshot was returned for this wait.' : 'The tool call was rejected.');
       target = { kind: 'rejected', message };
@@ -354,36 +349,63 @@ const app = String.raw`function (surface, modes, version) {
     clearTimeout(pollTimer);
     const ticket = poll = { stale: false };
     const args = target.kind === 'pinned' ? { run_epochs: Array.from(target.pairs, ([task_id, run_epoch]) => ({ task_id, run_epoch })) } : target.query;
+    const current = () => poll === ticket && !ticket.stale;
     try {
-      const read = async query => {
-        const response = await tool('larva_subagent_panel', query);
+      const read = async (query, name = 'larva_subagent_panel') => {
+        const response = await tool(name, query);
         if (response?.isError) throw new Error(errorOf(response) ?? 'Could not refresh runs.');
         const data = dataOf(response);
         if (!Array.isArray(data?.runs)) throw new Error('Invalid run snapshot from the host.');
         return data;
       };
-      const grouped = target.kind === 'latest' && !args.task_id && (!args.scope || args.scope === 'recent') && mode === 'fullscreen';
+      const fleet = async () => {
+        const data = await read({ scope: 'active', limit: 25, include_fleet_epochs: true });
+        const runs = data.runs.filter(pair);
+        const seen = new Set(runs.map(key));
+        const missing = (data.active_epochs ?? []).filter(row => pair(row) && !seen.has(key(row)));
+        const previous = new Map(rows.filter(row => row.kind === 'run').map(row => [key(row.run), row.run]));
+        let error;
+        for (let i = 0; i < missing.length && current(); i += 25) {
+          const guards = missing.slice(i, i + 25);
+          const expected = new Set(guards.map(key));
+          const retain = guard => { const run = previous.get(key(guard)); if (run) runs.push(run); };
+          try {
+            const page = await read({ run_epochs: guards });
+            runs.push(...page.runs.filter(run => pair(run) && expected.has(key(run))));
+            for (const fault of page.row_errors ?? []) {
+              error ??= fault.error.message;
+              if (expected.has(key(fault))) retain(fault);
+            }
+          } catch (cause) { error ??= cause.message; guards.forEach(retain); }
+        }
+        return { data: { ...data, runs }, error };
+      };
+      const grouped = panel && target.kind === 'latest' && !args.task_id && args.scope === 'recent';
       if (grouped) {
-        const results = await Promise.allSettled([read({ ...args, scope: 'active', limit: args.limit ?? 25 }), read({ ...args, limit: args.limit ?? 25 })]);
+        const results = await Promise.allSettled([fleet(), read({ ...args, limit: args.limit ?? 25 }).then(data => ({ data }))]);
         if (poll !== ticket || ticket.stale) return;
         const [live, recent] = results;
         const combined = new Map();
         // Without a fresh side, preserve its existing rows rather than reporting their disappearance.
         for (const [side, outcome] of results.entries()) {
-          const source = outcome.status === 'fulfilled' ? outcome.value.runs
-            : rows.filter(row => row.kind === 'run' && (side === 0 ? !terminal.has(row.run.status) : terminal.has(row.run.status))).map(row => row.run);
+          const source = outcome.status === 'fulfilled' ? outcome.value.data.runs
+            : rows.filter(row => row.kind === 'run' && (side === 0 ? activeRow(row) : doneRow(row))).map(row => row.run);
           for (const run of source) if (pair(run)) {
             const id = key(run), previous = combined.get(id);
             if (!previous || previous.updated_at < run.updated_at) combined.set(id, run);
           }
         }
-        acceptSnapshot({ runs: [...combined.values()], startup_failures: recent.value?.startup_failures ?? live.value?.startup_failures ?? failures });
-        readError = results.flatMap((outcome, index) => outcome.status === 'rejected' ? [(index ? 'Done: ' : 'Active: ') + outcome.reason.message] : []).join(' ') || undefined;
+        acceptSnapshot({ runs: [...combined.values()], startup_failures: recent.value?.data.startup_failures ?? live.value?.data.startup_failures ?? failures });
+        readError = results.map((outcome, index) => {
+          const message = outcome.status === 'rejected' ? outcome.reason.message : outcome.value.error;
+          return message && (index ? 'Done: ' : 'Active: ') + message;
+        }).filter(Boolean).join(' ') || undefined;
       } else {
-        const data = await read(args);
-        if (poll !== ticket || ticket.stale) return;
-        acceptSnapshot(data, true);
-        readError = undefined;
+        const result = panel && args.scope === 'active' ? await fleet() : { data: await read(args,
+          !panel && target.kind === 'latest' ? 'larva_subagent_status' : 'larva_subagent_panel') };
+        if (!current()) return;
+        acceptSnapshot(result.data, true);
+        readError = result.error;
       }
     } catch (error) {
       if (poll === ticket && !ticket.stale) readError = error.message;
@@ -408,9 +430,11 @@ const app = String.raw`function (surface, modes, version) {
     void refresh();
   }
 
-  function setQuery(query, showDone = false) {
+  function setQuery(query, showDone = false, cursors = []) {
     doneOnly = showDone;
+    diskCursors = cursors; nextCursor = undefined;
     stopObserving();
+    cancelNotices.clear(); copies.clear();
     target = { kind: 'latest', query };
     rows = []; failures = []; selected = undefined; readError = undefined;
     loading = true;
@@ -486,7 +510,7 @@ const app = String.raw`function (surface, modes, version) {
     const version = renderVersion;
     const current = () => version === renderVersion && visible() && connection !== 'closed';
     node.type = 'button';
-    node.onclick = () => { if (current() && !node.disabled) action(current); };
+    node.onclick = () => { if (current() && !node.disabled) action(); };
     node.disabled = options.disabled ?? false;
     node.dataset.focusKey = options.key ?? name;
     if (options.pressed !== undefined) node.setAttribute('aria-pressed', String(options.pressed));
@@ -496,9 +520,12 @@ const app = String.raw`function (surface, modes, version) {
 
   function copyButton(label, text, parent, id) {
     if (typeof text !== 'string' || !text) return;
-    const feedback = element('span', '', parent);
+    const copyKey = JSON.stringify([id, label]);
+    const saved = copies.get(copyKey);
+    const feedback = element('span', saved?.text === text ? saved.message : '', parent);
     feedback.setAttribute('role', 'status');
-    button(label, async current => {
+    button(label, async () => {
+      const token = view;
       let copied = false;
       try {
         if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -506,10 +533,10 @@ const app = String.raw`function (surface, modes, version) {
           copied = true;
         }
       } catch { /* A sandbox may deny Clipboard API access. */ }
-      if (!current()) return;
+      if (token !== view || !visible() || connection === 'closed') return;
       if (!copied) {
         const focus = document.activeElement;
-        const field = element('textarea', undefined, parent);
+        const field = element('textarea');
         field.value = text;
         field.readOnly = true;
         field.style.position = 'fixed';
@@ -520,8 +547,9 @@ const app = String.raw`function (surface, modes, version) {
         } catch { /* Fall back to user selection. */ }
         finally { field.remove(); focus?.focus({ preventScroll: true }); }
       }
-      feedback.textContent = copied ? 'Copied.' : 'Copy unavailable. Select the text to copy it manually.';
-    }, parent, { key: label + ':' + id });
+      copies.set(copyKey, { id, text, message: copied ? 'Copied.' : 'Copy unavailable. Select the text to copy it manually.' });
+      render(true);
+    }, parent, { key: copyKey });
   }
 
   function notice(text, style, parent = root) {
@@ -545,57 +573,58 @@ const app = String.raw`function (surface, modes, version) {
     return { card, heading };
   }
 
-  function clearTextRead() {
-    textRead = undefined;
-    retireRequests(kind => kind === 'slice');
-  }
+  const textKey = (run, source) => JSON.stringify([key(run), source]);
 
-  async function readText(run, source, offset) {
+  async function readText(run, source, previous) {
     if (!observing()) return;
-    const previous = offset !== undefined ? textRead : undefined;
-    clearTextRead();
-    const request = textRead = { runKey: key(run), source, state: 'loading' };
+    const id = textKey(run, source), start = previous?.next ?? 0;
+    let offset = start, version = previous?.version;
+    const request = { runKey: key(run), state: 'loading' };
+    textReads.set(id, request);
     render();
     try {
       let text = '';
       do {
         const response = await tool('larva_subagent_panel', { slice: {
           task_id: run.task_id, ...(run.run_epoch && { run_epoch: run.run_epoch }), source,
-          offset: offset ?? 0,
+          offset, ...(version && { source_version: version }),
         } }, 'slice');
-        if (textRead !== request || !observing()) return;
+        if (textReads.get(id) !== request || !observing()) return;
         const page = dataOf(response)?.slice;
         if (response?.isError) throw new Error(errorOf(response) ?? 'Could not read text.');
         if (page?.state !== 'ok') throw new Error('Full ' + source + ' is unavailable.');
-        if (page.offset !== (offset ?? 0) || typeof page.text !== 'string' ||
-            (page.continuation_offset !== undefined && (!Number.isSafeInteger(page.continuation_offset) || page.continuation_offset <= page.offset))) {
-          throw new Error('Invalid text page from host.');
+        if (page.offset !== offset || typeof page.text !== 'string' || (version && page.source_version !== version) ||
+            (page.continuation_offset !== undefined && (!Number.isSafeInteger(page.continuation_offset) || page.continuation_offset <= page.offset ||
+              typeof page.source_version !== 'string' || !page.source_version))) {
+          throw new Error('Invalid or unbound text page from host.');
         }
         text += page.text;
         offset = page.continuation_offset;
+        version = page.source_version;
       } while (source === 'prompt' && offset !== undefined);
-      Object.assign(request, { state: 'ready', text, next: offset, start: previous?.next ?? 0 });
+      Object.assign(request, { state: 'ready', text, next: offset, start, version });
     } catch (error) {
-      if (textRead !== request || !observing()) return;
+      if (textReads.get(id) !== request || !observing()) return;
       Object.assign(request, { state: 'error', message: error.message });
     }
     render(true);
   }
 
   function textReader(run, source, parent) {
-    const current = textRead?.source === source && textRead.runKey === key(run) ? textRead : undefined;
+    const id = textKey(run, source);
+    const current = textReads.get(id);
     const label = source === 'prompt' ? 'Load full prompt' : 'Read full output';
-    button(label, () => void readText(run, source), parent, { disabled: !observing() || current?.state === 'loading' });
+    button(label, () => void readText(run, source), parent, { key: 'read:' + id, disabled: !observing() || current?.state === 'loading' });
     if (current?.state === 'loading') notice('Reading ' + source + '…', '', parent);
     if (current?.state === 'error') notice(current.message, 'error', parent);
     if (current?.state !== 'ready') return;
     const page = element('pre', current.text, parent);
     page.className = source === 'prompt' ? 'prompt-box' : 'result';
-    page.dataset.scrollKey = 'full:' + source + ':' + key(run);
+    page.dataset.scrollKey = 'full:' + id + ':' + current.start;
     if (source === 'prompt') copyButton('Copy full prompt', current.text, parent, key(run));
     else {
       copyButton('Copy output page', current.text, parent, key(run));
-      if (current.next !== undefined) button('Next output page', () => void readText(run, source, current.next), parent, { disabled: !observing() });
+      if (current.next !== undefined) button('Next output page', () => void readText(run, source, current), parent, { disabled: !observing() });
       if (current.start) button('First output page', () => void readText(run, source), parent, { disabled: !observing() });
     }
   }
@@ -651,9 +680,10 @@ const app = String.raw`function (surface, modes, version) {
       const segment = data?.call?.segment;
       if (result?.isError || data?.error) throw new Error(errorOf(result) ?? 'Recorded activity unavailable.');
       if (data?.status === 'ambiguous') {
-        Object.assign(request, { state: 'choose', candidates: data.candidates, coordinate: 'disambiguation_index' });
+        Object.assign(request, { state: 'choose', candidates: data.candidates, count: data.total_candidates_count, coordinate: 'disambiguation_index' });
       } else if (!segment && part === 'result' && data?.call?.result_state === 'ambiguous') {
-        Object.assign(request, { state: 'choose', candidates: data.call.result_candidates, coordinate: 'result_index' });
+        if (!data.call.result_candidates_count) throw new Error('No associated recorded result is available.');
+        Object.assign(request, { state: 'choose', candidates: data.call.result_candidates, count: data.call.result_candidates_count, coordinate: 'result_index' });
       } else {
         if (data?.status !== 'success' || data.call?.call_id !== callId || segment?.part !== part || typeof segment.text !== 'string') {
           throw new Error('No recorded ' + part + ' available for this call yet.');
@@ -680,7 +710,9 @@ const app = String.raw`function (surface, modes, version) {
       const time = element('time', interaction.created_at, item);
       time.setAttribute('datetime', interaction.created_at);
       time.className = 'muted';
-      element('pre', interaction.message, item).dir = 'auto';
+      const message = element('pre', interaction.message, item);
+      message.dir = 'auto';
+      message.dataset.scrollKey = JSON.stringify(['interaction', key(run), interaction.id]);
     }
   }
 
@@ -694,7 +726,7 @@ const app = String.raw`function (surface, modes, version) {
     for (const call of [...calls.values()].reverse()) {
       const item = element('li', undefined, list);
       const callKey = JSON.stringify([key(run), call.tool_call_id]);
-      const current = activity?.callId === call.tool_call_id ? activity : undefined;
+      const current = activity?.runKey === key(run) && activity.callId === call.tool_call_id ? activity : undefined;
       const collapsed = collapsedTools.get(key(run));
       const open = !collapsed?.has(call.tool_call_id);
       const control = button(undefined, () => {
@@ -715,32 +747,49 @@ const app = String.raw`function (surface, modes, version) {
       const content = element('div', undefined, item);
       content.className = 'tool-content';
       for (const [label, text] of [['Arguments', call.args_preview], ['Output', call.output_preview], ['Error', call.error_preview]]) {
-        if (text) { element('h4', label, content); element('pre', text, content); }
+        if (text) {
+          element('h4', label, content);
+          element('pre', text, content).dataset.scrollKey = callKey + ':' + label;
+        }
       }
       const controls = element('div', undefined, content);
       controls.className = 'controls';
       for (const part of ['args', 'result']) button(part === 'args' ? 'Recorded args' : 'Recorded result', () => void inspect(run, call.tool_call_id, part), controls, {
         key: part + ':' + callKey, disabled: !observing() || (current?.part === part && current.state === 'loading'),
       });
-      if (!current) continue;
-      button('Close recording', () => { clearActivity(); render(); }, controls, { key: 'close:' + callKey });
-      if (current.state === 'loading') notice('Loading recorded ' + current.part + '…', '', content);
-      else if (current.state === 'error') notice(current.text, 'error', content);
-      else if (current.state === 'choose') {
-        notice('Multiple recordings match; select a candidate.', 'warning', content);
-        for (const candidate of current.candidates ?? []) button('Recording ' + (candidate.index + 1) + ' · line ' + candidate.line_number,
-          () => void inspect(run, current.callId, current.part, { ...current.selection, [current.coordinate]: candidate.index }), content,
-          { disabled: !observing() });
-      } else {
-        element('h3', 'Recorded ' + current.part, content);
-        const segment = current.segment;
-        element('pre', segment.text, content).dataset.scrollKey = current.part + ':' + callKey;
-        if (Number.isSafeInteger(segment.continuation_offset) && segment.continuation_offset > segment.offset && segment.source_version) {
-          button('Next recorded page', () => void inspect(run, current.callId, current.part, { ...current.selection,
-            offset: segment.continuation_offset, source_version: segment.source_version }), content, { disabled: !observing() });
-        }
-        if (current.partial) notice('Partial recording. Inspect the transcript for more.', 'warning', content);
+    }
+  }
+
+  function recording(run, parent) {
+    const current = activity;
+    if (current?.runKey !== key(run)) return;
+    const { card, heading } = section('Recorded ' + current.part + ' · ' + current.callId, parent);
+    button('Close recording', () => { clearActivity(); render(); }, heading);
+    if (current.state === 'loading') notice('Loading recorded ' + current.part + '…', '', card);
+    else if (current.state === 'error') notice(current.text, 'error', card);
+    else if (current.state === 'choose') {
+      notice('Multiple recordings match; select a candidate.', 'warning', card);
+      const open = index => void inspect(run, current.callId, current.part, { ...current.selection, [current.coordinate]: index });
+      const candidates = current.candidates ?? [];
+      for (const candidate of candidates) button('Recording ' + (candidate.index + 1) + ' · line ' + candidate.line_number,
+        () => open(candidate.index), card, { disabled: !observing() });
+      const first = candidates.length;
+      if (current.count > first) {
+        const index = current.extra ?? first;
+        button('Previous candidate', () => { current.extra = index - 1; render(); }, card, { disabled: index <= first });
+        button('Open recording ' + (index + 1) + ' of ' + current.count, () => open(index), card, { key: 'extra-candidate', disabled: !observing() });
+        button('Next candidate', () => { current.extra = index + 1; render(); }, card, { disabled: index + 1 >= current.count });
       }
+    } else {
+      const segment = current.segment;
+      const text = element('pre', segment.text, card);
+      text.className = 'result';
+      text.dataset.scrollKey = JSON.stringify(['recording', current.runKey, current.callId, current.part, current.selection]);
+      if (Number.isSafeInteger(segment.continuation_offset) && segment.continuation_offset > segment.offset && segment.source_version) {
+        button('Next recorded page', () => void inspect(run, current.callId, current.part, { ...current.selection,
+          offset: segment.continuation_offset, source_version: segment.source_version }), card, { disabled: !observing() });
+      }
+      if (current.partial) notice('Partial recording. Inspect the transcript for more.', 'warning', card);
     }
   }
 
@@ -857,6 +906,11 @@ const app = String.raw`function (surface, modes, version) {
       filter('Active · ' + rows.filter(activeRow).length, 'active', 'active', !query.task_id && query.scope === 'active');
       filter('Done · ' + rows.filter(doneRow).length, 'done', 'recent', all && doneOnly, true);
       filter('Disk', 'disk', 'disk', !query.task_id && query.scope === 'disk');
+      if (query.scope === 'disk') {
+        const diskPage = cursor => ({ scope: 'disk', ...(query.limit && { limit: query.limit }), ...(cursor && { cursor }) });
+        if (diskCursors.length) button('Newer sessions', () => setQuery(diskPage(diskCursors.at(-1)), false, diskCursors.slice(0, -1)), filters);
+        if (nextCursor) button('Older sessions', () => setQuery(diskPage(nextCursor), false, [...diskCursors, query.cursor]), filters);
+      }
     }
     if (target.kind === 'latest' || target.kind === 'pinned') button('Refresh', refresh, controls, { disabled: !observing() });
     if (!panel && availableModes.includes(mode === 'inline' ? 'fullscreen' : 'inline')) button(mode === 'inline' ? 'Fullscreen' : 'Inline', changeMode, controls, {
@@ -867,6 +921,9 @@ const app = String.raw`function (surface, modes, version) {
     if (waitOutcome) notice(waitOutcome, '');
     if (target.kind === 'pending') { notice(panel ? 'Waiting for panel input…' : 'Waiting for this tool call…', ''); return; }
     if (target.kind === 'rejected') { notice(target.message, 'error'); return; }
+    for (const [id, receipt] of cancelNotices) {
+      if (!shownRows().some(row => row.run && key(row.run) === id)) notice(receipt.text, receipt.style);
+    }
     for (const failure of failures) {
       if (failure?.error?.message) notice('Startup failed · ' + failure.persona_id + ' · ' + failure.error.message, 'error');
     }
@@ -899,6 +956,8 @@ const app = String.raw`function (surface, modes, version) {
       } else for (const item of items) runCard(item, row, list, !open);
     }
     const detail = element('article', undefined, main);
+    const cancelNotice = cancelNotices.get(id);
+    if (cancelNotice) notice(cancelNotice.text, cancelNotice.style, detail);
     if (fullscreen) {
       detail.className = 'inspector'; detail.dataset.scrollKey = 'detail:' + id;
     }
@@ -915,12 +974,10 @@ const app = String.raw`function (surface, modes, version) {
       pathLine('Recorded transcript', row.disk.task_id, detail);
       if (diskStatus(row.disk)) notice('Busy', 'warning', detail);
       if (row.disk.cwd_exists === false) notice('Missing workspace', 'warning', detail);
-      if (!run) {
-        copyButton('Copy task_id', row.disk.task_id, detail, rowKey(row));
-        const { card } = section('Task prompt', detail);
-        textReader(row.disk, 'prompt', card);
-        return;
-      }
+      copyButton('Copy task_id', row.disk.task_id, detail, rowKey(row));
+      const { card } = section('Task prompt', detail);
+      textReader(row.disk, 'prompt', card);
+      return;
     }
     const bar = element('div', undefined, detail);
     bar.className = fullscreen ? 'row detail-header' : 'toolbar';
@@ -945,8 +1002,6 @@ const app = String.raw`function (surface, modes, version) {
         key: 'cancel:' + id, disabled: loading || cancelling.has(id),
       }).className = 'cancel';
     }
-    const cancelNotice = cancelNotices.get(id);
-    if (cancelNotice) notice(cancelNotice.text, cancelNotice.style, detail);
     if (run.status === 'awaiting_input' && run.pending_input) {
       const { card } = section('Pending input', detail);
       card.className += ' pending-input';
@@ -985,6 +1040,7 @@ const app = String.raw`function (surface, modes, version) {
         const preview = element('pre', run.live_assistant_preview, card);
         preview.className = 'stream'; preview.dataset.scrollKey = 'stream:' + id;
       }
+      recording(run, card);
       recentInteractions(run, card);
       if (run.tool_snapshots?.length) recentTools(run, card);
       else element('p', 'No tool calls yet.', card).className = 'muted';
@@ -1002,7 +1058,7 @@ const app = String.raw`function (surface, modes, version) {
     renderDeferred = false;
     renderVersion++;
     const liveRuns = new Map(rows.filter(row => row.kind !== 'expired' && row.run).map(row => [key(row.run), row.run]));
-    for (const state of [detailsOpen, expandedPrompts, cancelNotices]) {
+    for (const state of [detailsOpen, expandedPrompts]) {
       for (const id of state.keys()) if (!liveRuns.has(id)) state.delete(id);
     }
     for (const [id, collapsed] of collapsedTools) {
@@ -1010,22 +1066,25 @@ const app = String.raw`function (surface, modes, version) {
       for (const callId of collapsed) if (!calls?.some(call => call.tool_call_id === callId)) collapsed.delete(callId);
       if (!collapsed.size) collapsedTools.delete(id);
     }
-    if (textRead) {
-      const row = selectedRow(), run = row?.run ?? row?.disk;
-      if (!run || row.kind === 'expired' || key(run) !== textRead.runKey) clearTextRead();
-    }
+    const visibleKeys = new Set(rows.filter(row => row.kind !== 'expired').map(row => key(row.run ?? row.disk)));
+    for (const [id, read] of textReads) if (!visibleKeys.has(read.runKey)) textReads.delete(id);
+    const rowKeys = new Set(rows.map(rowKey));
+    for (const [id, copy] of copies) if (!rowKeys.has(copy.id)) copies.delete(id);
     if (activity) {
       const row = selectedRow();
       const run = row?.run;
-      if (row?.kind === 'expired' || !run || key(run) !== activity.runKey || (mode === 'inline' && !detailsOpen.has(activity.runKey)) ||
-          !run.tool_snapshots?.some(call => call.tool_call_id === activity.callId)) clearActivity();
+      if (row?.kind === 'expired' || !run || key(run) !== activity.runKey || (mode === 'inline' && !detailsOpen.has(activity.runKey))) clearActivity();
     }
-    const focus = document.activeElement?.dataset?.focusKey;
-    const scroll = new Map(Array.from(root.querySelectorAll('[data-scroll-key]'), node => [node.dataset.scrollKey, node.scrollTop]));
+    const focused = document.activeElement;
+    const focus = focused && root.contains(focused) ? focused.dataset.focusKey : undefined;
+    const scroll = new Map(Array.from(root.querySelectorAll('[data-scroll-key]'), node => [node.dataset.scrollKey, [node.scrollTop, node.scrollLeft]]));
     document.documentElement.dataset.mode = mode;
     root.replaceChildren();
     renderContent();
-    for (const node of root.querySelectorAll('[data-scroll-key]')) if (scroll.has(node.dataset.scrollKey)) node.scrollTop = scroll.get(node.dataset.scrollKey);
+    for (const node of root.querySelectorAll('[data-scroll-key]')) {
+      const position = scroll.get(node.dataset.scrollKey);
+      if (position) [node.scrollTop, node.scrollLeft] = position;
+    }
     if (focus) Array.from(root.querySelectorAll('button')).find(node => node.dataset.focusKey === focus)?.focus({ preventScroll: true });
     tick();
     measure();

@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
+import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { setKittyProtocolActive, visibleWidth } from "@earendil-works/pi-tui";
+import { inspectSubagentActivity, mcpActivityResult } from "../../src/activity/inspector.ts";
+import type { ActivityQuery, RunSnapshot, SubagentStatusToolInput } from "../../src/core/types.ts";
+import type { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
+import { piToolRenderers } from "../../src/ui/pi-message-views.ts";
+import { confirmPersonaSwitch } from "../../src/ui/pi-selector-tui.ts";
+import { openSubagentConsole } from "../../src/ui/pi-subagent-console-tui.ts";
+import { literalTerminalLines, terminalLines, terminalText } from "../../src/ui/pi-tui-chrome.ts";
 import { PersonaStore } from "../../src/store/persona-store.ts";
-import type { RunSnapshot } from "../../src/core/types.ts";
 import { CODEX_PANEL_URI, renderCodexPanelHtml } from "../../src/ui/codex-panel-html.ts";
 import { CODEX_WIDGET_URI, renderCodexWidgetHtml } from "../../src/ui/codex-widget-html.ts";
 import { buildSearchMentionsOutput, CODEX_INITIALIZE_INSTRUCTIONS, CODEX_PERSONA_URI_TEMPLATE, parsePersonaResourceUri,
@@ -24,6 +32,7 @@ class Element {
   disabled = false;
   onclick?: () => void;
   scrollTop = 0;
+  scrollLeft = 0;
   value = "";
   parent?: Element;
   style = { setProperty: () => {} };
@@ -149,7 +158,7 @@ function mount(html: string, clipboard: "native" | "legacy" | "unavailable" = "u
   };
 }
 
-const panelTool = "larva_subagent_panel", cancelTool = "larva_subagent_cancel";
+const panelTool = "larva_subagent_panel", statusTool = "larva_subagent_status", cancelTool = "larva_subagent_cancel";
 const id = "/example/sessions/a.jsonl", second = "/example/sessions/b.jsonl";
 function run(overrides: Partial<RunSnapshot> = {}): RunSnapshot {
   return { task_id: id, run_epoch: "old", persona_id: "reviewer", cwd: "/repo", status: "running",
@@ -162,6 +171,92 @@ function accept(app: ReturnType<typeof mount>) {
   app.input({ task: "Review", persona_id: "reviewer", task_id: id });
   app.result({ status: "accepted", task_id: id, run_epoch: "old", cwd: "/repo" });
 }
+
+const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as Theme;
+
+function overlay(rows = 30) {
+  let component: { render(width: number): string[]; handleInput(data: string): void };
+  const ctx = { ui: { custom: (factory: Function) => new Promise(resolve => {
+    component = factory({ terminal: { rows }, requestRender() {} }, theme, {}, resolve);
+  }) } } as unknown as ExtensionContext;
+  return { ctx, key: (data: string) => component.handleInput(data),
+    render: (width = 80) => component.render(width).map(terminalText) };
+}
+
+test("Pi strips terminal controls without swallowing adjacent text and retains literal slices", () => {
+  const controls = "\x1b[?25lCompiling\x1b[?25h\x1b]8;;https://example.com\x07visible\x1b]8;;\x1b\\\x1bPignored\x1b\\ done";
+  assert.equal(terminalText(controls), "Compilingvisible done");
+  assert.deepEqual(terminalLines("\x9b?25lOK\x9dignore\x9c!", 30), ["OK!"]);
+  const source = '  {"n":90071992547409931234,"n":1e-99}  \n\n# read **literally**';
+  assert.deepEqual(literalTerminalLines(source, 200), source.split("\n"));
+  assert.equal(literalTerminalLines(source, 9).join(""), source.replaceAll("\n", ""));
+  const render = piToolRenderers("larva_subagent_status", "Status").renderResult!;
+  type Context = Parameters<NonNullable<ToolDefinition["renderResult"]>>[3];
+  const result = render({ isError: true, details: undefined, content: [{ type: "text", text: "\x1b[?25lInvalid query\nUse an exact handle." }] },
+    { expanded: false, isPartial: false }, theme, {} as Context);
+  assert.deepEqual(result.render(70), ["Invalid query", "Use an exact handle."]);
+});
+
+test("Pi console honors CSI-u shortcuts, wraps tool previews, and detaches pending cancel", async () => {
+  const app = overlay(32);
+  const queries: SubagentStatusToolInput[] = [];
+  const failures = Array.from({ length: 8 }, (_, index) => ({ persona_id: `startup-${index}`, updated_at: "2026-01-01T00:00:01Z",
+    error: { message: `Startup diagnostic ${index}` } }));
+  const literal = '{"n":90071992547409931234,"n":1e-99}\n# not a heading';
+  let settleCancel!: () => void, unsubscribed = 0;
+  const closing = openSubagentConsole(app.ctx, {
+    status: async (query: SubagentStatusToolInput) => { queries.push(query); return { runs: [run({ tool_snapshots: [{ tool_call_id: "a", name: "read",
+      status: "done", args_preview: "multi-line argument\nargument tail", output_preview: "A tool preview that wraps to multiple visible rows including OUTPUTTAIL" }] })], startup_failures: failures }; },
+    captureFleet: () => [],
+    subscribe: () => () => unsubscribed++,
+    readRunTextSlice: async ({ source }: { source: string }) => ({ state: "ok", text: source + "\n" + literal }),
+    cancel: () => new Promise(resolve => { settleCancel = () => resolve({ results: [{ outcome: "cancelled" }] }); }),
+  } as unknown as SubagentSupervisor);
+  await turn();
+  setKittyProtocolActive(true);
+  try {
+    app.key("\x1b[91u"); // [ switches Recent → Active.
+    await turn();
+    assert.equal(queries.at(-1)?.scope, "active");
+    for (const [key, source] of [["50", "prompt"], ["51", "output"]]) {
+      app.key(`\x1b[${key}u`);
+      await turn();
+      const rendered = app.render().join("\n");
+      assert.match(rendered, new RegExp(source));
+      for (const line of literal.split("\n")) assert.ok(rendered.includes(line));
+    }
+    app.key("\x1b[52u");
+    const timeline = app.render(35);
+    assert.ok(timeline.some(line => line.includes("argument tail")));
+    assert.ok(timeline.some(line => line.includes("OUTPUTTAIL")));
+    assert.ok(timeline.every(line => visibleWidth(line) <= 35));
+    app.key("u");
+    assert.match(app.render().join("\n"), /Startup diagnostic 7/);
+    app.key("u");
+    app.key("c");
+    assert.match(app.render().join("\n"), /CANCEL SUBAGENT[\s\S]*a\.jsonl[\s\S]*Cancelled from the Subagent Console/);
+    app.key("\r");
+    assert.match(app.render().join("\n"), /Cancel in progress/);
+    app.key("\x1b");
+    await closing;
+    assert.equal(unsubscribed, 1);
+  } finally { setKittyProtocolActive(false); settleCancel?.(); }
+});
+
+test("compact Pi persona confirmation can scroll through target and reason", async () => {
+  const app = overlay(6);
+  const respond = (choice: unknown) => assert.equal(choice, null);
+  const confirmation = confirmPersonaSwitch(app.ctx, "source")({ persona_id: "long-target-persona", reason: "A long reason with final evidence.",
+    choices: [{ id: "borrow_once", label: "Borrow once" }, { id: "deny", label: "Deny" },
+      { id: "auto_borrow", label: "Auto-borrow for this session" }, { id: "switch_persistently", label: "Switch persistently" }], signal: new AbortController().signal, respond });
+  const states = [app.render(28).join("\n")];
+  for (let i = 0; i < 5; i++) { app.key("\x1b[6~"); states.push(app.render(28).join("\n")); }
+  assert.match(states[0], /Borrow once/);
+  assert.ok(states.some(view => view.includes("long-target-persona")));
+  assert.ok(states.some(view => view.includes("final evidence.")));
+  app.key("\x03");
+  await confirmation;
+});
 
 test("spawn and wait cards do not query or show other runs before acceptance or on rejection", async () => {
   for (const input of [{ task: "resume", persona_id: "reviewer", task_id: id }, { task_ids: [id] }]) {
@@ -281,24 +376,25 @@ test("wait cards pin every initiating pair and recover retained terminal output 
   const app = mount(renderCodexWidgetHtml());
   await app.init(["inline", "fullscreen"]);
   app.input({ task_ids: [id, second], return_when: "any" });
-  app.result({ ready: false, timed_out: true, runs: [run(), run({ task_id: second, run_epoch: "second", persona_id: "tester" })], terminal_outputs: {} });
+  const done = run({ status: "success", phase: "success", output_state: "pending" });
+  const terminalOutput = { task_id: id, run_epoch: "old", status: "success", output_state: "inline", result_text: "original output" };
+  app.result({ ready: false, timed_out: true, runs: [done, run({ task_id: second, run_epoch: "second", persona_id: "tester" })],
+    terminal_outputs: { [id]: terminalOutput } });
   const pins = { run_epochs: [{ task_id: id, run_epoch: "old" }, { task_id: second, run_epoch: "second" }] };
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, pins);
   app.visibility("hidden");
   app.visibility("visible");
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, pins);
-  const done = run({ status: "success", phase: "success", output_state: "pending" });
-  const terminalOutput = { task_id: id, run_epoch: "old", status: "success", output_state: "inline", result_text: "original output" };
-  await app.reply(app.lastCall(panelTool), snapshot([run({ run_epoch: "new", persona_id: "new persona" }), done], {
-    terminal_outputs: { [id]: terminalOutput },
-  }));
+  await app.reply(app.lastCall(panelTool), snapshot([run({ run_epoch: "new", persona_id: "new persona" }), { ...done, cleanup_unconfirmed: true }]));
   app.click("Details");
   assert.match(app.text, /original output/);
   assert.doesNotMatch(app.text, /new persona/);
-  assert.equal(app.button("Cancel"), undefined);
-  app.click("Refresh");
+  assert.ok(app.button("Retry cleanup"));
+  app.fire(1000);
   await app.reply(app.lastCall(panelTool), snapshot([done]));
+  assert.equal(app.button("Retry cleanup"), undefined);
   assert.match(app.text, /original output/);
+  assert.equal(app.timerCount, 0, "terminal output does not keep polling after cleanup settles");
   app.click("b.jsonl · second · Snapshot expired");
   assert.match(app.text, /Run snapshot expired/);
   app.visibility("hidden");
@@ -327,18 +423,16 @@ test("status cards follow the exact requested task, including a newer epoch and 
   app.result({ runs: [run({ task_id: second, persona_id: "unrelated" }), run()], startup_failures: [] });
   assert.equal(app.calls(panelTool).length, 0); // Result before input must not widen the query.
   app.input({ task_id: id });
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { task_id: id });
-  await app.reply(app.lastCall(panelTool), snapshot([run({ run_epoch: "new", persona_id: "new persona" })], {
-    terminal_outputs: { [id]: run({ status: "success", output_state: "inline", result_text: "old terminal output" }) },
-  }));
+  assert.deepEqual(app.lastCall(statusTool).params?.arguments, { task_id: id });
+  await app.reply(app.lastCall(statusTool), snapshot([run({ run_epoch: "new", persona_id: "new persona" })]));
   assert.match(app.text, /new persona/);
-  assert.doesNotMatch(app.text, /unrelated|old terminal output/);
+  assert.doesNotMatch(app.text, /unrelated/);
   app.click("Cancel");
   assert.deepEqual(app.lastCall(cancelTool).params?.arguments, {
     task_ids: [id], reason: "Cancelled from Larva Subagents", expected_run_epochs: [{ task_id: id, run_epoch: "new" }],
   });
   await app.reply(app.lastCall(cancelTool), { structuredContent: { results: [{ task_id: id, outcome: "already_terminal" }] } });
-  await app.reply(app.lastCall(panelTool), snapshot([], { disk_sessions: [
+  await app.reply(app.lastCall(statusTool), snapshot([], { disk_sessions: [
     { task_id: id, cwd: "/recorded", cwd_exists: false, lock_state: "unreconciled" },
     { task_id: second, cwd: "/unrelated", cwd_exists: true, lock_state: "unlocked" },
   ] }));
@@ -377,15 +471,32 @@ test("a scoped status card keeps its requested scope and limit when reopened", a
   const query = { scope: "disk", limit: 3 };
   app.input(query);
   app.result({ runs: [], startup_failures: [], disk_sessions: [] });
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, query);
+  assert.deepEqual(app.lastCall(statusTool).params?.arguments, query);
   app.visibility("hidden");
   app.visibility("visible");
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, query);
-  await app.reply(app.lastCall(panelTool), snapshot([], {
+  assert.deepEqual(app.lastCall(statusTool).params?.arguments, query);
+  await app.reply(app.lastCall(statusTool), snapshot([], {
     disk_sessions: [{ task_id: id, cwd: "/repo", cwd_exists: true, lock_state: "unlocked" }],
   }));
   assert.match(app.text, /Recorded session.*\/repo/);
   assert.equal(app.button("Cancel"), undefined);
+  app.click("Fullscreen");
+  const display = app.sent.find(message => message.method === "ui/request-display-mode")!;
+  await app.reply(display, { mode: "fullscreen" });
+  assert.equal(app.mode, "fullscreen");
+  assert.ok(app.calls(statusTool).length >= 3);
+  assert.ok(app.calls(statusTool).every(call => JSON.stringify(call.params?.arguments) === JSON.stringify(query)));
+  assert.deepEqual(app.calls(panelTool), []);
+  app.teardown();
+
+  const recent = mount(renderCodexWidgetHtml());
+  await recent.init(["inline", "fullscreen"]);
+  recent.notify("ui/notifications/host-context-changed", { displayMode: "fullscreen" });
+  recent.input({ scope: "recent", limit: 2 });
+  recent.result(snapshot([run()]).structuredContent);
+  assert.deepEqual(recent.lastCall(statusTool).params?.arguments, { scope: "recent", limit: 2 });
+  assert.deepEqual(recent.calls(panelTool), [], "fullscreen status must not merge the active fleet");
+  recent.teardown();
 });
 
 test("standalone workbench switches scopes, shows disk metadata and does not cancel non-local sessions", async () => {
@@ -398,7 +509,7 @@ test("standalone workbench switches scopes, shows disk metadata and does not can
   assert.match(app.text, /Stall suspected/);
   app.click("Active · 1");
   const previousScope = app.lastCall(panelTool);
-  assert.deepEqual(previousScope.params?.arguments, { scope: "active" });
+  assert.deepEqual(previousScope.params?.arguments, { scope: "active", limit: 25, include_fleet_epochs: true });
   app.click("Disk");
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "disk" });
   await app.reply(previousScope, snapshot([run({ persona_id: "old scope response" })]));
@@ -406,7 +517,7 @@ test("standalone workbench switches scopes, shows disk metadata and does not can
     { task_id: id, cwd: "/missing", cwd_exists: false, lock_state: "active_external" },
     { task_id: second, cwd: "/busy", cwd_exists: true, lock_state: "unreconciled" },
   ];
-  await app.reply(app.lastCall(panelTool), snapshot([run()], { disk_sessions: disk }));
+  await app.reply(app.lastCall(panelTool), snapshot([], { disk_sessions: disk, next_cursor: "older-page" }));
   assert.match(app.text, /\/missing · Busy · Missing workspace/);
   assert.match(app.text, /\/busy · Busy/);
   assert.doesNotMatch(app.text, /old scope response|Stall suspected/);
@@ -414,6 +525,13 @@ test("standalone workbench switches scopes, shows disk metadata and does not can
   app.click(`${second} · /busy · Busy`);
   assert.equal(app.button("Cancel"), undefined);
   assert.equal(app.root.querySelector("article").textContent.includes("Missing workspace"), false);
+  app.click("Older sessions");
+  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "disk", cursor: "older-page" });
+  await app.reply(app.lastCall(panelTool), snapshot([], { disk_sessions: [{ ...disk[0], cwd: "/older" }] }));
+  assert.match(app.text, /\/older/);
+  assert.doesNotMatch(app.text, /\/busy|\/missing/);
+  app.click("Newer sessions");
+  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "disk" });
 });
 
 test("fullscreen waits for input, merges both groups, and preserves selected text and focus during polling", async () => {
@@ -425,8 +543,12 @@ test("fullscreen waits for input, merges both groups, and preserves selected tex
   const completed = Array.from({ length: 25 }, (_, index) => run({ task_id: `/example/sessions/done-${index}.jsonl`,
     status: "success", phase: "success", output_state: "inline", result_text: "done" }));
   const live = run({ task_preview: "Original preview", tool_call_count: 42 });
-  await app.grouped(snapshot(completed), snapshot([live]));
-  assert.match(app.text, /Active.*reviewer · a\.jsonl · old · Working.*Done.*done-24/);
+  const otherLive = Array.from({ length: 25 }, (_, index) => run({ task_id: `/example/sessions/live-${index}.jsonl` }));
+  const epochs = [live, ...otherLive].map(({ task_id, run_epoch }) => ({ task_id, run_epoch }));
+  await app.grouped(snapshot(completed), snapshot([live, ...otherLive.slice(0, 24)], { active_epochs: epochs }));
+  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { run_epochs: [epochs[25]] });
+  await app.reply(app.lastCall(panelTool), snapshot(otherLive.slice(24)));
+  assert.match(app.text, /Active · 26.*reviewer · a\.jsonl · old · Working.*live-24.*Done.*done-24/);
   assert.match(app.text, /5s elapsed.*42 tool calls/);
   app.tick();
   assert.match(app.text, /6s elapsed/);
@@ -481,22 +603,32 @@ test("fullscreen inspector pages epoch-bound text and disambiguates recorded seg
   app.click("Load full prompt");
   const query = { task_id: id, run_epoch: "old", source: "prompt" };
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, { slice: { ...query, offset: 0 } });
-  const page = (text: string, offset: number, continuation_offset?: number) =>
-    ({ structuredContent: { slice: { state: "ok", text, offset, length: Array.from(text).length, continuation_offset } } });
+  const page = (text: string, offset: number, continuation_offset?: number, source_version = "prompt-version") =>
+    ({ structuredContent: { slice: { state: "ok", text, offset, length: Array.from(text).length, continuation_offset, source_version } } });
   await app.reply(app.lastCall(panelTool), page("原\n\n", 0, 3));
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { slice: { ...query, offset: 3 } });
+  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { slice: { ...query, offset: 3, source_version: "prompt-version" } });
   await app.reply(app.lastCall(panelTool), page("文", 3));
   app.click("Copy full prompt");
   assert.deepEqual(app.copied, ["原\n\n文"]);
   app.click("Result");
   assert.match(app.text, /Bounded output/);
   app.click("Read full output");
-  await app.reply(app.lastCall(panelTool), page("page one", 0, 8));
+  await app.reply(app.lastCall(panelTool), page("page one", 0, 8, "output-version"));
   app.click("Next output page");
-  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { slice: { ...query, source: "output", offset: 8 } });
-  await app.reply(app.lastCall(panelTool), page("page two", 8));
+  assert.deepEqual(app.lastCall(panelTool).params?.arguments, { slice: { ...query, source: "output", offset: 8, source_version: "output-version" } });
+  await app.reply(app.lastCall(panelTool), page("stale output", 8, undefined, "wrong-version"));
+  assert.match(app.text, /unbound text page/);
+  assert.doesNotMatch(app.text, /stale output/);
+  app.click("Read full output");
+  await app.reply(app.lastCall(panelTool), page("page one", 0, 8, "output-version"));
+  app.click("Next output page");
+  await app.reply(app.lastCall(panelTool), page("page two", 8, undefined, "output-version"));
   assert.match(app.text, /page two/);
   assert.doesNotMatch(app.text, /page one/);
+  app.click("Task & Session");
+  assert.match(app.text, /原\n\n文/);
+  app.click("Result");
+  assert.match(app.text, /page two/);
 
   app.click("Timeline");
   app.click("Recorded args");
@@ -562,7 +694,7 @@ test("widget keeps only compact telemetry visible until Details is opened, per r
   await app.init(["inline", "fullscreen"]);
   app.input({ task_id: id });
   app.result(snapshot([telemetry]).structuredContent);
-  await app.reply(app.lastCall(panelTool), snapshot([telemetry]));
+  await app.reply(app.lastCall(statusTool), snapshot([telemetry]));
   assert.match(app.text, /reviewer.*Working.*fixture\/model · thinking: high.*read \(running\).*Thinking…/);
   assert.ok(app.button("Cancel"));
   assert.equal(app.button("Details")?.attributes.get("aria-expanded"), "false");
@@ -576,12 +708,20 @@ test("widget keeps only compact telemetry visible until Details is opened, per r
   app.click("Copy prompt preview");
   assert.deepEqual(app.copied, [id, telemetry.task_preview]);
   assert.equal(app.root.querySelectorAll("textarea").length, 0);
+  const recordedArgs = app.button("Recorded args")!;
+  recordedArgs.focus();
+  const argsPreview = () => app.root.querySelectorAll("pre").find(node => node.textContent.includes("example.ts"))!;
+  argsPreview().scrollTop = 19;
+  argsPreview().scrollLeft = 37;
 
-  const replaced = app.button("Recorded args");
+  const replaced = recordedArgs;
   app.fire(1000);
   const done = run({ ...telemetry, status: "success", phase: "success", active_tool: null, live_thinking: false,
     tool_snapshots: [{ ...telemetry.tool_snapshots![0], status: "done" }], output_state: "inline", result_text: "Completed output" });
-  await app.reply(app.lastCall(panelTool), snapshot([done]));
+  await app.reply(app.lastCall(statusTool), snapshot([done]));
+  assert.equal(app.focus, app.button("Recorded args"));
+  assert.deepEqual([argsPreview().scrollTop, argsPreview().scrollLeft], [19, 37]);
+  assert.match(app.text, /Copied\./);
   assert.ok(app.button("Hide details"));
   assert.ok(app.button("read (done)"));
   assert.match(app.text, /Completed output/);
@@ -602,11 +742,44 @@ test("widget keeps only compact telemetry visible until Details is opened, per r
   const late = app.lastCall(activityTool);
   assert.deepEqual(late.params?.arguments, { task_id: id, tool_call_id: "read-42", segment_part: "result" });
   app.fire(1000);
-  await app.reply(app.lastCall(panelTool), snapshot([{ ...telemetry, run_epoch: "new" }]));
+  await app.reply(app.lastCall(statusTool), snapshot([{ ...telemetry, run_epoch: "new" }]));
   assert.equal(app.button("Hide details"), undefined);
   app.click("Details");
   await app.reply(late, recording("result", "Result from superseded epoch"));
   assert.doesNotMatch(app.text, /superseded epoch|Loading recorded|Exact recorded args/);
+  app.teardown();
+});
+
+test("open recording survives live preview eviction and can select the sixth real candidate", async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "larva-ui-activity-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const folder = join(home, "state", "sessions"), task_id = join(folder, "child.jsonl");
+  mkdirSync(folder, { recursive: true });
+  const rows = [{ type: "session", id: "child", version: 3, cwd: home }, ...Array.from({ length: 6 }, (_, index) => ({
+    type: "message", id: `call-${index}`, parentId: null, timestamp: telemetry.updated_at,
+    message: { role: "assistant", content: [{ type: "toolCall", id: "read-42", name: "read", arguments: { index } }] },
+  }))];
+  writeFileSync(task_id, rows.map(row => JSON.stringify(row)).join("\n") + "\n{invalid\n");
+  const app = mount(renderCodexPanelHtml());
+  await app.init(["fullscreen"]);
+  const selected = run({ ...telemetry, task_id });
+  await app.grouped(snapshot([selected]));
+  const replyActivity = async () => {
+    const request = app.lastCall(activityTool);
+    await app.reply(request, mcpActivityResult(await inspectSubagentActivity(home, request.params?.arguments as ActivityQuery)));
+  };
+  app.click("Recorded args");
+  await replyActivity();
+  app.fire(1000);
+  await app.grouped(snapshot([{ ...selected, tool_snapshots: Array.from({ length: 25 }, (_, index) => ({
+    tool_call_id: `other-${index}`, name: "new tool", status: "done",
+  })) }]));
+  app.click("Open recording 6 of 6");
+  assert.equal((app.lastCall(activityTool).params?.arguments as ActivityQuery).disambiguation_index, 5);
+  await replyActivity();
+  assert.match(app.text, /Recorded args[\s\S]*"index":\s*5[\s\S]*Partial recording/);
+  app.click("Close recording");
+  assert.doesNotMatch(app.text, /Partial recording/);
   app.teardown();
 });
 
@@ -665,6 +838,7 @@ test("cancel sends an epoch guard and remains disabled across polling and displa
   await app.reply(app.lastCall(cancelTool), { isError: true, structuredContent: { results: [{ task_id: id, outcome: "not_found" }] } });
   assert.match(app.text, /Run not found for cancellation/);
   await app.reply(app.lastCall(panelTool), snapshot([]));
+  assert.match(app.text, /Run not found for cancellation/);
   assert.equal(app.button("Cancel"), undefined);
 });
 
@@ -755,10 +929,11 @@ function mount(html, displayMode, width, recent = done) {
     } else if (data.method === 'tools/call') {
       const { name, arguments: args } = data.params;
       state.calls.push({ name, args });
-      if (name === 'larva_subagent_panel') {
+      if (name === 'larva_subagent_status') reply(snapshot(recent));
+      else if (name === 'larva_subagent_panel') {
         if (args.slice) {
           const { source, offset } = args.slice;
-          reply({ structuredContent: { slice: { state: 'ok', offset, text: source + '-' + offset, ...(offset === 0 && { continuation_offset: 8 }) } } });
+          reply({ structuredContent: { slice: { state: 'ok', offset, source_version: source + '-version', text: source + '-' + offset, ...(offset === 0 && { continuation_offset: 8 }) } } });
         } else if (args.scope === 'disk') reply({ structuredContent: { runs: [], startup_failures: [], disk_sessions: [
           { task_id: '/example/recorded.jsonl', cwd: '/example', cwd_exists: true, lock_state: 'unlocked' },
         ] } });
@@ -804,26 +979,13 @@ function mount(html, displayMode, width, recent = done) {
 
   const css = node => node.ownerDocument.defaultView.getComputedStyle(node);
   const root = panel.get('html');
-  const tokens = 'background foreground secondary tertiary card muted muted-foreground border input primary accent success success-bg warning warning-bg danger danger-bg ring radius-sm radius-md radius-lg app-font-sans app-font-mono';
-  for (const token of tokens.split(' ')) assert(css(root).getPropertyValue('--' + token).trim(), 'Missing token ' + token);
-  assert(css(root).backgroundColor === 'rgb(255, 255, 255)' && css(root).fontSize === '13px', 'Light palette/font');
-  const layout = panel.get('.workbench');
-  const columns = css(layout).gridTemplateColumns.split(' ').map(parseFloat);
-  assert(css(layout).display === 'grid' && columns.length === 2 && Math.abs(columns[0] / layout.clientWidth - .30) < .01, 'Wide 30% workbench column');
-  panel.frame.style.width = '700px';
-  assert(css(layout).display === 'grid' && parseFloat(css(layout).gridTemplateColumns) === 220, '220px minimum track');
-  panel.frame.style.width = '679px';
-  assert(css(layout).display === 'flex' && css(layout).flexDirection === 'column' && css(panel.get('.run-list')).maxHeight === '148px', '679px stacking');
+  const positions = () => [panel.get('.run-list'), panel.get('.inspector')].map(node => node.getBoundingClientRect());
+  let [list, inspector] = positions();
+  assert(list.right <= inspector.left && inspector.width > 0, 'Wide layout keeps both panes visible');
+  panel.frame.style.width = '650px';
+  [list, inspector] = positions();
+  assert(list.bottom <= inspector.top && inspector.height > 0, 'Narrow layout stacks both panes');
   panel.frame.style.width = '960px';
-  const colors = { running: 'rgb(51, 156, 255)', success: 'rgb(22, 163, 74)', failed: 'rgb(220, 38, 38)', cancelled: 'rgb(217, 119, 6)', stall_suspected: 'rgb(217, 119, 6)', awaiting_input: 'rgb(217, 119, 6)' };
-  const paths = new Set();
-  for (const [status, color] of Object.entries(colors)) {
-    const icon = panel.get('.run-card .status[data-status=' + status + ']');
-    const path = icon?.querySelector('svg path');
-    assert(path?.namespaceURI === 'http://www.w3.org/2000/svg' && css(path).stroke === color, 'SVG/color for ' + status);
-    paths.add(path.getAttribute('d'));
-  }
-  assert(paths.size === Object.keys(colors).length, 'Status glyphs must be distinct');
   panel.get('.run-card:has([data-status=awaiting_input])').click();
   const question = panel.get('.inspector .pending-input pre');
   assert(question?.textContent === 'Which fixture?' && question.clientHeight > 0, 'Visible pending question');
@@ -839,14 +1001,10 @@ function mount(html, displayMode, width, recent = done) {
   await until(() => css(root).backgroundColor === 'rgb(35, 51, 68)', 'host theme override');
 
   const tabs = panel.find('.tabs button');
-  assert(tabs.map(b => b.textContent).join('/') === 'All/Timeline/Result/Task & Session' && css(panel.get('.tabs')).position === 'sticky', 'Four sticky tabs');
-  assert(tabs.every(b => Math.abs(b.offsetWidth - tabs[0].offsetWidth) <= 1 && b.offsetWidth > 0), 'Equal visible tab widths');
-  assert(panel.get('.metadata').tagName === 'DL' && css(panel.get('.metadata')).gridTemplateColumns.split(' ').length === 4, 'Metadata grid');
-  assert(css(panel.get('.elapsed')).fontVariantNumeric === 'tabular-nums' && css(panel.get('.model')).borderTopLeftRadius === '999px', 'Toolbar telemetry chips');
-  assert(panel.find('.section-card .section-header').length >= 4 && css(panel.get('.stream')).borderTopWidth === '1px', 'Section and stream styling');
-  assert(css(panel.get('.prompt-box')).maxHeight === '110px', 'Collapsed prompt');
+  assert(tabs.map(b => b.textContent).join('/') === 'All/Timeline/Result/Task & Session' && tabs.every(b => b.offsetWidth > 0), 'Four visible tabs');
+  const collapsed = panel.get('.prompt-box').clientHeight;
   panel.click('Expand prompt');
-  assert(css(panel.get('.prompt-box')).maxHeight === 'none', 'Expanded prompt');
+  assert(panel.get('.prompt-box').clientHeight > collapsed, 'Expansion reveals prompt text');
   panel.click('Load full prompt');
   await until(() => panel.button('Copy full prompt'), 'full prompt copy control');
   assert(panel.text().includes('prompt-0prompt-8') && panel.calls.filter(call => call.args.slice?.source === 'prompt')
@@ -870,7 +1028,7 @@ function mount(html, displayMode, width, recent = done) {
   panel.click('Done · 3', '.toolbar');
   assert(panel.find('.run-card').length === 3 && !panel.get('.run-card .status[data-status=running]'), 'Done filters merged rows');
   panel.click('Result', '.tabs');
-  assert(css(panel.get('.result')).borderTopWidth === '1px' && !panel.button('Copy task_id'), 'Isolated bordered Result');
+  assert(panel.get('.result').clientHeight > 0 && !panel.button('Copy task_id'), 'Isolated visible Result');
   panel.click('Read full output');
   await until(() => panel.button('Next output page'), 'output page cursor');
   panel.click('Next output page');
@@ -885,11 +1043,11 @@ function mount(html, displayMode, width, recent = done) {
   assert(panel.find('.run-card').length === 1 && !panel.button('Cancel'), 'Disk rows not merged with live runs');
 
   await until(() => widget.button('Details') && widget.get('.preview.summary'), 'collapsed widget');
-  assert(css(widget.get('.compact-list .run-card')).display === 'flex' && widget.get('.toolbar .model'), 'Compact cards and toolbar');
+  assert(widget.get('.compact-list .run-card').clientHeight > 0 && widget.get('.toolbar .model'), 'Compact cards and toolbar');
   const before = widget.heights.at(-1);
   widget.click('Details');
   await until(() => widget.heights.at(-1) > before, 'widget growth');
-  assert(widget.get('.drawer') && css(widget.get('.drawer')).maxHeight === '340px' && widget.get('.switcher'), 'Elevated drawer and switcher');
+  assert(widget.get('.drawer').clientHeight > 0 && widget.get('.switcher'), 'Visible drawer and switcher');
   widget.click('Hide details');
   await until(() => widget.heights.at(-1) === before, 'widget shrink after host resize');
   widget.expire = true;

@@ -20,7 +20,7 @@ export function paintSurface(line: string, paint = (text: string) => SURFACE_BG 
 }
 
 export function terminalText(value: string): string {
-  return replaceControlCharacters(stripTerminalSequences(value)).replace(/[\r\n\t]/g, " ");
+  return replaceControlCharacters(stripSourceSequences(value));
 }
 
 export function truncatePlain(text: string, maxWidth: number, ellipsis = "…"): string {
@@ -30,14 +30,20 @@ export function truncatePlain(text: string, maxWidth: number, ellipsis = "…"):
 
 export function shortTaskId(taskId: string): string {
   const name = terminalText(basename(taskId, ".jsonl"));
-  const segments = Array.from(taskIdSegmenter.segment(name), ({ segment }) => segment);
+  const segments = Array.from(graphemes.segment(name), ({ segment }) => segment);
   return segments.length <= 14 ? name : `${segments.slice(0, 5).join("")}…${segments.slice(-8).join("")}`;
 }
 
-const taskIdSegmenter = new Intl.Segmenter();
+const graphemes = new Intl.Segmenter();
+
+// Pi's width helpers need only their supported styling codes. Untrusted source
+// can also contain private CSI, OSC, and DCS/SOS/PM/APC control strings.
+function stripSourceSequences(value: string): string {
+  return value.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)|\x1b[ -/]*[0-~]/g, "");
+}
 
 function safeSource(value: string): string {
-  return stripTerminalSequences(value).replace(/\r\n?/g, "\n").replaceAll("\t", "   ")
+  return stripSourceSequences(value).replace(/\r\n?/g, "\n").replaceAll("\t", "   ")
     .split("\n").map(replaceControlCharacters).join("\n");
 }
 
@@ -47,6 +53,22 @@ function plainLines(safe: string, width: number): string[] {
 
 export function terminalLines(value: string, width: number): string[] {
   return plainLines(safeSource(value), Math.max(1, width));
+}
+
+/** Wrap by terminal cells without dropping printable spaces at page or row edges. */
+export function literalTerminalLines(value: string, width: number): string[] {
+  const rows: string[] = [];
+  for (const line of safeSource(value).split("\n")) {
+    let row = "", cells = 0;
+    for (const { segment } of graphemes.segment(line)) {
+      const size = visibleWidth(segment);
+      if (row && cells + size > width) { rows.push(row); row = ""; cells = 0; }
+      if (size > width) { row += "…"; cells++; }
+      else { row += segment; cells += size; }
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 // Same row budget as Pi's overlay compositor, so it doesn't lop off the frame.
@@ -115,12 +137,9 @@ function markdownLooksIntentionallyFormatted(value: string): boolean {
 }
 
 export function presentSubagentResult(source: string) {
-  let json: string | undefined;
-  try { json = JSON.stringify(JSON.parse(source), null, 2); } catch { /* Not JSON (including partial pages). */ }
   const safe = safeSource(source);
-  const partialJson = /^\s*(?:\{|\[\s*(?:["{\[\d-]|true\b|false\b|null\b|$))/.test(safe);
-  const markdown = json !== undefined ? new Markdown(`\`\`\`json\n${safeSource(json)}\n\`\`\``, 0, 0, DEFAULT_MARKDOWN_THEME)
-    : !partialJson && markdownLooksIntentionallyFormatted(safe) ? new Markdown(safe, 0, 0, DEFAULT_MARKDOWN_THEME) : undefined;
+  const jsonLike = /^\s*(?:\{|\[\s*(?:["{\[\d-]|true\b|false\b|null\b|$))/.test(safe);
+  const markdown = !jsonLike && markdownLooksIntentionallyFormatted(safe) ? new Markdown(safe, 0, 0, DEFAULT_MARKDOWN_THEME) : undefined;
   return {
     invalidate: () => markdown?.invalidate(),
     render(width: number): string[] {
