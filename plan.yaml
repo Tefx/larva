@@ -163072,7 +163072,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.phase_full_acceptance_gate
     name: Phase FULL acceptance gate (P1..P11 de-bloat, K1..K12 invariants, Chrome
       & live smoke)
-    status: pending
+    status: claimed
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Emit terminal `FULL` acceptance `gate.report.v2` over `a5cefdf0b0e387da37f42f54759d3b6f2c50af98..HEAD`\
       \ against `design/larva-0.9-architecture.md`, `contracts/persona_spec.schema.json`,\
@@ -163123,6 +163123,8 @@ phases:
     - larva_0_9_native_substrate_debloat.bundle_rebuild_and_full_regression
     - larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-02T18:48:24.924309Z'
   - id: larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
     name: Fix model-map APFS exact-case check without readdir (P10)
     status: done
