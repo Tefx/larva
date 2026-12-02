@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readdir } from "node:fs/promises";
 import { isCanonicalSessionPathSyntax } from "../core/paths.ts";
-import { isLarvaError, LarvaError, normalizeLegacyLarvaError, toErrorEnvelope } from "../core/errors.ts";
+import { isLarvaError, LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
 import { modelMapProfilePath } from "../core/paths.ts";
 import type { ModelMapOutcome, SessionContext } from "../runtime/session-context.ts";
@@ -55,11 +55,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
       return true;
     };
   };
-  // Modern contexts report these failures before rejecting. Old contexts can
-  // reject an unbranded LarvaError that their replacement cannot recognize.
-  const reportLegacyFailure = (ctx: ExtensionContext, action: string, session: SessionContext, error: unknown) => {
-    if (typeof session.exportReloadSnapshot !== "function") reportPiOutcome(ctx, action, toErrorEnvelope(normalizeLegacyLarvaError(error)));
-  };
+  // SessionContext reports transition failures before rejecting.
   const choosePersona = handle("larva-persona", async (id, ctx) => {
     const state = current(), { session, personas } = state;
     const active = session.activePersona?.id ?? null;
@@ -68,7 +64,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
     check();
     const selected = id || await selectPersona(ctx, await personas.list(), active);
     if (selected === undefined) reportPiOutcome(ctx, "larva-persona", { status: "dismissed" });
-    else await session.selectPersona(selected, check).catch(error => reportLegacyFailure(ctx, "larva-persona", session, error));
+    else await session.selectPersona(selected, check).catch(() => undefined);
   });
   pi.registerCommand("larva-persona", {
     description: "Select or inspect the active Larva persona",
@@ -104,7 +100,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
         check();
         args = choice;
       }
-      await session.setMode(args).catch(error => reportLegacyFailure(ctx, "larva-mode", session, error));
+      await session.setMode(args).catch(() => undefined);
     }),
   });
   const profiles = async (home: string) => {

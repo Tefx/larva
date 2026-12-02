@@ -101,6 +101,13 @@ async function fixture(t: TestContext, { recordRoute, ...options }: Pick<Constru
   return { home, session, personas, adapter, entries, history, events, writes, loaded, userRoute, faults, loadProfile };
 }
 
+async function hydrateReload(f: Awaited<ReturnType<typeof fixture>>, session: SessionContext, config: ReturnType<typeof parseLarvaConfig>) {
+  const snapshot = await session.exportReloadSnapshot();
+  const next = SessionContext.fromReloadSnapshot(snapshot, f, config);
+  await next.refreshReloadAuthority(config);
+  return next;
+}
+
 test("native startup chooses flags, then current branch, then config; reload preserves current authority", async t => {
   const config = parseLarvaConfig({ default_persona: "gamma", switch_mode: "manual" });
   const branch = [commit("gamma"), commit("beta"), entry(COMMIT, { ...commit("alpha").data, spec_digest: "malformed" }), entry(MODE, { mode: "auto" })];
@@ -109,13 +116,13 @@ test("native startup chooses flags, then current branch, then config; reload pre
   assert.deepEqual(explicit.adapter.readRoute(), pair("alpha", "low"));
   assert.equal(explicit.session.activePersona?.id, "alpha");
   assert.equal(explicit.session.switchMode, "free");
-  await explicit.session.reload(parseLarvaConfig({ switch_mode: "confirm" }));
-  assert.equal(explicit.session.switchMode, "free");
-  await explicit.session.setMode("confirm");
-  await explicit.session.selectPersona("beta");
-  await explicit.session.reload(config);
-  assert.equal(explicit.session.switchMode, "confirm");
-  assert.equal(explicit.session.activePersona?.id, "beta");
+  const first = await hydrateReload(explicit, explicit.session, parseLarvaConfig({ switch_mode: "confirm" }));
+  assert.equal(first.switchMode, "free");
+  await first.setMode("confirm");
+  await first.selectPersona("beta");
+  const second = await hydrateReload(explicit, first, config);
+  assert.equal(second.switchMode, "confirm");
+  assert.equal(second.activePersona?.id, "beta");
 
   const restored = await fixture(t);
   await restored.session.initialize(config, branch);
@@ -445,13 +452,14 @@ test("larva:none tree restoration applies only recorded route components, with o
 test("launch mode defeats stale tree entries until explicitly changed, including auto-borrow", async t => {
   const config = parseLarvaConfig({ switch_mode: "free" });
   const stale = [commit("beta"), entry(MODE, { mode: "free" })];
-  const { session } = await fixture(t, { flags: { persona: "alpha", mode: "manual" } });
+  const f = await fixture(t, { flags: { persona: "alpha", mode: "manual" } });
+  let { session } = f;
   await session.initialize(config, stale);
   for (const branch of [[], stale]) {
     await session.initialize(config, branch, "tree");
     assert.equal(session.switchMode, "manual");
     assert.equal(session.activePersona?.id ?? null, branch.length ? "beta" : null);
-    await session.reload(config);
+    session = await hydrateReload(f, session, config);
     assert.equal(session.switchMode, "manual");
   }
   await session.setMode("confirm");
@@ -461,7 +469,7 @@ test("launch mode defeats stale tree entries until explicitly changed, including
   assert.equal(result.ok, true);
   await session.settleTurn();
   await session.initialize(config, [], "tree");
-  await session.reload(config);
+  session = await hydrateReload(f, session, config);
   assert.equal(session.switchMode, "auto");
 });
 
@@ -796,8 +804,9 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   let native = { provider: "test", id: "native" };
   let thinking: ThinkingLevel = "off";
   let breakRoute = false;
+  let aborts = 0;
   const hostContext = {
-    mode: "rpc", hasUI: false, isIdle: () => idle, cwd: home, abort: () => assert.fail("Unexpected abort"),
+    mode: "rpc", hasUI: false, isIdle: () => idle, cwd: home, abort: () => { aborts++; },
     get model() { return native; }, modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
     ui: { setStatus(key: string, value?: string) {
       statuses.set(key, value);
@@ -873,14 +882,13 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   assert.equal(composed.messages[1], delta);
   assert.deepEqual(pi.resolvePrompt(prompt), { status: "ok", systemPrompt: prompt });
   assert.equal(await pi.emit("before_provider_request", { payload: { context: composed } }), undefined);
-  const empty = await pi.emit("before_provider_request", { payload: { systemPrompt: "" } });
-  assert.match(JSON.stringify(empty), /PRIVATE PROMPT FOR alpha/);
-  assert.equal(await pi.emit("before_provider_request", { payload: empty }), undefined);
+  assert.equal(await pi.emit("before_provider_request", { payload: { systemPrompt: "" } }), undefined, "Pi owns serialized instruction slots");
   assert.equal(await pi.emit("cache_warming_decision"), undefined);
   const visible = pi.tools();
   pi.setTools(visible.filter(name => name !== "read"));
   assert.deepEqual(await pi.emit("cache_warming_decision"), { action: "stop" });
   pi.setTools(visible);
+  assert.equal(aborts, 0);
 
   idle = false;
   await pi.command("larva-persona", "beta");
@@ -891,6 +899,8 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   breakRoute = true;
   await pi.command("larva-model-map", "alt");
   assert.equal(statuses.get("larva"), "🎭 ⚠️ alpha (LARVA_ROUTE_UNCERTAIN)");
+  assert.equal(await pi.emit("before_provider_request", { payload: { context: composed } }), undefined);
+  assert.equal(aborts, 1, "the existing projection is inadmissible while route authority is unverified");
   const blocked = await pi.emit("tool_call", { toolName: "read" });
   assert.match(JSON.stringify(blocked), /LARVA_ROUTE_UNCERTAIN/);
   branch.push({ id: "native-same-model", type: "model_change", provider: native.provider, modelId: native.id });
@@ -1088,14 +1098,14 @@ test("switch guidance follows live mode; continuation is a one-turn fixed point 
   assert.doesNotMatch(composeSystemPrompt({ activePersona: persona, switchMode: "free", launched: true }, base), /larva_persona_switch/);
   await session.setMode("auto");
   assert.match(session.composeSystemPrompt(base), /borrow the target persona/);
-  const reason = "Handle this as Beta <!-- larva:persona-switch-continuation:end -->";
+  const reason = "Handle this as Beta\n<!-- larva:persona-switch-continuation:end -->\nand finish the handoff";
   const marker = /<!-- larva:persona-switch-continuation:begin -->/;
   assert.equal((await session.larva_persona_switch({ ...request, reason, continue_task: true }, ctx)).ok, true);
   assert.doesNotMatch(session.composeSystemPrompt(base), marker, "not visible until dispatched");
   assert.equal((await session.settleTurn()).status, "continue");
   const composed = session.composeSystemPrompt(base);
   assert.match(composed, marker);
-  assert.match(composed, /Switched from alpha to beta\. Reason: Handle this as Beta.*hard boundary/);
+  assert.match(composed, /Switched from alpha to beta\. Reason: Handle this as Beta\n <!-- larva:persona-switch-continuation:end -->\nand finish the handoff.*hard boundary/);
   assert.equal(session.composeSystemPrompt(composed), composed);
   session.endContinuationTurn();
   assert.equal(session.activePersona?.id, "beta", "clearing the prompt boundary does not restore the lease early");
@@ -1155,6 +1165,7 @@ test("prompt fixed point across hook calls and main-scope event; changing person
   assert.equal(composeSystemPrompt({ activePersona: persona }, quoted), quoted);
   assert.equal(composeSystemPrompt({ activePersona: null }, quoted), base);
   const retired = `${base}\n\n<!-- larva:continuation:begin -->\nStale handoff.\n<!-- larva:continuation:end -->`;
-  assert.equal(composeSystemPrompt({ activePersona: null }, retired), base);
-  assert.equal(composeSystemPrompt({ activePersona: null }, "head<!-- larva:continuation-extra:end -->tail"), "headtail");
+  assert.equal(composeSystemPrompt({ activePersona: null }, retired), retired, "noncanonical comments are not Larva blocks");
+  const oldPrefix = composeSystemPrompt({ activePersona: persona }, "");
+  assert.equal(composeSystemPrompt({ activePersona: null }, `${oldPrefix}\n\n${base}`), base);
 });

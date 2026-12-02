@@ -1,5 +1,5 @@
 import { isLarvaError, LarvaError } from "../core/errors.ts";
-import { isValidPersonaId } from "../core/predicates.ts";
+import { isPlainObject, isValidPersonaId } from "../core/predicates.ts";
 import type {
   PersonaLease, PersonaSwitchToolInput, PersonaSwitchToolOutput, SwitchConfirmationChoice, SwitchMode,
 } from "../core/types.ts";
@@ -40,16 +40,14 @@ function badInput(message: string): LarvaError {
 
 function parseSwitch(input: unknown): PersonaSwitchToolInput {
   const invalid = () => badInput("Expected persona_id, a non-blank reason, and optional boolean continue_task; no other fields are supported.");
-  if (typeof input !== "object" || input === null || Array.isArray(input)
-      || (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null)
-      || Object.keys(input).some(key => !["persona_id", "reason", "continue_task"].includes(key))
-      || !("persona_id" in input) || typeof input.persona_id !== "string" || input.persona_id.length > 255
-      || !("reason" in input) || typeof input.reason !== "string" || input.reason.length > 1_000
-      || ("continue_task" in input && typeof input.continue_task !== "boolean")) throw invalid();
+  if (!isPlainObject(input) || Object.keys(input).some(key => !["persona_id", "reason", "continue_task"].includes(key))
+      || typeof input.persona_id !== "string" || input.persona_id.length > 255
+      || typeof input.reason !== "string" || input.reason.length > 1_000
+      || (Object.hasOwn(input, "continue_task") && typeof input.continue_task !== "boolean")) throw invalid();
   const persona_id = input.persona_id.trim();
   const reason = input.reason.trim();
   if (!isValidPersonaId(persona_id) || !reason) throw invalid();
-  return { persona_id, reason, continue_task: "continue_task" in input && input.continue_task === true };
+  return { persona_id, reason, continue_task: input.continue_task === true };
 }
 
 export function assertSoloCall(required: boolean | undefined, ctx: PersonaSwitchContext,

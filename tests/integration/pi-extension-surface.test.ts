@@ -19,10 +19,7 @@ import { registerPiCommands } from "../../src/surfaces/pi-commands.ts";
 import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
 import { selectOption } from "../../src/ui/pi-selector-tui.ts";
 import { modalFrame, truncatePlain } from "../../src/ui/pi-tui-chrome.ts";
-import { SubagentSupervisor, type LegacySupervisor } from "../../src/runtime/supervisor.ts";
-import { SessionContext } from "../../src/runtime/session-context.ts";
-import { PersonaStore } from "../../src/store/persona-store.ts";
-import { loadLarvaConfig } from "../../src/core/config.ts";
+import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentCancelToolInput, SubagentWaitOutput, SubagentWaitToolInput } from "../../src/core/types.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -225,12 +222,13 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.equal(switchResult.terminate, true);
     assert.equal(f.statuses.get("larva"), "🎭 bob ↩ alice");
     assert.deepEqual(await f.emit("turn_end", { outcome: "completed", toolResults: [{ toolName: "larva_persona_switch", details: switchResult.details }] }), { continue: true });
-    const continued = await f.emit("before_provider_request", { payload: { system: "base" } }) as { system: string };
-    assert.match(continued.system, /Switched from alice to bob\. Reason: Use Bob\. Treat the persona switch as a hard boundary/);
+    const continued = await f.emit("context_with_system", { messages: [{ role: "system", content: "base", timestamp: 0 }] }) as { messages: SystemMessage[] };
+    assert.match(getCurrentSystemPrompt(continued.messages), /Switched from alice to bob\. Reason: Use Bob\. Treat the persona switch as a hard boundary/);
+    assert.equal(await f.emit("before_provider_request", { payload: continued }), undefined);
     await f.emit("turn_end", { outcome: "completed", toolResults: [] });
-    const next = await f.emit("before_provider_request", { payload: continued }) as { system: string };
-    assert.doesNotMatch(next.system, /larva:persona-switch-continuation/);
-    assert.match(next.system, /private prompt bob/);
+    const next = await f.emit("context_with_system", continued) as { messages: SystemMessage[] };
+    assert.doesNotMatch(getCurrentSystemPrompt(next.messages), /larva:persona-switch-continuation/);
+    assert.match(getCurrentSystemPrompt(next.messages), /private prompt bob/);
     await f.emit("agent_before_settle", { outcome: "completed" });
     assert.equal(f.statuses.get("larva"), "🎭 bob ↩ alice");
     await f.emit("agent_settled");
@@ -280,14 +278,13 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.ok(f.notifications.some(message => message.startsWith("larva-persona:")));
     assert.ok(f.notifications.some(message => message.startsWith("larva-mode:")));
     assert.equal(await f.emit("before_agent_start", { messageType: "user", systemPrompt: "base" }), undefined, "do not freeze the native system prompt");
-    const payload = { messages: [{ role: "system", content: "base" }, { role: "system", content: "other system" }],
-      tools: [...SPAWN_TOOLS].map(name => ({ type: "function", function: { name } })) };
-    const first = await f.emit("before_provider_request", { payload }) as typeof payload;
-    assert.match(first.messages[0].content, /private prompt bob/);
-    assert.equal(await f.emit("before_provider_request", { payload: first }), undefined, "fixed point must not add a second identity");
+    const first = await f.emit("context_with_system", { messages: [{ role: "system", content: "base", timestamp: 0 }] }) as { messages: SystemMessage[] };
+    const systemPrompt = getCurrentSystemPrompt(first.messages);
+    assert.match(systemPrompt, /private prompt bob/);
+    assert.equal(await f.emit("context_with_system", first), undefined, "fixed point must not add a second identity");
     let resolved: unknown;
-    f.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt: first.messages[0].content, reply: (value: unknown) => { resolved = value; } });
-    assert.deepEqual(resolved, { status: "ok", systemPrompt: first.messages[0].content });
+    f.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt, reply: (value: unknown) => { resolved = value; } });
+    assert.deepEqual(resolved, { status: "ok", systemPrompt });
     const aliceCommit = f.entries.find(entry => entry.customType === "larva-active-persona-commit" && entry.data.persona_id === "alice");
     assert.ok(aliceCommit);
     f.entries.splice(0, f.entries.length, aliceCommit,
@@ -624,7 +621,7 @@ test("Pi tool cards fit the live Box width without resetting its background", ()
     ["larva_subagent_status", { runs: [{}, {}], startup_failures: [{}] }, /2 sessions · 1 startup failure/],
     ["larva_subagent_activity", { status: "ambiguous", total_candidates_count: 7, candidates: [{}] }, /7 matching calls — select candidate/],
     ["larva_subagent_activity", { items: [{}, {}], has_more: true }, /2 recorded calls · more available/],
-    ["larva_subagent_activity", { call: { tool_name: "read", segment: { part: "result" }, is_error: true, result_state: "present_omitted" } }, /read · result · error · present omitted/],
+    ["larva_subagent_activity", { call: { tool_name: "read", segment: { part: "result" }, is_error: true, result_state: "not_observed" } }, /read · result · error · not observed/],
   ] as const;
   for (const [name, details, expected] of results) {
     const component = f.tools.get(name).renderResult({ details }, { expanded: false }, boxTheme);
@@ -749,10 +746,9 @@ test("Pi wait projects, deduplicates and renders partial snapshots and historica
 test("Pi all waits distinguish an unretained startup failure from actual outbox eviction", { timeout: 30_000 }, async t => {
   const { workspace, home, agent, onCleanup } = await fixture(t);
   await writeFile(join(home, "personas", "broken.json"), JSON.stringify(spec("broken")));
-  const cli = join(workspace, "cli.mjs"), preload = join(workspace, "preload.mjs");
+  const cli = join(workspace, "cli.mjs");
+  const preload = join(root, "dist", "child-rpc-preload.mjs");
   await writeFile(join(workspace, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "cli.mjs" } }));
-  await writeFile(preload, `import { writeFileSync } from 'node:fs';
-writeFileSync(process.env.LARVA_PI_CAPSULE_ROOT + '/child_self.json', JSON.stringify({ pid: process.pid }), { flag: 'wx' });`);
   // The child process relays RPC to a controllable peer; the supervisor, outbox and Pi tool are real.
   await writeFile(cli, `import { createConnection } from 'node:net';
 const peer = createConnection({ host: '127.0.0.1', port: Number(process.env.TEST_RPC_PORT) });
@@ -921,72 +917,43 @@ test("stall alerts name the persona and distinguish a silence episode from a ter
     .includes(`error: ${JSON.stringify(error)}`));
 });
 
-test("provider admission rejects stale catalogs without rewriting and composes only existing fallback slots", async t => {
+test("provider fence requires a coherent transcript projection and never rewrites the native payload", async t => {
   const { home, workspace } = await fixture(t);
   t.after(isolateLarvaHome(home));
   const f = tuiHost(workspace);
   larvaExtension(f.pi);
-  const peer = { name: "larva_subagent_peer_grammar", description: "Peer declaration", parameters: { type: "object" } };
-  const request = (payload: object) => f.emit("before_provider_request", { payload });
+  const project = () => f.emit("context_with_system", { messages: [{ role: "system", content: "Native prompt", timestamp: 0 }] });
+  const payload = Object.freeze({ systemPrompt: "", previous_response_id: "previous" });
+  const request = async (aborted: boolean) => {
+    const before = f.aborts();
+    assert.equal(await f.emit("before_provider_request", { payload }), undefined);
+    assert.equal(f.aborts(), before + Number(aborted));
+  };
   try {
+    await request(true); // No session.
     await f.emit("session_start", { reason: "startup" });
-    const name = "larva_subagent";
-    const disallowed = Object.freeze({ ...peer, name, type: "function", strict: false });
-    const tools = Object.freeze([disallowed]);
-    for (const payload of [
-      { tools: [{ type: "function", function: disallowed }] },
-      { config: { tools: [{ functionDeclarations: tools }] } },
-      { toolConfig: { tools: [{ toolSpec: disallowed }] } },
-      { input: [{ type: "tool_search_output", tools }] },
-      { messages: [{ role: "system", content: [{ type: "tool_definition", definition: disallowed }] }] },
-    ]) {
-      const aborts = f.aborts();
-      assert.equal(await request(Object.freeze(payload)), undefined);
-      assert.equal(f.aborts(), aborts + 1);
-    }
-    await f.commands.get("larva-persona").handler("alice", f.ctx);
-    assert.equal(await request({ tools }), undefined, "a grant does not rewrite a frozen catalog");
-    assert.equal(f.aborts(), 5);
+    await request(true); // No projection.
+    await f.commands.get("larva-persona").handler("bob", f.ctx);
+    await project();
+    await request(false);
 
-    const base = "Late system prompt";
-    assert.equal(await f.emit("before_agent_start", { messageType: "user", systemPrompt: base }), undefined);
-    const { system: systemPrompt } = await request({ system: base }) as { system: string };
-    assert.match(systemPrompt, /private prompt alice/);
-    const claudeCode = { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." };
-    const message = (content: string) => ({ role: "system", content });
-    const later = message("Do not recompose this sibling");
-    const inputTool = { type: "additional_tools", role: "developer", tools };
-    const textPart = (text: string) => ({ type: "input_text", text });
-    const developer = (...texts: string[]) => ({ role: "developer", content: texts.map(textPart) });
-    const contaminated = (text: string) => `${text}\n\n${systemPrompt.slice(base.length + 2)}`;
-    const wireDelta = developer(contaminated("Native developer delta"), contaminated("Other part"));
-    const cleanDelta = developer("Native developer delta", "Other part");
-    const user = { role: "user", content: contaminated("User text is not an instruction slot") };
-    const promptCases = [
-      [{ context: { systemPrompt: base, messages: [wireDelta] }, messages: [wireDelta] },
-        { context: { systemPrompt, messages: [cleanDelta] }, messages: [cleanDelta] }],
-      [{ context: { messages: [message(systemPrompt), wireDelta, user] } },
-        { context: { messages: [message(systemPrompt), cleanDelta, user] } }],
-      [{ config: { systemInstruction: base }, systemInstruction: contaminated(base) },
-        { config: { systemInstruction: systemPrompt }, systemInstruction: base }],
-      [{ systemInstruction: base }, { systemInstruction: systemPrompt }],
-      [{ system: [claudeCode, { text: base }, { text: contaminated("Native part"), cache_control: { type: "ephemeral" } }], messages: [wireDelta] },
-        { system: [claudeCode, { text: systemPrompt }, { text: "Native part", cache_control: { type: "ephemeral" } }], messages: [cleanDelta] }],
-      [{ system: base }, { system: systemPrompt }],
-      [{ input: [inputTool, developer(base, contaminated("Part two")), { ...later, content: contaminated(later.content) }],
-        instructions: contaminated(base), messages: [wireDelta] },
-        { input: [inputTool, developer(systemPrompt, "Part two"), later], instructions: base, messages: [cleanDelta] }],
-      [{ input: [inputTool], instructions: base }, { input: [inputTool], instructions: systemPrompt }],
-      [{ messages: [message(base), user, wireDelta, { ...later, content: contaminated(later.content) }] },
-        { messages: [message(systemPrompt), user, cleanDelta, later] }],
-    ];
-    for (const [payload, expected] of promptCases) {
-      const original = structuredClone(payload);
-      assert.deepEqual(await request(Object.freeze(payload)), expected);
-      assert.deepEqual(payload, original);
-      assert.equal(await request(expected), undefined);
-    }
-    assert.equal(await request({ input: [], previous_response_id: "previous" }), undefined, "incremental frames do not gain a prompt");
+    const selected = f.pi.getActiveTools();
+    assert.ok(selected.includes("read"));
+    f.pi.setActiveTools(selected.filter(name => name !== "read"));
+    await request(true); // Tool narrowed, prompt unchanged.
+    assert.deepEqual(await f.emit("cache_warming_decision"), { action: "stop" });
+    await project();
+    f.pi.setActiveTools(selected);
+    await request(false); // A grant does not invalidate an admitted subset.
+    await project();
+
+    await writeFile(join(home, "personas", "bob.json"), JSON.stringify(spec("bob", { prompt: "Updated persona prompt" })));
+    await f.commands.get("larva-persona").handler("bob", f.ctx);
+    assert.deepEqual(f.pi.getActiveTools(), selected);
+    await request(true); // Prompt drift, tools unchanged.
+    const fresh = await project() as { messages: SystemMessage[] };
+    assert.match(getCurrentSystemPrompt(fresh.messages), /Updated persona prompt/);
+    await request(false);
   } finally {
     await f.emit("session_shutdown", { reason: "quit" });
   }
@@ -1059,8 +1026,8 @@ test("structured prompt projection preserves native section replay and a single 
     assert.deepEqual(projected.messages.flatMap(message => message.toolsAdded ?? []), [winning]);
     assert.deepEqual(projected.messages.at(-1)?.toolsRemoved?.map(({ name }) => name), ["write", "larva_parent", "larva_subagent", "larva_persona_switch"]);
     assert.equal(await f.emit("context_with_system", projected), undefined);
-    assert.equal(await f.emit("before_provider_request", { payload: { tools: [tool("write")] } }), undefined);
-    assert.equal(f.aborts(), 1, "baseline persistence failure must not suppress admission");
+    assert.equal(await f.emit("before_provider_request", { payload: projected }), undefined);
+    assert.equal(f.aborts(), 0, "baseline persistence failure must not suppress coherent requests");
   } finally { await f.emit("session_shutdown", { reason: "quit" }); }
 });
 
@@ -1539,20 +1506,11 @@ test("0.8 reload stash clears pending handoff and reaps a residual child on exit
   }
 });
 
-test("unversioned Pi reload carries the legacy drain and candidate children through a second reload", { timeout: 30_000 }, async t => {
+test("versioned Pi reload preserves children, watchdogs and callback ownership across two reloads", { timeout: 30_000 }, async t => {
   const { workspace, home, agent, onCleanup } = await fixture(t);
-  // Only the historical extension boundary is doubled. Real Pi children, RPC,
-  // sessions, leases, timers and result delivery run against the local provider.
-  const extension = join(workspace, "legacy.mjs");
-  await writeFile(extension, `import { childSettlementBarrier } from ${JSON.stringify(join(root, "src/runtime/settlement-barrier.ts"))};
-    export default pi => {
-      for (const flag of ['larva-persona', 'larva-mode']) pi.registerFlag(flag, {type: 'string', description: flag});
-      pi.on('session_start', (_, ctx) => childSettlementBarrier().bind(globalThis[Symbol.for('larva.pi.child-rpc-frame-preload.v1')],
-        () => ctx.sessionManager.getBranch(), () => pi.getFlag('larva-persona')));
-    };`);
   const cli = await realpath(join(root, "node_modules", ".bin", "pi"));
   const oldHost = tuiHost(workspace), firstHost = tuiHost(workspace), nextHost = tuiHost(workspace);
-  const held = new Map(["hold legacy", "cancel legacy", "hold candidate", "hold until replacement"].map(task => [task, Promise.withResolvers<ServerResponse>()]));
+  const held = new Map(["hold original", "cancel original", "hold candidate", "hold until replacement"].map(task => [task, Promise.withResolvers<ServerResponse>()]));
   const catalogs = new Map<string, string[]>();
   const server = createServer(async (request, response) => {
     try {
@@ -1560,7 +1518,7 @@ test("unversioned Pi reload carries the legacy drain and candidate children thro
       for await (const chunk of request) chunks.push(chunk);
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       const prompt = JSON.stringify(payload.messages.find((message: { role: string }) => message.role === "user").content);
-      const task = [...held.keys(), "report after legacy drain"].find(text => prompt.includes(text));
+      const task = [...held.keys(), "report after reload"].find(text => prompt.includes(text));
       assert.ok(task, prompt);
       catalogs.set(task, payload.tools.map((tool: { function: { name: string } }) => tool.function.name));
       const hold = held.get(task);
@@ -1597,43 +1555,21 @@ test("unversioned Pi reload carries the legacy drain and candidate children thro
   await writeFile(join(agent, "settings.json"), '{"defaultProjectTrust":"decline"}');
   await writeFile(join(home, "config.json"), JSON.stringify({ default_persona: "alice", subagent: { extension_sources: [provider], max_active_runs: 3 } }));
   const runTool = (host: typeof oldHost, suffix: string, input: object) =>
-    host.tools.get(`larva_subagent${suffix}`).execute("legacy-reload-test", input, undefined, undefined, host.ctx);
+    host.tools.get(`larva_subagent${suffix}`).execute("versioned-reload-test", input, undefined, undefined, host.ctx);
   const start = (host: typeof oldHost, task: string) => runTool(host, "", { persona_id: "bob", task });
-  const key = `${oldHost.ctx.sessionManager.getSessionId()}\0`;
-  const driver = new SubagentSupervisor({ home, extension, preload: join(root, "dist/child-rpc-preload.mjs") });
-  driver.rebind({ sessionKey: key, steer: message => { oldHost.events.emit("steer", message); } });
-  const session = new SessionContext({ personas: new PersonaStore(home), loadProfile: async () => undefined,
-    flags: { mode: "free" }, adapter: { readRoute: () => ({ model: { provider: "surface", model_id: "alice" }, thinking: "off" }),
-      setModel: () => true, setThinking() {}, appendEntry: oldHost.pi.appendEntry, report() {} } });
-  await session.initialize(await loadLarvaConfig(home, path => readFile(path, "utf8")));
-  oldHost.pi.on("session_shutdown", async ({ reason }) => {
-    driver.beginReload(); await session.detach();
-    if (reason !== "reload") { await driver.shutdown(); return; }
-    // Published pre-Track-A ABI: no snapshot export and no transferable fleet.
-    const supervisor: LegacySupervisor = {
-      beginReload: driver.beginReload.bind(driver), rebind: driver.rebind.bind(driver), subscribe: driver.subscribe.bind(driver),
-      captureFleet: driver.captureFleet.bind(driver), shutdown: driver.shutdown.bind(driver), status: driver.status.bind(driver),
-      wait: driver.wait.bind(driver), cancel: driver.cancel.bind(driver), pinned: driver.pinned.bind(driver),
-      readRunTextSlice: driver.readRunTextSlice, liveCounts: driver.liveCounts.bind(driver), commitProfile: driver.commitProfile.bind(driver),
-    };
-    const opaque = { get activePersona() { return session.activePersona; }, get config() { return session.config; },
-      get switchMode() { return session.switchMode; }, get badge() { return session.badge; },
-      reload: session.reload.bind(session), detach: session.detach.bind(session), modelMap: session.modelMap.bind(session),
-      setMode: session.setMode.bind(session) };
-    const baseline = oldHost.pi.getActiveTools();
-    Reflect.set(process, Symbol.for("larva.0.9.pi-session-reload"), { key, home, session: opaque, supervisor, initialTools: baseline, baseline, visible: baseline });
-  });
-  const startLegacy = (task: string) => driver.spawn({ persona_id: "bob", task }, { surface: "pi", cwd: workspace, sessionKey: key, activePersona: session.activePersona });
-  const legacy = await startLegacy("hold legacy");
-  assert.equal(legacy.status, "accepted", JSON.stringify(legacy));
-  const response = await held.get("hold legacy")!.promise;
-  assert.ok(!catalogs.get("hold legacy")?.includes("larva_parent"));
-  const cancellable = await startLegacy("cancel legacy");
+  const extensionURL = pathToFileURL(join(root, "dist", "pi-extension.js")).href;
+  const { default: original } = await import(extensionURL);
+  original(oldHost.pi);
+  await oldHost.emit("session_start", { reason: "startup" });
+  const { details: retained } = await start(oldHost, "hold original");
+  assert.equal(retained.status, "accepted", JSON.stringify(retained));
+  const response = await held.get("hold original")!.promise;
+  const { details: cancellable } = await start(oldHost, "cancel original");
   assert.equal(cancellable.status, "accepted", JSON.stringify(cancellable));
-  await held.get("cancel legacy")!.promise;
+  await held.get("cancel original")!.promise;
   await oldHost.emit("session_shutdown", { reason: "reload" });
 
-  const { default: candidate } = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href);
+  const { default: candidate } = await import(`${extensionURL}?epoch=A`);
   activeHost = firstHost;
   firstHost.entries.push(...oldHost.entries);
   candidate(firstHost.pi);
@@ -1650,7 +1586,7 @@ test("unversioned Pi reload carries the legacy drain and candidate children thro
   t.mock.timers.tick(59_999);
   await firstHost.emit("session_shutdown", { reason: "reload" });
   activeHost = nextHost;
-  const candidateB = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href + "?epoch=B");
+  const candidateB = await import(`${extensionURL}?epoch=B`);
   candidateB.default(nextHost.pi);
   await nextHost.emit("session_start", { reason: "reload" });
   assert.equal(nextHost.statuses.get("larva"), "🎭 alice");
@@ -1664,46 +1600,45 @@ test("unversioned Pi reload carries the legacy drain and candidate children thro
   t.mock.timers.reset();
   const { details: statusB } = await runTool(nextHost, "_status", { task_id: concurrent.task_id });
   assert.deepEqual(statusB.runs.map((r: RunSnapshot) => [r.task_id, r.run_epoch, r.status]), [[concurrent.task_id, concurrent.run_epoch, "running"]]);
-  const sendLegacy = () => runTool(nextHost, "_send", { task_id: legacy.task_id, message: "Do not deliver to legacy" });
-  assert.equal((await sendLegacy()).details.error.code, "LARVA_TOOL_DENIED");
   const missing = join(home, "state", "sessions", "missing.jsonl");
   assert.equal((await runTool(nextHost, "_send", { task_id: missing, message: "Unknown task" })).details.error.code, "LARVA_SESSION_NOT_FOUND");
   assert.equal((await runTool(nextHost, "_wait", { task_ids: [missing], timeout_ms: 0 })).details.error.code, "LARVA_BAD_INPUT");
-  assert.equal((await runTool(nextHost, "_status", { task_id: legacy.task_id })).details.runs[0].run_epoch, legacy.run_epoch);
+  assert.equal((await runTool(nextHost, "_status", { task_id: retained.task_id })).details.runs[0].run_epoch, retained.run_epoch);
   assert.ok(catalogs.get("hold candidate")?.includes("larva_parent"));
   assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 3");
   assert.equal((await start(nextHost, "exceeds shared capacity")).details.error.code, "LARVA_CHILD_START_FAILED");
 
   const callbacks: any[] = [];
-  const legacyCancelled = Promise.withResolvers<void>();
-  const legacyDelivered = Promise.withResolvers<void>(), candidateReported = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>(), candidateReported = Promise.withResolvers<void>();
   const retiredCallbacks: unknown[] = [];
   for (const retired of [oldHost, firstHost]) retired.events.on("steer", message => retiredCallbacks.push(message));
   nextHost.events.on("steer", message => {
     callbacks.push(message);
-    if (message.customType === "larva-subagent-result" && message.details.run_epoch === legacy.run_epoch) legacyDelivered.resolve();
-    if (message.customType === "larva-subagent-result" && message.details.run_epoch === cancellable.run_epoch) legacyCancelled.resolve();
+    if (message.customType === "larva-subagent-result" && message.details.run_epoch === retained.run_epoch) delivered.resolve();
+    if (message.customType === "larva-subagent-result" && message.details.run_epoch === cancellable.run_epoch) cancelled.resolve();
     if (message.customType === "larva-subagent-uplink") candidateReported.resolve();
   });
   const { task_id, run_epoch } = cancellable;
-  const cancellation = await runTool(nextHost, "_cancel", { task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }], reason: "Retire second legacy run" });
+  const cancellation = await runTool(nextHost, "_cancel", { task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }], reason: "Cancel original run after reload" });
   assert.equal(cancellation.details.results[0].outcome, "cancelled");
-  await legacyCancelled.promise;
+  await cancelled.promise;
   await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
-  const mixedWait = runTool(nextHost, "_wait", { task_ids: [legacy.task_id, concurrent.task_id], return_when: "any", timeout_ms: 5000 });
-  sse(response, "bob", "legacy done");
+  const mixedWait = runTool(nextHost, "_wait", { task_ids: [retained.task_id, concurrent.task_id], return_when: "any", timeout_ms: 5000 });
+  sse(response, "bob", "original done");
   const { details: mixed } = await mixedWait;
   assert.equal(mixed.ready, true);
-  assert.deepEqual(mixed.runs.map((row: RunSnapshot) => [row.run_epoch, row.status]), [[legacy.run_epoch, "success"], [concurrent.run_epoch, "running"]]);
-  await legacyDelivered.promise;
-  await assert.rejects(access(`${legacy.task_id}.lock`), { code: "ENOENT" });
-  assert.equal((await sendLegacy()).details.error.code, "LARVA_SESSION_NOT_ACTIVE");
-  assert.equal((await runTool(nextHost, "_status", { task_id: legacy.task_id })).details.runs[0].result_text, "legacy done");
+  assert.deepEqual(mixed.runs.map((row: RunSnapshot) => [row.run_epoch, row.status]), [[retained.run_epoch, "success"], [concurrent.run_epoch, "running"]]);
+  await delivered.promise;
+  await assert.rejects(access(`${retained.task_id}.lock`), { code: "ENOENT" });
+  const send = await runTool(nextHost, "_send", { task_id: retained.task_id, message: "Settled run" });
+  assert.equal(send.details.error.code, "LARVA_SESSION_NOT_ACTIVE");
+  assert.equal((await runTool(nextHost, "_status", { task_id: retained.task_id })).details.runs[0].result_text, "original done");
 
-  const { details: fresh } = await start(nextHost, "report after legacy drain");
+  const { details: fresh } = await start(nextHost, "report after reload");
   assert.equal(fresh.status, "accepted", JSON.stringify(fresh));
   await candidateReported.promise;
-  assert.ok(catalogs.get("report after legacy drain")?.includes("larva_parent"));
+  assert.ok(catalogs.get("report after reload")?.includes("larva_parent"));
   assert.equal(callbacks.find(message => message.customType === "larva-subagent-uplink").details.run_epoch, fresh.run_epoch);
   const finished = once(nextHost.events, "candidate-finished");
   nextHost.events.on("steer", message => {
@@ -1717,7 +1652,7 @@ test("unversioned Pi reload carries the legacy drain and candidate children thro
   assert.equal(retiring.status, "accepted");
   await nextHost.emit("session_shutdown", { reason: "new" });
   await assert.rejects(access(`${retiring.task_id}.lock`), { code: "ENOENT" });
-  for (const epoch of [legacy.run_epoch, concurrent.run_epoch]) assert.equal(callbacks.filter(message =>
+  for (const epoch of [retained.run_epoch, concurrent.run_epoch]) assert.equal(callbacks.filter(message =>
     message.customType === "larva-subagent-result" && message.details.run_epoch === epoch).length, 1);
   assert.ok(!callbacks.some(message => message.details.run_epoch === retiring.run_epoch));
   assert.deepEqual(retiredCallbacks, []);

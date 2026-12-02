@@ -1,6 +1,6 @@
 import { isLarvaError, LarvaError, toErrorEnvelope, type ErrorInfo } from "../core/errors.ts";
 import { isValidProfileName, resolveModelRoute } from "../core/model-map.ts";
-import { isRecord, isValidPersonaId } from "../core/predicates.ts";
+import { isPlainObject, isRecord, isThinkingLevel, isValidPersonaId } from "../core/predicates.ts";
 import type {
   LarvaConfig, ModelMapDoc, ModelMapEntry, PersonaLease, PersonaSpec, PersonaSwitchToolInput, SwitchMode, ThinkingLevel,
 } from "../core/types.ts";
@@ -87,7 +87,7 @@ function isSwitchMode(value: unknown): value is SwitchMode {
 }
 
 export function entryData(entry: unknown, customType: string): Record<string, unknown> | undefined {
-  if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isRecord(entry.data)) return entry.data;
+  if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isPlainObject(entry.data)) return entry.data;
 }
 
 function nativeModel(provider: unknown, modelId: unknown): ModelMapEntry | undefined {
@@ -195,11 +195,6 @@ function userRouteOverrides(branch: readonly unknown[], history: readonly unknow
   return target;
 }
 
-function isThinkingLevel(value: unknown): value is ThinkingLevel {
-  return value === "off" || value === "minimal" || value === "low" || value === "medium"
-    || value === "high" || value === "xhigh" || value === "max";
-}
-
 function sameModel(a: NativeRoute["model"], b: NativeRoute["model"]): boolean {
   return a?.provider === b?.provider && a?.model_id === b?.model_id;
 }
@@ -215,7 +210,7 @@ function assertNotCancelled(signal?: AbortSignal): void {
 /** One live context per Pi session and module epoch. */
 export class SessionContext {
   readonly #options: Omit<SessionOptions, "adapter">;
-  #adapter: SessionAdapter;
+  readonly #adapter: SessionAdapter;
   readonly #child: boolean;
   #lease = new PersonaLeaseState();
   #persona: PersonaSpec | null = null;
@@ -555,15 +550,6 @@ export class SessionContext {
         this.#report("reload-profile", { warning: this.#startupWarning });
       }
     });
-  }
-
-  /** Rebind for the legacy caller; only admitted config can restore autonomous switching. */
-  async reload(config: LarvaConfig | undefined, adapter = this.#adapter): Promise<void> {
-    await this.detach();
-    this.#adapter = adapter;
-    this.#admitReloadConfig(config);
-    this.#detached = false;
-    this.#report("reload", { persona_id: this.#persona?.id ?? null, switch_mode: this.switchMode });
   }
 
   composeSystemPrompt(base: string): string {

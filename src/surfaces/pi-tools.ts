@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { piActivityResult, inspectSubagentActivity } from "../activity/inspector.ts";
-import { normalizeLegacyLarvaError, toErrorEnvelope } from "../core/errors.ts";
+import { toErrorEnvelope } from "../core/errors.ts";
 import { isRecord } from "../core/predicates.ts";
 import type { ActivityQuery, ParentToolInput, PersonasToolInput, SubagentCancelToolInput, SubagentSendToolInput, SubagentStatusToolInput, SubagentToolInput, SubagentWaitToolInput } from "../core/types.ts";
 import { assertSoloCall, type PersonaSwitchContext } from "../runtime/persona-lease.ts";
@@ -93,7 +93,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       };
       const outcome = await session.larva_persona_switch(input, request);
       if (outcome.ok) return outcome;
-      const envelope = toErrorEnvelope(typeof session.exportReloadSnapshot === "function" ? outcome.error : normalizeLegacyLarvaError(outcome.error));
+      const envelope = toErrorEnvelope(outcome.error);
       const details = envelope.error.details;
       const confirmation = isRecord(details) ? details.denial : undefined;
       if ((confirmation === "deny" || confirmation === "dismissed" || confirmation === "timeout") && ctx.mode === "tui") {

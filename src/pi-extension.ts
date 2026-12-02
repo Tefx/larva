@@ -4,18 +4,18 @@ import { writeSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerSubagentMessageRenderers } from "./ui/pi-message-views.ts";
 import { loadLarvaConfig } from "./core/config.ts";
-import { LarvaError, normalizeLegacyLarvaError, toErrorEnvelope } from "./core/errors.ts";
+import { LarvaError, toErrorEnvelope } from "./core/errors.ts";
 import { redactCredentials } from "./core/redact.ts";
 import { modelMapProfilePath, resolveLarvaHome } from "./core/paths.ts";
-import { isRecord } from "./core/predicates.ts";
+import { clipCodePoints, isRecord } from "./core/predicates.ts";
 import { evaluateEffectiveCanSpawn } from "./core/spawn-policy.ts";
 import { composeToolPolicy, evaluateToolInvocation } from "./core/tool-policy.ts";
 import type { EffectiveCanSpawn, PersonaSpec } from "./core/types.ts";
 import { entryData, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
 import type { FrameBridge } from "./runtime/settlement-barrier.ts";
-import { SubagentSupervisor, type LegacySupervisor, type NativeBinding } from "./runtime/supervisor.ts";
+import { SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
 import { canonicalPath } from "./store/session-index.ts";
-import { LARVA_RESOLVE_SYSTEM_PROMPT_EVENT, projectTranscript, replyToSystemPrompt, stripPersonaPrompt } from "./runtime/system-prompt.ts";
+import { LARVA_RESOLVE_SYSTEM_PROMPT_EVENT, projectTranscript, replyToSystemPrompt } from "./runtime/system-prompt.ts";
 import { loadDiskModelMap } from "./store/model-map.ts";
 import { PersonaStore } from "./store/persona-store.ts";
 import { readTextIfPresent } from "./store/bounded-read.ts";
@@ -30,10 +30,7 @@ const HANDOVER_TIMEOUT_MS = 30_000;
 const TOOL_BASELINE = "larva-tool-baseline";
 const LEGACY_TOOL_BASELINE = "larva-tool-declarations";
 type FleetBinding = { key: string; home: string; initialTools: string[]; baseline: string[]; visible: string[] };
-type ReloadRecord = FleetBinding & (
-  | { schema_version: 1; snapshot: SessionReloadSnapshot; supervisor: SubagentSupervisor }
-  | { schema_version?: undefined; session: SessionContext; supervisor: SubagentSupervisor | LegacySupervisor }
-);
+type ReloadRecord = FleetBinding & { schema_version: 1; snapshot: SessionReloadSnapshot; supervisor: SubagentSupervisor };
 type SubagentMessage = Parameters<NativeBinding["steer"]>[0];
 type ProfileTransition = {
   session: SessionContext;
@@ -93,19 +90,7 @@ function nativeRouteFlags() {
 
 function startupErrorLine(error: unknown): string {
   const { error: { code, message } } = toErrorEnvelope(error);
-  const encode = (message: string) => `${JSON.stringify({ ok: false, error: { code, message } })}\n`;
-  const redacted = redactCredentials(message);
-  const line = encode(redacted);
-  if (Buffer.byteLength(line) <= 4096) return line;
-  // JSON escapes can expand even ASCII input; bound the encoded line, not the raw message.
-  const points = Array.from(redacted.slice(0, 4096));
-  let low = 0, high = points.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (Buffer.byteLength(encode(points.slice(0, mid).join("") + "…")) <= 4096) low = mid;
-    else high = mid - 1;
-  }
-  return encode(points.slice(0, low).join("") + "…");
+  return `${JSON.stringify({ ok: false, error: { code, message: clipCodePoints(redactCredentials(message), 512) } })}\n`;
 }
 
 function frameBridge(): FrameBridge {
@@ -115,87 +100,6 @@ function frameBridge(): FrameBridge {
     throw new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", "The Larva child RPC frame bridge is unavailable.");
   }
   return bridge as FrameBridge;
-}
-
-/** Rewrite existing instruction slots only. Incremental provider frames can omit them. */
-function projectProviderPrompt(payload: unknown, compose: (text: string) => string): unknown {
-  if (!isRecord(payload)) return;
-  type Transform = (text: string) => string;
-  type Patch = Record<string, unknown> | null | undefined;
-  const patchText = (record: Record<string, unknown>, key: string, transform: Transform): Patch => {
-    const text = record[key];
-    if (typeof text !== "string") return;
-    const updated = transform(text);
-    return updated === text ? null : { [key]: updated };
-  };
-  const patchList = (record: Record<string, unknown>, key: string, transform: Transform,
-    update: (item: Record<string, unknown>, transform: Transform) => Patch): Patch => {
-    const items = record[key];
-    if (!Array.isArray(items)) return;
-    let handled = false;
-    let next: unknown[] | undefined;
-    for (const [index, item] of items.entries()) {
-      if (!isRecord(item)) continue;
-      const patch = update(item, handled ? stripPersonaPrompt : transform);
-      if (patch === undefined) continue;
-      handled = true;
-      if (patch) (next ??= items.slice())[index] = { ...item, ...patch };
-    }
-    // A fixed-point slot still claims the prompt; do not compose into a fallback.
-    return next ? { [key]: next } : handled ? null : undefined;
-  };
-  const patchPart = (part: Record<string, unknown>, transform: Transform) => patchText(part, "text", transform);
-  const patchMessage = (message: Record<string, unknown>, transform: Transform) => {
-    if (message.role !== "system" && message.role !== "developer") return;
-    return typeof message.content === "string" ? patchText(message, "content", transform)
-      : patchList(message, "content", transform, patchPart);
-  };
-  const context = isRecord(payload.context) ? payload.context : undefined;
-  const config = isRecord(payload.config) ? payload.config : undefined;
-  // A provider envelope can carry both a dedicated prompt and a message list.
-  // Once the preferred slot is claimed, other instruction fields are strip-only.
-  let transform = compose;
-  const claim = (patch: Patch): Patch => {
-    if (patch !== undefined) transform = stripPersonaPrompt;
-    return patch;
-  };
-  const flatPrompt = claim(patchText(payload, "systemPrompt", transform));
-  const contextPrompt = claim(context && patchText(context, "systemPrompt", transform));
-  const contextMessages = claim(context && patchList(context, "messages", transform, patchMessage));
-  const configPrompt = claim(config && patchText(config, "systemInstruction", transform));
-  const systemInstruction = claim(patchText(payload, "systemInstruction", transform));
-  const system = claim(typeof payload.system === "string" ? patchText(payload, "system", transform)
-    : patchList(payload, "system", transform, (part, project) =>
-      part.text === "You are Claude Code, Anthropic's official CLI for Claude." ? undefined : patchPart(part, project)));
-  const input = claim(patchList(payload, "input", transform, patchMessage));
-  const instructions = claim(patchText(payload, "instructions", transform));
-  const messages = patchList(payload, "messages", transform, patchMessage);
-  if (flatPrompt || contextPrompt || contextMessages || configPrompt || systemInstruction || system || input || instructions || messages) {
-    return { ...payload, ...flatPrompt, ...systemInstruction, ...system, ...input, ...instructions, ...messages,
-      ...((contextPrompt || contextMessages) && { context: { ...context, ...contextPrompt, ...contextMessages } }),
-      ...(configPrompt && { config: { ...config, ...configPrompt } }) };
-  }
-}
-
-/** Admission only: Pi owns every declaration's serialized representation. */
-function hasDisallowedDeclaration(payload: unknown, denies: (name: string) => boolean): boolean {
-  if (!isRecord(payload)) return false;
-  const field = (value: unknown, key: string) => isRecord(value) ? value[key] : undefined;
-  const some = (value: unknown, predicate: (entry: Record<string, unknown>) => boolean): boolean =>
-    Array.isArray(value) && value.some(entry => isRecord(entry) && predicate(entry));
-  const catalog = (value: unknown): boolean => some(value, tool => {
-    const name = field(tool.function, "name") ?? field(tool.custom, "name") ?? field(tool.toolSpec, "name") ?? tool.name;
-    return (typeof name === "string" && denies(name)) || catalog(tool.functionDeclarations);
-  });
-  const messages = (value: unknown) => some(value, message => message.role === "system" &&
-    (catalog(message.tools) || catalog(message.toolsAdded) || some(message.content, block => {
-      const tool = block.type === "tool_addition" ? block.tool : block;
-      const name = field(field(tool, "definition"), "name");
-      return field(tool, "type") === "tool_definition" && typeof name === "string" && denies(name);
-    })));
-  return catalog(payload.tools) || catalog(field(payload.config, "tools")) || catalog(field(payload.toolConfig, "tools")) ||
-    catalog(field(payload.context, "tools")) || messages(field(payload.context, "messages")) || messages(payload.messages) ||
-    some(payload.input, item => (item.type === "additional_tools" || item.type === "tool_search_output") && catalog(item.tools));
 }
 
 export function formatSubagentMessage({ customType, details }: SubagentMessage): string {
@@ -241,7 +145,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   let dispose: (() => void) | undefined;
   let selectingRoute = false;
   let uncertainModelEntry: string | undefined;
-  let projection: { managed: string; tools: Set<string>; narrowedAfterSnapshot: boolean } | undefined;
+  let projection: { managed: string; tools: Set<string> } | undefined;
   const lastModelEntry = (ctx: ExtensionContext) => ctx.sessionManager.getBranch().findLast(entry => entry.type === "model_change");
   const reconcileRecordedModel = async (state: NonNullable<typeof live>, ctx: ExtensionContext) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -256,17 +160,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const state = live;
     if (!state) { replyToSystemPrompt(request); return; }
     const visible = new Set(composeToolPolicy(pi.getActiveTools(), policy(state)));
-    const allows = (name: string) => visible.has(name);
-    const { session } = state;
-    if (typeof session.exportReloadSnapshot === "function") session.resolveSystemPrompt(request, allows);
-    else {
-      // The opaque legacy session remains the authority on transition/readiness.
-      session.resolveSystemPrompt({ scope: "main", systemPrompt: "", reply(result: { status: string }) {
-        const compose = (base: string) => session.composeSystemPrompt(base);
-        replyToSystemPrompt(request, result.status === "ok" ? compose : undefined,
-          context => projectTranscript(context, compose(""), allows));
-      } });
-    }
+    state.session.resolveSystemPrompt(request, name => visible.has(name));
   });
   let unsubscribePrompt: (() => void) | undefined = subscribePrompt();
   const autocompleteUIs = new WeakSet<object>();
@@ -426,7 +320,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       await retireLegacyFleet(ctx, false);
       const key = `${ctx.sessionManager.getSessionId()}\0${ctx.sessionManager.getSessionFile() ?? ""}`;
       const home = await canonicalPath(resolveLarvaHome(env));
-      const saved = reason === "reload" && key === retained?.key && home === retained.home ? retained : undefined;
+      const saved = reason === "reload" && retained?.schema_version === 1 && key === retained.key && home === retained.home ? retained : undefined;
       if (unclaimed && !saved) {
         const supervisor = unclaimed;
         unclaimed = undefined;
@@ -434,7 +328,6 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       }
       const baseline = pi.getActiveTools();
       const personas = new PersonaStore(home);
-      let opaque = false;
       const adapter: SessionAdapter = {
         readRoute() { return { model: ctx.model ? { provider: ctx.model.provider, model_id: ctx.model.id } : null,
           thinking: pi.getThinkingLevel(), reasoning: ctx.model?.reasoning }; },
@@ -454,20 +347,16 @@ export default function larvaExtension(pi: ExtensionAPI): void {
             if (data.status === "inspect") return;
             // SessionContext reports inside its parent route commit. Install the
             // launch fence now, not after the slash handler's await resumes.
-            if (profileTransition?.session === session && data.status === "switched" && typeof data.profile === "string") {
+            if (profileTransition?.session === session && data.status === "switched") {
               const committed = session.committedModelMap;
               const { supervisor, fleet } = profileTransition;
-              profileTransition.fence = committed ? supervisor.commitProfile(committed.name, fleet, committed.map)
-                : supervisor.commitProfile(data.profile, fleet); // Opaque pre-snapshot context.
+              if (committed) profileTransition.fence = supervisor.commitProfile(committed.name, fleet, committed.map);
             }
           }
           if (live?.session === session) {
             badge(ctx, session);
             if (action !== "startup") syncTools();
           }
-          // For opaque callers the command boundary reports the thrown error, not an
-          // older module's possibly lossy conversion of a foreign LarvaError.
-          if (opaque && (action === "larva-persona" || action === "larva-mode") && isRecord(data) && data.ok === false) return;
           if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         },
       };
@@ -480,32 +369,17 @@ export default function larvaExtension(pi: ExtensionAPI): void {
         env: { LARVA_PI_LAUNCHED: env.LARVA_PI_LAUNCHED, LARVA_PI_INITIAL_PERSONA_ID: env.LARVA_PI_INITIAL_PERSONA_ID,
           LARVA_PI_MODEL_MAP_PROFILE: env.LARVA_PI_MODEL_MAP_PROFILE },
         loadProfile: (profile: string) => loadDiskModelMap(home, modelMapProfilePath(home, profile)) };
-      const legacy = saved?.schema_version === undefined ? saved : undefined;
-      const snapshot = saved?.schema_version === 1 ? saved.snapshot
-        : typeof legacy?.session.exportReloadSnapshot === "function" ? await legacy.session.exportReloadSnapshot() : undefined;
-      opaque = !!legacy && !snapshot;
-      const session = snapshot ? SessionContext.fromReloadSnapshot(snapshot, sessionOptions, config)
-        : legacy?.session ?? new SessionContext({ ...sessionOptions, flags: { persona, mode, native: reason === "startup" ? nativeRouteFlags() : undefined } });
+      const session = saved ? SessionContext.fromReloadSnapshot(saved.snapshot, sessionOptions, config)
+        : new SessionContext({ ...sessionOptions, flags: { persona, mode, native: reason === "startup" ? nativeRouteFlags() : undefined } });
       const branch = ctx.sessionManager.getBranch();
-      if (snapshot) {
+      if (saved) {
         await session.refreshReloadAuthority(config);
         reportPiOutcome(ctx, "reload", { persona_id: session.activePersona?.id ?? null, switch_mode: session.switchMode });
-      } else if (legacy) {
-        try { await session.reload(config, adapter); }
-        catch (error) { throw normalizeLegacyLarvaError(error); }
       } else if (config) await session.initialize(config, branch);
       if (session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
       const childBridge = child ? frameBridge() : undefined;
       const supervisor = new SubagentSupervisor({ home, env, personas });
-      if (saved?.schema_version === 1) supervisor.adoptReloadSource(saved.supervisor);
-      else if (legacy) {
-        if ("adoptReloadSource" in legacy.supervisor) supervisor.adoptReloadSource(legacy.supervisor);
-        else {
-          const { profile } = await session.modelMap();
-          await supervisor.commitProfile(profile, []);
-          supervisor.drainReloadSource(legacy.supervisor);
-        }
-      }
+      if (saved) supervisor.adoptReloadSource(saved.supervisor);
       // Launched children inherit the supervisor's capsule profile, not the map
       // that SessionContext may have read from disk during the child's startup.
       const committed = child ? undefined : session.committedModelMap;
@@ -576,9 +450,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     try {
       if (!reload) { await session.detach(); return; }
       const fleet = { key, home, supervisor, initialTools, baseline, visible };
-      const record: ReloadRecord = typeof session.exportReloadSnapshot === "function"
-        ? { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() }
-        : { ...fleet, session: await session.detach().then(() => session) };
+      const record: ReloadRecord = { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() };
       const expiry = setTimeout(() => {
         if (host[handoverKey]?.expiry !== expiry) return;
         delete host[handoverKey];
@@ -629,7 +501,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   pi.on("message_start", async ({ message }) => {
     // Queued steering and follow-up user messages bypass before_agent_start.
     const state = live;
-    if (state && message.role === "user" && typeof state.session.continueTurn === "function") {
+    if (state && message.role === "user") {
       await state.session.beginUserTurn();
     }
   });
@@ -642,34 +514,25 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const managed = state.session.composeSystemPrompt("");
       const visible = new Set(state.visible);
       const messages = projectTranscript(event, managed, name => visible.has(name));
-      projection = { managed, tools, narrowedAfterSnapshot: false };
+      projection = { managed, tools };
       return messages && { messages };
     } catch { ctx.abort(); }
   });
-  pi.on("before_provider_request", async ({ payload }, ctx) => {
-    const state = live;
-    if (!state) { ctx.abort(); return; }
+  pi.on("before_provider_request", async (_event, ctx) => {
+    const state = live, prior = projection;
+    if (!state || !prior) { ctx.abort(); return; }
     try {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
-      const compose = (text: string) => state.session.composeSystemPrompt(text);
-      const registered = new Set(pi.getAllTools().map(tool => tool.name));
-      if (state.session.routeUncertain || (projection && projection.managed !== compose("")) ||
-          hasDisallowedDeclaration(payload, name => !allowed.has(name) &&
-            (registered.has(name) || evaluateToolInvocation(name, [name], rules).action === "deny"))) {
-        if (projection) projection.narrowedAfterSnapshot = true;
-        ctx.abort();
-        return;
-      }
-      // Pi owns projected requests, including mid-conversation instruction deltas.
-      // A host can force an empty flat instruction slot; it still needs the active persona.
-      if (projection && !(isRecord(payload) && payload.systemPrompt === "")) return;
-      return projectProviderPrompt(payload, compose);
-    } catch { ctx.abort(); }
+      if (state === live && prior === projection && !state.session.routeUncertain &&
+          prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every(name => allowed.has(name))) return;
+    } catch { /* Unverified authority must not reach the provider. */ }
+    if (projection === prior) projection = undefined;
+    ctx.abort();
   });
   pi.on("cache_warming_decision", async () => {
     const state = live;
-    if (!state || !projection || projection.narrowedAfterSnapshot || state.session.routeUncertain) return { action: "stop" };
+    if (!state || !projection || state.session.routeUncertain) return { action: "stop" };
     const prior = projection;
     try {
       const tools = allowedTools(state, await refreshTools(state));
@@ -687,12 +550,12 @@ export default function larvaExtension(pi: ExtensionAPI): void {
         && !result.isError && isRecord(result.details) && result.details.terminate === true)) return;
     // Pi owns the immediate continuation; queuing a user message here would
     // add another turn and reset the borrow chain in before_agent_start.
-    const result = typeof state.session.continueTurn === "function" ? await state.session.continueTurn() : await state.session.settleTurn();
+    const result = await state.session.continueTurn();
     if (result.status === "continue") return { continue: true };
   });
   pi.on("agent_before_settle", async event => {
     const state = live;
-    if (!state || event.outcome !== "completed" || typeof state.session.continueTurn !== "function") return;
+    if (!state || event.outcome !== "completed") return;
     const result = await state.session.continueTurn();
     if (result.status === "continue") return { continue: true };
   });
