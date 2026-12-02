@@ -162143,7 +162143,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.fix_gate_schema_slices_and_fleet_map
     name: Fix persona_id schema maxLength, artifact slice source_version, and starting-fleet
       profile snapshot
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162217,6 +162217,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T08:10:28.305415Z'
+    done_at: '2026-12-02T08:21:28.267593+00:00'
+    evidence: 'Closed `PERSONA_ID_SCHEMA_DRIFT` (`contracts/persona_spec.schema.json`
+      `maxLength: 128` + `tests/unit/foundation-schema.test.ts`), `RUN_TEXT_SLICE_VERSION_SEAM`
+      producer (`src/runtime/supervisor.ts` artifact/inline `source_version` + `tests/unit/supervisor.test.ts`),
+      and `STARTING_FLEET_PROFILE_SNAPSHOT_LOST` (`src/pi-extension.ts` + `src/runtime/session-context.ts`
+      passing shared `PersonaStore` and committed `ModelMapDoc` snapshot + `tests/integration/pi-extension-surface.test.ts`).
+      Fast-forwarded onto `v0.9` at `eb192496`. Verified `node scripts/build.mjs --dist-only
+      && npm run typecheck && node --test tests/unit/foundation-schema.test.ts tests/unit/supervisor.test.ts
+      tests/integration/pi-extension-surface.test.ts` (90 passed, 0 failed, 0 skipped).'
   - id: larva_0_9_pre_cutover_closure.fix_gate_tui_slice_and_chromium_e2e
     name: Fix TUI disk-prompt source_version pagination, Chromium workbench E2E timeout,
       and rebuild bundles
