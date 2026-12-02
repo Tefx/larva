@@ -674,11 +674,12 @@ test("MCP stale epochs cannot cancel replacements; a live deep descendant retain
   const midRoot = join(capsules, `child-${child_pid}-aa`), leafRoot = join(capsules, `child-${midPid}-bb`);
   for (const root of [midRoot, leafRoot]) await mkdir(join(root, "descendants"), { recursive: true, mode: 0o700 });
   await writeFile(join(midRoot, "owner.json"), JSON.stringify({ owner_pid: child_pid, child_pid: midPid, state: "running" }));
-  await writeFile(join(leafRoot, "owner.json"), JSON.stringify({ owner_pid: midPid, state: "spawning" }));
   // A live PID alone is not a verified identity and cannot authorize signaling.
   const leafIdentity = await captureProcessIdentity(leafPid);
   assert.ok(leafIdentity, "The fixture must record the live leaf's start token");
-  await writeFile(join(leafRoot, "child_self.json"), JSON.stringify(leafIdentity));
+  await writeFile(join(leafRoot, "owner.json"), JSON.stringify({
+    owner_pid: midPid, state: "running", child_pid: leafIdentity.pid, child_start_token: leafIdentity.start_token,
+  }));
   const evidence = join(capsule_root, "descendants", `child-${child_pid}-aa.json`);
   await writeFile(evidence, JSON.stringify({ pid: midPid, capsule_root: midRoot }));
   await writeFile(join(midRoot, "descendants", `child-${midPid}-bb.json`), JSON.stringify({ capsule_root: leafRoot }));

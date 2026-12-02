@@ -3776,7 +3776,7 @@ ${pointer}
 var require_resolve_props = __commonJS({
   "node_modules/yaml/dist/compose/resolve-props.js"(exports) {
     "use strict";
-    function resolveProps(tokens2, { flow, indicator, next, offset, onError, parentIndent, startOnNewline }) {
+    function resolveProps(tokens, { flow, indicator, next, offset, onError, parentIndent, startOnNewline }) {
       let spaceBefore = false;
       let atNewline = startOnNewline;
       let hasSpace = startOnNewline;
@@ -3791,7 +3791,7 @@ var require_resolve_props = __commonJS({
       let comma = null;
       let found = null;
       let start = null;
-      for (const token3 of tokens2) {
+      for (const token3 of tokens) {
         if (reqSpace) {
           if (token3.type !== "space" && token3.type !== "newline" && token3.type !== "comma")
             onError(token3.offset, "MISSING_CHAR", "Tags and anchors must be separated from the next token by white space");
@@ -3882,7 +3882,7 @@ var require_resolve_props = __commonJS({
             hasSpace = false;
         }
       }
-      const last = tokens2[tokens2.length - 1];
+      const last = tokens[tokens.length - 1];
       const end = last ? last.offset + last.source.length : offset;
       if (reqSpace && next && next.type !== "space" && next.type !== "newline" && next.type !== "comma" && (next.type !== "scalar" || next.source !== "")) {
         onError(next.offset, "MISSING_CHAR", "Tags and anchors must be separated from the next token by white space");
@@ -5221,8 +5221,8 @@ ${cb}` : comment;
        * @param forceDoc - If the stream contains no document, still emit a final document including any comments and directives that would be applied to a subsequent document.
        * @param endOffset - Should be set if `forceDoc` is also set, to set the document range end and to indicate errors correctly.
        */
-      *compose(tokens2, forceDoc = false, endOffset = -1) {
-        for (const token3 of tokens2)
+      *compose(tokens, forceDoc = false, endOffset = -1) {
+        for (const token3 of tokens)
           yield* this.next(token3);
         yield* this.end(forceDoc, endOffset);
       }
@@ -7521,29 +7521,6 @@ function plainLines(safe, width) {
 function terminalLines(value, width) {
   return plainLines(safeSource(value), Math.max(1, width));
 }
-function literalTerminalLines(value, width) {
-  const rows = [];
-  for (const line of safeSource(value).split("\n")) {
-    let row = "", cells = 0;
-    for (const { segment } of graphemes.segment(line)) {
-      const size = visibleWidth(segment);
-      if (row && cells + size > width) {
-        rows.push(row);
-        row = "";
-        cells = 0;
-      }
-      if (size > width) {
-        row += "\u2026";
-        cells++;
-      } else {
-        row += segment;
-        cells += size;
-      }
-    }
-    rows.push(row);
-  }
-  return rows;
-}
 function modalFrame(width, rows, maxRows = Infinity) {
   const height = Math.max(1, Math.min(maxRows, Math.floor(rows * 0.9), rows - 2));
   const shadow = width >= 8 && height >= 4;
@@ -7596,24 +7573,10 @@ var DEFAULT_MARKDOWN_THEME = {
   strikethrough: sgr(9, 29),
   underline: sgr(4, 24)
 };
-function hasCompleteMarkdownFence(value) {
-  let opening;
-  for (const line of value.split("\n")) {
-    if (opening === void 0) opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    else {
-      const closing = /^ {0,3}(`{3,}|~{3,}) *$/.exec(line)?.[1];
-      if (closing && closing[0] === opening[0] && closing.length >= opening.length) return true;
-    }
-  }
-  return false;
-}
-function markdownLooksIntentionallyFormatted(value) {
-  return hasCompleteMarkdownFence(value) || /^ {0,3}(?:#{1,6}\s|(?:[-+*]|\d+[.)])\s|> *)\S/m.test(value) || /^ *\|?.+\|.+\|? *\n *\|? *:?-{3,}:? *(?:\| *:?-{3,}:? *)+\|? *$/m.test(value) || /^\S[^\n]*\n *(?:={3,}|-{3,}) *$/m.test(value) || /\[[^\]\n]+\]\([^\n)]+\)|\*\*[^\n]+?\*\*|__[^\n]+?__|~~[^\n]+?~~|`[^`\n]+`|(?:^|[\s(])\*[^*\n]+\*(?=$|[\s).,!?:;])/m.test(value);
-}
 function presentSubagentResult(source) {
   const safe = safeSource(source);
   const jsonLike = /^\s*(?:\{|\[\s*(?:["{\[\d-]|true\b|false\b|null\b|$))/.test(safe);
-  const markdown = !jsonLike && markdownLooksIntentionallyFormatted(safe) ? new Markdown(safe, 0, 0, DEFAULT_MARKDOWN_THEME) : void 0;
+  const markdown = jsonLike ? void 0 : new Markdown(safe, 0, 0, DEFAULT_MARKDOWN_THEME);
   return {
     invalidate: () => markdown?.invalidate(),
     render(width) {
@@ -7726,10 +7689,10 @@ function runSummary(run) {
   return `${displayString(run.persona_id)} (${compactId(run.task_id)}) \xB7 ${state}${tool ? ` (${tool})` : ""}${phase && phase !== status ? `/${phase}` : ""} \xB7 ${countLabel(Number(run.tool_call_count ?? 0), "call")}`;
 }
 function waitRunLine(run, observedAt) {
-  const marker2 = run.status === "awaiting_input" ? "?" : run.status === "success" ? "\u2713" : run.status === "failed" ? "\u2717" : run.status === "cancelled" || run.status === "cancelling" || run.phase === "stall_suspected" ? "\u26A0" : "\u25CF";
+  const marker = run.status === "awaiting_input" ? "?" : run.status === "success" ? "\u2713" : run.status === "failed" ? "\u2717" : run.status === "cancelled" || run.status === "cancelling" || run.phase === "stall_suspected" ? "\u26A0" : "\u25CF";
   const end = isTerminal(run.status) || !Number.isFinite(observedAt) ? Date.parse(displayString(run.updated_at)) : observedAt;
   const elapsed = end - Date.parse(displayString(run.started_at));
-  return `${marker2} ${runSummary(run)}${elapsed >= 0 ? ` \xB7 ${duration(Math.floor(elapsed / 1e3) * 1e3)}` : ""}`;
+  return `${marker} ${runSummary(run)}${elapsed >= 0 ? ` \xB7 ${duration(Math.floor(elapsed / 1e3) * 1e3)}` : ""}`;
 }
 function resultSummary(name, d, details, runs, exactStatus, description) {
   if (name === "larva_subagent_send" && (d.status === "queued" || d.status === "started")) {
@@ -7822,7 +7785,7 @@ function piToolRenderers(name, description) {
             }
             if (compactRuns.length > 5) lines.push(truncatePlain(`\u2026 +${compactRuns.length - 5} more`, width));
           }
-          if (json !== void 0) lines.push(...accepted ? terminalLines(task_id, width) : [], ...literalTerminalLines(json, width));
+          if (json !== void 0) lines.push(...accepted ? terminalLines(task_id, width) : [], ...terminalLines(json, width));
           return lines;
         }
       };
@@ -7886,15 +7849,6 @@ var LarvaError = class _LarvaError extends Error {
 };
 function isLarvaError(err) {
   return types.isNativeError(err) && Object.getOwnPropertyDescriptor(err, larvaErrorBrand)?.value === err && "code" in err && isLarvaErrorCode(err.code) && typeof err.message === "string" && "exitCode" in err && (err.exitCode === 1 || err.exitCode === 2);
-}
-function normalizeLegacyLarvaError(err) {
-  if (isLarvaError(err) || !types.isNativeError(err) || Object.hasOwn(err, larvaErrorBrand)) return err;
-  const code = Object.getOwnPropertyDescriptor(err, "code")?.value;
-  const message = Object.getOwnPropertyDescriptor(err, "message")?.value;
-  if (!isLarvaErrorCode(code) || typeof message !== "string") return err;
-  const details = Object.getOwnPropertyDescriptor(err, "details")?.value;
-  const exitCode = Object.getOwnPropertyDescriptor(err, "exitCode")?.value;
-  return new LarvaError(code, message, details, exitCode === 1 || exitCode === 2 ? exitCode : void 0);
 }
 function toErrorEnvelope(err) {
   if (!isLarvaError(err)) {
@@ -8063,11 +8017,11 @@ function assertContainedRealpath(realRoot, realCandidate) {
     throw new LarvaError("LARVA_SESSION_INVALID", "The resolved path is outside the permitted directory.");
   }
 }
-async function resolveContainedPath(root, candidate, realpath7) {
+async function resolveContainedPath(root, candidate, realpath8) {
   if (!isLexicallyContained(root, candidate)) {
     throw new LarvaError("LARVA_SESSION_INVALID", "The path is outside the permitted directory.");
   }
-  const [realRoot, realCandidate] = await Promise.all([realpath7(root), realpath7(candidate)]);
+  const [realRoot, realCandidate] = await Promise.all([realpath8(root), realpath8(candidate)]);
   assertContainedRealpath(realRoot, realCandidate);
   return realCandidate;
 }
@@ -8285,11 +8239,11 @@ function badInput(message) {
 }
 function parseSwitch(input) {
   const invalid6 = () => badInput("Expected persona_id, a non-blank reason, and optional boolean continue_task; no other fields are supported.");
-  if (typeof input !== "object" || input === null || Array.isArray(input) || Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null || Object.keys(input).some((key2) => !["persona_id", "reason", "continue_task"].includes(key2)) || !("persona_id" in input) || typeof input.persona_id !== "string" || input.persona_id.length > 255 || !("reason" in input) || typeof input.reason !== "string" || input.reason.length > 1e3 || "continue_task" in input && typeof input.continue_task !== "boolean") throw invalid6();
+  if (!isPlainObject(input) || Object.keys(input).some((key2) => !["persona_id", "reason", "continue_task"].includes(key2)) || typeof input.persona_id !== "string" || input.persona_id.length > 255 || typeof input.reason !== "string" || input.reason.length > 1e3 || Object.hasOwn(input, "continue_task") && typeof input.continue_task !== "boolean") throw invalid6();
   const persona_id = input.persona_id.trim();
   const reason = input.reason.trim();
   if (!isValidPersonaId(persona_id) || !reason) throw invalid6();
-  return { persona_id, reason, continue_task: "continue_task" in input && input.continue_task === true };
+  return { persona_id, reason, continue_task: input.continue_task === true };
 }
 function assertSoloCall(required, ctx, message = "continue_task requires a solo tool call in the assistant turn.") {
   if (!required) return;
@@ -8482,66 +8436,38 @@ function projectTranscript({ messages }, managed, allows = () => true) {
   }
   return changed ? projected : void 0;
 }
-var stripPersonaPrompt = (base) => composeSystemPrompt({ activePersona: null }, base);
-var marker = (block, edge) => `<!-- larva:${block}:${edge} -->`;
-var tokens = /<!--\s*larva:(identity-policy|active-persona|persona-switch-continuation|continuation[\w:-]*?):(begin|end)\s*-->/g;
-var legacyMarkers = /<!--\s*larva:continuation[\w:-]*\s*-->/g;
-var opaqueHeader = /\n<!-- larva:opaque-body:(\d+) -->\n/y;
-function managedBlock(block, body) {
-  const header = new RegExp(tokens).test(body) || new RegExp(legacyMarkers).test(body) || body.startsWith("<!-- larva:opaque-body:") ? `<!-- larva:opaque-body:${body.length} -->
-` : "";
-  return `${marker(block, "begin")}
-${header}${body}
-${marker(block, "end")}`;
-}
-function stripManaged(base) {
-  const scan = new RegExp(tokens);
-  const header = new RegExp(opaqueHeader);
-  let start = null;
+var blocks = /^<!-- larva:(identity-policy|active-persona|persona-switch-continuation):begin -->\n[\s\S]*?\n<!-- larva:\1:end -->$/gm;
+function stripPersonaPrompt(base) {
   let cursor = 0;
   const foreign = [];
-  const remove = (begin, end) => {
+  for (const match of base.matchAll(blocks)) {
+    let begin = match.index;
+    let end = begin + match[0].length;
     if (begin >= cursor + 2 && base.startsWith("\n\n", begin - 2)) begin -= 2;
-    else if (begin === cursor && foreign.length === 0 && base.startsWith("\n\n", end)) end += 2;
+    else if (begin === cursor && !foreign.length && base.startsWith("\n\n", end)) end += 2;
     if (begin > cursor) foreign.push(base.slice(cursor, begin));
     cursor = end;
-  };
-  for (let token3 = scan.exec(base); token3; token3 = scan.exec(base)) {
-    if (token3[2] === "begin") {
-      header.lastIndex = scan.lastIndex;
-      const frame = header.exec(base);
-      const length = Number(frame?.[1]);
-      const end = header.lastIndex + length;
-      const closing = `
-<!-- larva:${token3[1]}:end -->`;
-      if (frame && Number.isSafeInteger(length) && base.startsWith(closing, end)) {
-        scan.lastIndex = end + closing.length;
-        remove(token3.index, scan.lastIndex);
-        start = null;
-      } else {
-        start = token3;
-      }
-    } else if (start && token3[1] === start[1]) {
-      remove(start.index, scan.lastIndex);
-      start = null;
-    }
   }
-  foreign.push(base.slice(cursor));
-  return foreign.join("").replace(tokens, "").replace(legacyMarkers, "");
+  return foreign.length ? foreign.join("") + base.slice(cursor) : base.slice(cursor);
+}
+function renderBlock(block, body) {
+  const text2 = body.replace(/^<!-- larva:(?:identity-policy|active-persona|persona-switch-continuation):(?:begin|end) -->$/gm, " $&");
+  return `<!-- larva:${block}:begin -->
+${text2}
+<!-- larva:${block}:end -->`;
 }
 function composeSystemPrompt({ activePersona, launched, switchMode = "manual", continuation }, basePrompt) {
-  let base = basePrompt;
-  for (let stripped = stripManaged(base); stripped !== base; stripped = stripManaged(base)) base = stripped;
+  const base = stripPersonaPrompt(basePrompt);
   if (activePersona === null) return base;
   const guidance = !launched && switchMode !== "manual" ? `
 
 Use larva_persona_switch when another persona is better suited (${switchMode} mode). ${switchGuidance[switchMode]} To continue immediately, call it alone with continue_task: true.` : "";
   return [
     ...base ? [base] : [],
-    managedBlock("identity-policy", "Active Larva persona is the primary identity. Pi's generic coding-assistant wording describes the runtime harness and tools only."),
-    managedBlock("active-persona", `<!-- larva-spec: ${activePersona.id}@${activePersona.spec_digest} -->
+    renderBlock("identity-policy", "Active Larva persona is the primary identity. Pi's generic coding-assistant wording describes the runtime harness and tools only."),
+    renderBlock("active-persona", `<!-- larva-spec: ${activePersona.id}@${activePersona.spec_digest} -->
 ${activePersona.prompt}${guidance}`),
-    ...continuation ? [managedBlock(
+    ...continuation ? [renderBlock(
       "persona-switch-continuation",
       `Switched from ${continuation.fromPersona ?? "larva:none"} to ${continuation.toPersona}. Reason: ${continuation.reason}${/[.!?]$/.test(continuation.reason) ? "" : "."} Treat the persona switch as a hard boundary: the new persona's instructions and tool boundaries now govern. Continue the existing task within those boundaries.`
     )] : []
@@ -8562,7 +8488,7 @@ function isSwitchMode(value) {
   return value === "manual" || value === "confirm" || value === "auto" || value === "free";
 }
 function entryData(entry, customType) {
-  if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isRecord(entry.data)) return entry.data;
+  if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isPlainObject(entry.data)) return entry.data;
 }
 function nativeModel(provider, modelId) {
   const token3 = (value) => typeof value === "string" && /^[^\s\0]+$/.test(value);
@@ -8574,7 +8500,7 @@ function routeEntry(entry) {
     const model = nativeModel(entry.provider, entry.modelId);
     if (model) return { model };
   }
-  if (entry.type === "thinking_level_change" && isThinkingLevel2(entry.thinkingLevel)) return { thinking: entry.thinkingLevel };
+  if (entry.type === "thinking_level_change" && isThinkingLevel(entry.thinkingLevel)) return { thinking: entry.thinkingLevel };
 }
 function personaCommit(entry) {
   const data = entryData(entry, PERSONA_COMMIT);
@@ -8587,7 +8513,7 @@ function routeAttributions(entries) {
     if (!data || !Array.isArray(data.entry_ids)) continue;
     const before = isRecord(data.before) ? data.before : {};
     const model = before.model === null ? null : isRecord(before.model) ? nativeModel(before.model.provider, before.model.model_id) : void 0;
-    const thinking = isThinkingLevel2(before.thinking) ? before.thinking : void 0;
+    const thinking = isThinkingLevel(before.thinking) ? before.thinking : void 0;
     for (const id of data.entry_ids) if (typeof id === "string") result.set(id, { model, thinking });
   }
   return result;
@@ -8651,9 +8577,6 @@ function userRouteOverrides(branch, history, after, persona, startupRoute, expli
     target.thinking = overrides.thinking ?? origin.thinking;
   }
   return target;
-}
-function isThinkingLevel2(value) {
-  return value === "off" || value === "minimal" || value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max";
 }
 function sameModel(a, b) {
   return a?.provider === b?.provider && a?.model_id === b?.model_id;
@@ -9004,14 +8927,6 @@ var SessionContext = class _SessionContext {
       }
     });
   }
-  /** Rebind for the legacy caller; only admitted config can restore autonomous switching. */
-  async reload(config, adapter = this.#adapter) {
-    await this.detach();
-    this.#adapter = adapter;
-    this.#admitReloadConfig(config);
-    this.#detached = false;
-    this.#report("reload", { persona_id: this.#persona?.id ?? null, switch_mode: this.switchMode });
-  }
   composeSystemPrompt(base) {
     return composeSystemPrompt({
       activePersona: this.#persona,
@@ -9248,12 +9163,12 @@ var SessionContext = class _SessionContext {
 };
 
 // src/runtime/supervisor.ts
-import { createHash as createHash5, randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { constants as constants8 } from "node:fs";
-import { lstat as lstat5, open as open6, realpath as realpath6, rename as rename5, rm as rm4, stat as stat5, writeFile as writeFile2 } from "node:fs/promises";
+import { lstat as lstat6, open as open6, realpath as realpath6, rename as rename5, rm as rm4, stat as stat5, writeFile as writeFile2 } from "node:fs/promises";
 import { setTimeout as delay2 } from "node:timers/promises";
-import { basename as basename11, dirname as dirname9, isAbsolute as isAbsolute4, join as join11, resolve as resolve5 } from "node:path";
+import { basename as basename10, dirname as dirname9, isAbsolute as isAbsolute4, join as join11, resolve as resolve5 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/store/artifacts.ts
@@ -9381,23 +9296,18 @@ async function readArtifactSlice(home, path, query, expected) {
     const file = await open2(path, constants2.O_RDONLY | constants2.O_NONBLOCK | constants2.O_NOFOLLOW);
     try {
       const before = await file.stat({ bigint: true });
-      if (!before.isFile() || expected && (expected.sha256 === void 0 || !Number.isSafeInteger(expected.bytes) || before.size !== BigInt(expected.bytes))) return { state: "unavailable" };
-      const hash2 = expected && createHash("sha256");
-      let complete = false;
+      if (!(before.isFile() && (!expected || Number.isSafeInteger(expected.bytes) && before.size === BigInt(expected.bytes)))) {
+        return { state: "unavailable" };
+      }
       const decoder4 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       const buffer = Buffer.alloc(16384);
       for (let remaining = before.size; remaining > 0n; ) {
         const { bytesRead } = await file.read(buffer, 0, remaining < buffer.length ? Number(remaining) : buffer.length, null);
         if (bytesRead === 0) return { state: "unavailable" };
         remaining -= BigInt(bytesRead);
-        const chunk = buffer.subarray(0, bytesRead);
-        hash2?.update(chunk);
-        if (!complete) complete = slice.add(decoder4.decode(chunk, { stream: remaining > 0n }));
-        if (complete && !hash2) break;
+        if (slice.add(decoder4.decode(buffer.subarray(0, bytesRead), { stream: remaining > 0n }))) break;
       }
-      if (hash2 && hash2.digest("hex") !== expected?.sha256) return { state: "unavailable" };
-      const after = await file.stat({ bigint: true });
-      if (before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs) return slice.result();
+      return slice.result();
     } finally {
       await file.close();
     }
@@ -9463,9 +9373,7 @@ __export(capsule_exports, {
   isErrno: () => isErrno,
   isPid: () => isPid,
   isStartToken: () => isStartToken,
-  linkedCapsuleRoots: () => linkedCapsuleRoots,
   parseProcessReference: () => parseProcessReference,
-  pidExited: () => pidExited,
   privateDirectory: () => privateDirectory,
   readCapsuleOwner: () => readCapsuleOwner,
   readMetadata: () => readMetadata,
@@ -9486,14 +9394,14 @@ var exec = promisify(execFile);
 async function readStartToken(pid) {
   if (process.platform === "linux") {
     if (await readlink("/proc/self") !== String(process.pid)) return void 0;
-    const [system, stat7] = await Promise.all([
+    const [system, stat6] = await Promise.all([
       readFile("/proc/stat", "utf-8"),
       readFile(`/proc/${pid}/stat`, "utf-8")
     ]);
     const boot = /^btime[ \t]+([0-9]+)$/m.exec(system)?.[1];
-    const commEnd = stat7.lastIndexOf(")");
-    if (!stat7.startsWith(`${pid} (`) || commEnd < 0 || !boot) return void 0;
-    const ticks = stat7.slice(commEnd + 1).trimStart().split(/\s+/)[19];
+    const commEnd = stat6.lastIndexOf(")");
+    if (!stat6.startsWith(`${pid} (`) || commEnd < 0 || !boot) return void 0;
+    const ticks = stat6.slice(commEnd + 1).trimStart().split(/\s+/)[19];
     if (ticks !== void 0 && /^[0-9]+$/.test(ticks)) return `linux:${boot}:${ticks}`;
   } else if (process.platform === "darwin") {
     const { stdout } = await exec("/bin/ps", ["-p", String(pid), "-o", "stat=,lstart="], {
@@ -9540,14 +9448,6 @@ function parseProcessReference(value) {
 }
 function isPid(value) {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2147483647;
-}
-function pidExited(pid) {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return isErrno(error, "ESRCH");
-  }
 }
 async function privateDirectory(path) {
   try {
@@ -9636,7 +9536,6 @@ async function createCapsule(options) {
     snapshotPiConfig(options.pi_agent_dir, "models.json"),
     captureProcessIdentity()
   ]);
-  const spawn_token = randomBytes(16).toString("hex");
   const agent_dir = join6(root, "agent");
   const settings_path = join6(agent_dir, "settings.json");
   const models_path = models === void 0 ? void 0 : join6(agent_dir, "models.json");
@@ -9653,11 +9552,10 @@ async function createCapsule(options) {
       owner_pid: process.pid,
       owner_start_token: identity?.start_token,
       state: "reserving",
-      child_pid: null,
-      spawn_token
+      child_pid: null
     });
     await rename2(staged, root);
-    return { root, agent_dir, settings_path, models_path, extension_sources, spawn_token };
+    return { root, agent_dir, settings_path, models_path, extension_sources };
   } catch (error) {
     await rm(staged, { recursive: true, force: true }).catch(() => {
     });
@@ -9678,16 +9576,15 @@ async function readCapsuleOwner(root) {
     "owner_start_token",
     "state",
     "child_pid",
-    "child_start_token",
-    "spawn_token"
+    "child_start_token"
   ].includes(key2))) {
     throw new Error("Invalid capsule owner metadata.");
   }
-  const { owner_pid, owner_start_token, state, child_pid, child_start_token, spawn_token } = value;
-  if (!isPid(owner_pid) || state !== "reserving" && state !== "spawning" && state !== "running" && state !== "unreconciled" || owner_start_token !== void 0 && !isStartToken(owner_start_token) || child_pid != null && !isPid(child_pid) || child_start_token !== void 0 && (!isPid(child_pid) || !isStartToken(child_start_token)) || spawn_token !== void 0 && (typeof spawn_token !== "string" || !/^[a-f0-9]{32}$/.test(spawn_token)) || state === "running" && !isPid(child_pid) || (state === "reserving" || state === "spawning") && isPid(child_pid)) {
+  const { owner_pid, owner_start_token, state, child_pid, child_start_token } = value;
+  if (!isPid(owner_pid) || state !== "reserving" && state !== "spawning" && state !== "running" && state !== "unreconciled" || owner_start_token !== void 0 && !isStartToken(owner_start_token) || child_pid != null && !isPid(child_pid) || child_start_token !== void 0 && (!isPid(child_pid) || !isStartToken(child_start_token)) || state === "running" && !isPid(child_pid) || (state === "reserving" || state === "spawning") && isPid(child_pid)) {
     throw new Error("Invalid capsule owner metadata.");
   }
-  return { owner_pid, owner_start_token, state, child_pid, child_start_token, spawn_token };
+  return { owner_pid, owner_start_token, state, child_pid, child_start_token };
 }
 async function* readDescendants(home, dir, names) {
   for (const name of names) {
@@ -9718,36 +9615,11 @@ function descendantCensus() {
     return names.sort();
   };
 }
-async function linkedCapsuleRoots(home, root) {
-  const dir = join6(root, "descendants");
-  const links = /* @__PURE__ */ new Set();
-  const canonicalHome = await canonicalPath(home);
-  if (capsuleParentPid(canonicalHome, root) === void 0) throw new Error("Invalid capsule path.");
-  await requireStateDirectory(dirname3(root));
-  if (!(await lstat2(root)).isDirectory() || !(await lstat2(dir)).isDirectory()) throw new Error("Invalid capsule descendant directory.");
-  for await (const record2 of readDescendants(canonicalHome, dir, await descendantCensus()(dir))) {
-    if (!record2) throw new Error("Invalid capsule descendant record.");
-    if (record2.linked) links.add(record2.linked.root);
-  }
-  return links;
-}
-async function readCapsuleChildren(root, owner, expected) {
+function readCapsuleChildren(owner, expected) {
   const children = [];
   if (expected != null) children.push(typeof expected === "number" ? { pid: expected } : expected);
   if (owner.child_pid != null) children.push({ pid: owner.child_pid, start_token: owner.child_start_token });
-  let complete = true;
-  try {
-    const value = await readMetadata(join6(root, "child_self.json"));
-    const self = parseProcessReference(value);
-    if (!self || !isRecord(value) || Object.keys(value).some((key2) => key2 !== "pid" && key2 !== "start_token")) {
-      throw new Error("Invalid capsule PID record.");
-    }
-    children.push(self);
-  } catch (error) {
-    if (!isErrno(error, "ENOENT")) complete = false;
-  }
-  const unique = children.filter(({ pid, start_token }, index) => start_token === void 0 ? !children.some((other, i) => other.pid === pid && (other.start_token !== void 0 || i < index)) : !children.slice(0, index).some((other) => other.pid === pid && other.start_token === start_token));
-  return { children: unique, complete };
+  return children.filter(({ pid, start_token }, index) => start_token === void 0 ? !children.some((other, i) => other.pid === pid && (other.start_token !== void 0 || i < index)) : !children.slice(0, index).some((other) => other.pid === pid && other.start_token === start_token));
 }
 var probe = ({ pid, start_token }) => probeProcessIdentity(pid, start_token);
 async function inspectDescendantPids(home, root) {
@@ -9770,9 +9642,9 @@ async function inspectDescendantPids(home, root) {
       const owner = await readCapsuleOwner(path);
       if (owner.owner_pid !== ownerPid) throw new Error("Capsule owner does not match its path.");
       state = owner.state;
-      const evidence = await readCapsuleChildren(path, owner, expected);
-      for (const child of evidence.children) await observe(child);
-      if (!evidence.complete || (state === "reserving" ? evidence.children.length !== 0 : evidence.children.length === 0)) complete = false;
+      const children = readCapsuleChildren(owner, expected);
+      for (const child of children) await observe(child);
+      if (state === "reserving" ? children.length !== 0 : children.length === 0) complete = false;
     } catch {
       complete = false;
       if (expected) await observe(expected);
@@ -9818,25 +9690,21 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
     }
     seen.add(root2);
     const ownedHere = depth === 0 && ownerMode === "live";
-    const observed = await readCapsuleOwner(root2);
-    if (observed.owner_pid !== ppid) throw new Error("Capsule owner does not match its path.");
-    const owner_status = await probeProcessIdentity(ppid, observed.owner_start_token);
+    const identity = await captureProcessIdentity(ppid);
+    const unverified = identity ? "indeterminate" : await probeProcessIdentity(ppid);
+    const owner = await readCapsuleOwner(root2);
+    if (owner.owner_pid !== ppid) throw new Error("Capsule owner does not match its path.");
+    const owner_status = identity && owner.owner_start_token ? identity.start_token === owner.owner_start_token ? "alive_same" : "exited" : unverified;
     const ownerSettled = ownedHere ? ppid === process.pid && owner_status === "alive_same" : owner_status === "exited";
-    const owner = owner_status === "exited" ? await readCapsuleOwner(root2) : observed;
-    if (owner.owner_pid !== ppid || owner.owner_start_token !== observed.owner_start_token || owner.spawn_token !== observed.spawn_token) {
-      throw new Error("Capsule owner changed during inspection.");
-    }
     const proof = { all_exited: false, has_child: owner.child_pid != null, state: owner.state, owner_status };
     if (!ownerSettled) return proof;
-    const { children, complete } = await readCapsuleChildren(root2, owner, expected);
+    const children = readCapsuleChildren(owner, expected);
     proof.has_child = children.length > 0;
-    if (!complete) return proof;
     if (owner.state === "reserving" ? proof.has_child : !proof.has_child) return proof;
     if (ownedHere && expected != null && children.length !== 1) return proof;
     for (const child of children) if (await probe(child) !== "exited") return proof;
     const descendants = join6(root2, "descendants");
-    const before = await lstat2(descendants, { bigint: true });
-    if (!before.isDirectory()) throw new Error("Invalid descendant directory.");
+    if (!(await lstat2(descendants)).isDirectory()) throw new Error("Invalid descendant directory.");
     const names = await records(descendants);
     if (owner.state === "reserving" && names.length !== 0) return proof;
     for await (const record2 of readDescendants(canonicalHome, descendants, names)) {
@@ -9856,9 +9724,7 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
       }
       if (!(await inspect(canonicalHome, linked.root, linked.owner, child, depth + 1)).all_exited) return proof;
     }
-    const finalNames = await records(descendants);
-    const after = await lstat2(descendants, { bigint: true });
-    proof.all_exited = before.dev === after.dev && before.ino === after.ino && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs && finalNames.length === names.length && finalNames.every((name, index) => name === names[index]);
+    proof.all_exited = true;
     return proof;
   }
   try {
@@ -9875,20 +9741,13 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
 
 // src/store/model-map.ts
 import { constants as constants4 } from "node:fs";
-import { readdir, realpath as realpath3 } from "node:fs/promises";
-import { basename as basename5 } from "node:path";
-function readBoundedRegularText2(path, flags = 0) {
-  return readBoundedRegularText(path, { maxBytes: 1048576, flags });
-}
+import { realpath as realpath3 } from "node:fs/promises";
 function diskModelMapReader(home) {
   return {
     entryExists,
-    resolveContainedPath: async (_root, path) => {
-      if (!(await readdir(home)).includes(basename5(path))) throw new Error("Model map filename must match exactly.");
-      return resolveContainedPath(home, path, realpath3);
-    },
+    resolveContainedPath: (_root, path) => resolveContainedPath(home, path, realpath3),
     // The selected entry can be a symlink; open its resolved target instead.
-    readText: (path) => readBoundedRegularText2(path, constants4.O_NOFOLLOW)
+    readText: (path) => readBoundedRegularText(path, { maxBytes: 1048576, flags: constants4.O_NOFOLLOW })
   };
 }
 function loadDiskModelMap(home, path) {
@@ -9896,14 +9755,14 @@ function loadDiskModelMap(home, path) {
 }
 
 // src/store/persona-store.ts
-import { createHash as createHash4, randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID2 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
-import { mkdir as mkdir4, open as open5, readdir as readdir3, rename as rename4, rm as rm3, stat as stat3, unlink as unlink2 } from "node:fs/promises";
-import { basename as basename9, dirname as dirname6, extname as extname2, join as join9 } from "node:path";
+import { lstat as lstat5, mkdir as mkdir4, open as open5, readdir as readdir2, rename as rename4, rm as rm3, stat as stat3, unlink as unlink2 } from "node:fs/promises";
+import { basename as basename8, dirname as dirname6, extname as extname2, join as join9 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 // src/core/persona.ts
-import { basename as basename6, extname } from "node:path";
+import { basename as basename5, extname } from "node:path";
 
 // src/core/digest.ts
 import { createHash as createHash2 } from "node:crypto";
@@ -9983,6 +9842,7 @@ function normalizeText(value, field2) {
   if (!isWellFormedString(value)) invalid4(`${field2} must be a non-empty, well-formed string.`);
   const normalized = value.replace(/\r\n?/g, "\n").trim();
   if (!normalized) invalid4(`${field2} must be a non-empty string.`);
+  if (/<!--\s*larva:/.test(normalized)) invalid4(`${field2} contains a reserved Larva comment marker.`);
   return normalized;
 }
 function uniqueStrings(value, field2, matches3) {
@@ -10038,7 +9898,7 @@ function parse(text2, format, stem) {
 function parsePersonaFile(text2, filePath) {
   const extension = extname(filePath);
   if (extension !== ".md" && extension !== ".json") invalid4("Expected a .md or .json persona filename.");
-  const stem = basename6(filePath, extension);
+  const stem = basename5(filePath, extension);
   if (!isValidPersonaId(stem)) invalid4("Persona filename stem must be a lowercase kebab-case identifier.");
   return parse(text2, extension === ".md" ? "md" : "json", stem);
 }
@@ -10054,12 +9914,12 @@ function toPersonaSummary(spec) {
 // src/store/session-lease.ts
 import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 import { link, lstat as lstat4, mkdir as mkdir3, rename as rename3, rm as rm2 } from "node:fs/promises";
-import { basename as basename8, dirname as dirname5, join as join8, resolve as resolve3 } from "node:path";
+import { basename as basename7, dirname as dirname5, join as join8, resolve as resolve3 } from "node:path";
 
 // src/store/session-index.ts
 import { constants as constants5 } from "node:fs";
-import { lstat as lstat3, open as open4, readdir as readdir2, realpath as realpath4, stat as stat2 } from "node:fs/promises";
-import { basename as basename7, dirname as dirname4, isAbsolute as isAbsolute2, join as join7 } from "node:path";
+import { lstat as lstat3, open as open4, readdir, realpath as realpath4, stat as stat2 } from "node:fs/promises";
+import { basename as basename6, dirname as dirname4, isAbsolute as isAbsolute2, join as join7 } from "node:path";
 var MAX_SESSION_NAME_BYTES = 255 - ".lock.retired.".length - 10 - 1 - 32;
 var HEADER_LIMIT = 1048576;
 function invalid5() {
@@ -10089,7 +9949,7 @@ async function resolveCanonicalSessionPath(home, taskId2) {
   if (!isCanonicalSessionPathSyntax(taskId2)) throw invalid5();
   try {
     const root = getLarvaHomePaths(await canonicalPath(home)).sessions;
-    if (dirname4(taskId2) !== root || Buffer.byteLength(basename7(taskId2)) > MAX_SESSION_NAME_BYTES) throw invalid5();
+    if (dirname4(taskId2) !== root || Buffer.byteLength(basename6(taskId2)) > MAX_SESSION_NAME_BYTES) throw invalid5();
     await requireStateDirectory(root).catch((error) => {
       throw sessionReadError(error);
     });
@@ -10146,7 +10006,7 @@ async function scanDiskSessions(home, leases, { limit, cursor } = {}) {
   try {
     root = getLarvaHomePaths(await canonicalPath(home)).sessions;
     await requireStateDirectory(root);
-    names = await readdir2(root);
+    names = await readdir(root);
   } catch (error) {
     if (isErrno(error, "ENOENT")) return [];
     throw sessionReadError(error);
@@ -10221,7 +10081,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
     if (!taskId2.endsWith(".jsonl") || taskId2.includes("\0") || resolve3(taskId2) !== taskId2 || dirname5(taskId2) !== sessions && dirname5(taskId2) !== configuredSessions) {
       throw new LarvaError("LARVA_SESSION_INVALID", "Expected a contained .jsonl task_id.");
     }
-    return { path: join8(sessions, `${basename8(taskId2)}.lock`), canonicalHome };
+    return { path: join8(sessions, `${basename7(taskId2)}.lock`), canonicalHome };
   }
   function parseRecord(value, canonicalHome) {
     if (!isRecord(value) || Object.keys(value).some((key2) => !LEASE_KEYS.includes(key2))) return void 0;
@@ -10263,7 +10123,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
   }
   async function inspect(taskId2) {
     const { path, canonicalHome } = await lockPath(taskId2);
-    if (Buffer.byteLength(basename8(taskId2)) > MAX_SESSION_NAME_BYTES) return { disposition: "invalid" };
+    if (Buffer.byteLength(basename7(taskId2)) > MAX_SESSION_NAME_BYTES) return { disposition: "invalid" };
     const observed = await read(path, canonicalHome);
     if (typeof observed === "string") return { disposition: observed };
     const status = await probeOwner(observed);
@@ -10282,9 +10142,9 @@ function createSessionLeaseStore(home, io = capsule_exports) {
     return lease.record.owner_pid === process.pid ? "active_local" : "active_external";
   }
   async function detach(path) {
-    const detached2 = `${path}.retired.${process.pid}.${randomId()}`;
-    await rename3(path, detached2);
-    await rm2(detached2, { recursive: true, force: true }).catch(() => {
+    const detached = `${path}.retired.${process.pid}.${randomId()}`;
+    await rename3(path, detached);
+    await rm2(detached, { recursive: true, force: true }).catch(() => {
     });
   }
   async function reclaimLock({ path, canonicalHome }, observedId) {
@@ -10308,7 +10168,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
   }
   async function acquire(taskId2, state = "reserving") {
     const target = await lockPath(taskId2);
-    if (Buffer.byteLength(basename8(taskId2)) > MAX_SESSION_NAME_BYTES) {
+    if (Buffer.byteLength(basename7(taskId2)) > MAX_SESSION_NAME_BYTES) {
       throw new LarvaError("LARVA_SESSION_INVALID", `Session filename exceeds ${MAX_SESSION_NAME_BYTES} UTF-8 bytes.`);
     }
     const { path, canonicalHome } = target;
@@ -10387,7 +10247,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
     diskLockState,
     async reclaim(taskId2, observedId) {
       const target = await lockPath(taskId2);
-      return Buffer.byteLength(basename8(taskId2)) <= MAX_SESSION_NAME_BYTES && reclaimLock(target, observedId);
+      return Buffer.byteLength(basename7(taskId2)) <= MAX_SESSION_NAME_BYTES && reclaimLock(target, observedId);
     }
   };
 }
@@ -10402,7 +10262,7 @@ var isMissing = (error) => isErrno(error, "ENOENT");
 async function personaNames(directory2) {
   try {
     await requireRealDirectory(directory2);
-    return new Set(await readdir3(directory2));
+    return new Set(await readdir2(directory2));
   } catch (error) {
     if (isMissing(error)) return /* @__PURE__ */ new Set();
     throw new LarvaError("LARVA_PERSONA_INVALID", `Cannot read persona directory: ${directory2}`);
@@ -10424,7 +10284,7 @@ var stagedPersona = new RegExp(`^\\.${uuidPattern}\\.tmp$`);
 var writeDebris = new RegExp(`^\\.write\\.([1-9][0-9]*)\\.${uuidPattern}\\.(tmp|retired)$`);
 var reclaimStage = /^\.guard\.tmp\.([1-9][0-9]*)\.[0-9a-f]{32}(?:\.tmp\.\1\.[0-9a-f]{32})?$/;
 async function sweepPersonaStages(directory2) {
-  for (const name of await readdir3(directory2)) {
+  for (const name of await readdir2(directory2)) {
     const path = join9(directory2, name);
     const write = writeDebris.exec(name);
     if (stagedPersona.test(name) || write?.[2] === "retired") {
@@ -10509,7 +10369,7 @@ function candidates(directory2, names) {
     if (name.startsWith(".")) continue;
     const format = fileFormat(name);
     if (!format) continue;
-    files.push({ path: join9(directory2, name), id: basename9(name, `.${format}`), format });
+    files.push({ path: join9(directory2, name), id: basename8(name, `.${format}`), format });
   }
   return files.sort((a, b) => compareIds(a.id, b.id) || compareIds(a.format, b.format));
 }
@@ -10535,6 +10395,9 @@ async function readPersonaFile(path, installed = false) {
     if (installed && isMissing(error)) throw error;
     throw unreadable(path);
   }
+}
+function fingerprint(format, { dev, ino, size, mtimeNs, ctimeNs }) {
+  return `${format}:${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
 }
 function parseFile(bytes, path) {
   let text2;
@@ -10562,14 +10425,12 @@ async function loadInput(target, { prune, stdinText }) {
     if (prune && !targetStat.isDirectory()) throw badPrune();
     files = [target];
     if (targetStat.isDirectory()) {
-      const entries = await readdir3(target, { withFileTypes: true });
+      const entries = await readdir2(target, { withFileTypes: true });
       const batch = candidates(target, entries.filter((entry) => !entry.isDirectory()).map((entry) => entry.name));
       for (let i = 1; i < batch.length; i++) {
         if (batch[i - 1].id === batch[i].id && isValidPersonaId(batch[i].id)) throw conflict(batch[i].id);
       }
       files = batch.map((file) => file.path);
-    } else if (!(await readdir3(dirname6(target))).includes(basename9(target))) {
-      throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${basename9(target)} exactly.`);
     }
   } catch (error) {
     if (isLarvaError(error)) throw error;
@@ -10660,27 +10521,28 @@ var PersonaStore = class {
         }
         if (found.length > 1) throw conflict(id);
         const [{ path, format }] = found;
-        const read = await readPersonaFile(path, true).catch((error) => {
+        try {
+          const info = await lstat5(path, { bigint: true }).catch((error) => {
+            if (isMissing(error)) throw error;
+            throw unreadable(path);
+          });
+          if (!info.isFile() || info.size > MAX_PERSONA_BYTES) throw unreadable(path);
+          const cached = this.#cache.get(id);
+          if (cached?.fingerprint === fingerprint(format, info)) return structuredClone(cached.spec);
+          const { bytes, metadata } = await readPersonaFile(path, true);
+          const spec = parseFile(bytes, path);
+          this.#cache.delete(id);
+          if (this.#cache.size === maxCachedPersonas) {
+            const oldest = this.#cache.keys().next();
+            if (!oldest.done) this.#cache.delete(oldest.value);
+          }
+          this.#cache.set(id, { fingerprint: fingerprint(format, metadata), spec });
+          return structuredClone(spec);
+        } catch (error) {
           if (!isMissing(error)) throw error;
-        });
-        if (!read) {
           if (retries === 3) throw notFound(id);
           names = await personaNames(this.#directory);
-          continue;
         }
-        const { bytes, metadata } = read;
-        const hash2 = createHash4("sha256").update(bytes).digest("hex");
-        const fingerprint = `${format}:${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${hash2}`;
-        const cached = this.#cache.get(id);
-        if (cached?.fingerprint === fingerprint) return structuredClone(cached.spec);
-        const spec = parseFile(bytes, path);
-        this.#cache.delete(id);
-        if (this.#cache.size === maxCachedPersonas) {
-          const oldest = this.#cache.keys().next();
-          if (!oldest.done) this.#cache.delete(oldest.value);
-        }
-        this.#cache.set(id, { fingerprint, spec });
-        return structuredClone(spec);
       }
     } catch (error) {
       this.#cache.delete(id);
@@ -10759,7 +10621,7 @@ var PersonaStore = class {
         if (prune) {
           failed_id = null;
           const incoming = new Set(committed_ids);
-          const files = candidates(this.#directory, await readdir3(this.#directory));
+          const files = candidates(this.#directory, await readdir2(this.#directory));
           for (const { path, id } of files) {
             if (incoming.has(id)) continue;
             failed_id = id;
@@ -10848,7 +10710,7 @@ function fitsPrompt(message) {
   return message.length < MAX_RECORD && Buffer.byteLength(JSON.stringify({ type: "prompt", id: "0".repeat(24), message })) <= MAX_RECORD;
 }
 function launchChild(options, progress, telemetry) {
-  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, capsuleToken, agentDir, cwd, taskId: taskId2, depth, ancestors, persona, route, thinking } = options;
+  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId: taskId2, depth, ancestors, persona, route, thinking } = options;
   const child = spawn(process.execPath, [
     piScript,
     "--mode",
@@ -10881,7 +10743,6 @@ function launchChild(options, progress, telemetry) {
       LARVA_PI_LAUNCHED: "1",
       LARVA_PI_INITIAL_PERSONA_ID: persona,
       LARVA_PI_CAPSULE_ROOT: capsule,
-      LARVA_PI_CAPSULE_TOKEN: capsuleToken,
       [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir,
       PI_CODING_AGENT_DIR: agentDir,
       LARVA_PI_SUBAGENT_DEPTH: String(depth),
@@ -11128,7 +10989,7 @@ var ChildRpcClient = class {
 import { constants as constants7 } from "node:fs";
 import { access as access2, realpath as realpath5, stat as stat4 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename10, delimiter, dirname as dirname8, isAbsolute as isAbsolute3, join as join10, relative as relative2, resolve as resolve4, sep as sep2 } from "node:path";
+import { basename as basename9, delimiter, dirname as dirname8, isAbsolute as isAbsolute3, join as join10, relative as relative2, resolve as resolve4, sep as sep2 } from "node:path";
 import { pathToFileURL as pathToFileURL2 } from "node:url";
 var PI_PACKAGE = "@earendil-works/pi-coding-agent";
 var MAX_MANIFEST_BYTES = 1048576;
@@ -11178,7 +11039,7 @@ async function inspectPiScript(candidate) {
 async function inspectManagedLauncher(candidate) {
   try {
     const launcher = await realpath5(candidate);
-    if (basename10(launcher) !== "pi" || basename10(dirname8(launcher)) !== "bin" || !(await stat4(launcher)).isFile()) return void 0;
+    if (basename9(launcher) !== "pi" || basename9(dirname8(launcher)) !== "bin" || !(await stat4(launcher)).isFile()) return void 0;
     const install = await realpath5(join10(dirname8(dirname8(launcher)), "install"));
     const release = (await readBoundedRegularText(join10(install, "current-version"), { maxBytes: 256 })).trim();
     if (!/^[0-9A-Za-z._+-]+$/.test(release) || release === "." || release === "..") return void 0;
@@ -11225,7 +11086,6 @@ async function discoverPiInstallation(env = process.env) {
 
 // src/runtime/settlement-barrier.ts
 var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
-var abnormalSettlement = /* @__PURE__ */ Symbol.for("pi-larva.abnormal-settlement.v1");
 function parentStatus(raw) {
   if (typeof raw !== "string") return;
   let parsed;
@@ -11361,7 +11221,7 @@ function childSettlementBarrier() {
         if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
           pending.clear();
           clearTurnState();
-          return [Object.defineProperty({ ...frame }, abnormalSettlement, { value: true })];
+          return [frame];
         }
         if (!pendingAsk && !pending.size) {
           parked = void 0;
@@ -11444,7 +11304,7 @@ async function lineage(env, root, self) {
   for (const id of [...ids, ...self !== void 0 && (depth > 0 || isLexicallyContained(root, self)) ? [self] : []]) {
     if (typeof id !== "string" || !isLexicallyContained(root, id) || resolve5(id) !== id || !id.endsWith(".jsonl")) return invalid6();
     try {
-      if (join11(await realpath6(dirname9(id)), basename11(id)) !== id || await entryExists(id) && (!(await lstat5(id)).isFile() || await realpath6(id) !== id)) return invalid6();
+      if (join11(await realpath6(dirname9(id)), basename10(id)) !== id || await entryExists(id) && (!(await lstat6(id)).isFile() || await realpath6(id) !== id)) return invalid6();
     } catch {
       return invalid6();
     }
@@ -11474,10 +11334,9 @@ async function diskPrompt(home, query) {
   const path = await resolveCanonicalSessionPath(home, query.task_id);
   const file = await open6(path, constants8.O_RDONLY | constants8.O_NONBLOCK | constants8.O_NOFOLLOW);
   try {
-    const version = ({ dev, ino, size, mtimeNs, ctimeNs }) => createHash5("sha256").update(`${path}\0${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`).digest("hex");
     const before = await file.stat({ bigint: true });
     if (!before.isFile() || before.size === 0n) return;
-    const source_version = version(before);
+    const source_version = `${before.mtimeNs}:${before.size}`;
     if ((query.source_version !== void 0 || (query.offset ?? 0) > 0) && query.source_version !== source_version) return;
     const decoder4 = new TextDecoder("utf-8", { fatal: true });
     const buffer = Buffer.alloc(64 * 1024), line = Buffer.alloc(Math.min(8 * 1024 * 1024, Number(before.size)));
@@ -11489,12 +11348,10 @@ async function diskPrompt(home, query) {
       if (!header) return header = isRecord(entry) && entry.type === "session" && (entry.version === 2 || entry.version === 3) && typeof entry.cwd === "string" && isAbsolute4(entry.cwd) && !entry.cwd.includes("\0");
       if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message) || entry.message.role !== "user") return true;
       const { content } = entry.message;
-      const text2 = typeof content === "string" ? content : Array.isArray(content) ? content.flatMap((part) => isRecord(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("") : void 0;
-      if (prompt !== void 0) return text2?.startsWith(directivePrefix) === true;
-      prompt = text2;
+      prompt = typeof content === "string" ? content : Array.isArray(content) ? content.flatMap((part) => isRecord(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("") : void 0;
       return prompt !== void 0;
     };
-    for (let remaining = before.size; remaining > 0n; ) {
+    for (let remaining = before.size; remaining > 0n && prompt === void 0; ) {
       const { bytesRead } = await file.read(buffer, 0, remaining < buffer.length ? Number(remaining) : buffer.length, null);
       if (!bytesRead) return;
       remaining -= BigInt(bytesRead);
@@ -11505,11 +11362,11 @@ async function diskPrompt(home, query) {
         used += chunk.copy(line, used, start, end);
         if (lf < 0) break;
         if (!consume()) return;
+        if (prompt !== void 0) break;
         start = lf + 1;
       }
     }
     if (used && !consume() || prompt === void 0) return;
-    if (await resolveCanonicalSessionPath(home, path) !== path || version(await lstat5(path, { bigint: true })) !== source_version) return;
     const page = readRunTextSlice(prompt, query);
     return page.state === "ok" ? { ...page, source_version } : void 0;
   } finally {
@@ -11616,19 +11473,6 @@ function applyTelemetry(run, frame) {
       return false;
   }
 }
-async function retainedPrompt(source, { task_id, run_epoch }) {
-  let offset = 0, source_version;
-  const parts = [];
-  for (; ; ) {
-    const page = await source.readRunTextSlice({ task_id, run_epoch, source: "prompt", offset, source_version });
-    if (page.state !== "ok") return void 0;
-    if (offset && source_version !== page.source_version) return void 0;
-    source_version = page.source_version;
-    parts.push(page.text);
-    if (page.continuation_offset === void 0) return parts.join("");
-    offset = page.continuation_offset;
-  }
-}
 var reloadFleet = /* @__PURE__ */ Symbol.for("pi-larva.reload-fleet.v1");
 var Fleet = class {
   active = /* @__PURE__ */ new Map();
@@ -11646,10 +11490,8 @@ var Fleet = class {
   profile;
   // Undefined defers to disk or the inherited profile; null pins literal routing.
   map;
-  publications = /* @__PURE__ */ new Set();
   generation = 0;
   telemetryTimer;
-  legacy;
   barrier = childSettlementBarrier();
   constructor(profile) {
     this.profile = profile;
@@ -11669,7 +11511,6 @@ var SubagentSupervisor = class {
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
-    fleet.publications ??= /* @__PURE__ */ new Set();
     this.#fleet = fleet;
   }
   #opts;
@@ -11685,122 +11526,15 @@ var SubagentSupervisor = class {
     this.#personas = options.personas ?? new PersonaStore(this.home);
     this.#fleet = new Fleet(this.#env.LARVA_PI_MODEL_MAP_PROFILE ?? "default");
   }
-  drainReloadSource(source) {
-    this.#fleet.legacy = { source, pending: /* @__PURE__ */ new Set() };
-  }
-  hasPendingPublications() {
-    const { publications, legacy } = this.#fleet;
-    return publications.size > 0 || !!(legacy?.source.hasPendingPublications?.() || legacy?.pending?.size);
-  }
   beginReload() {
     const fleet = this.#fleet;
     fleet.reloading = true;
     fleet.binding = void 0;
     this.barrier.unbind();
-    fleet.legacy?.unsubscribe?.();
-    fleet.legacy?.source.beginReload();
-  }
-  #bindLegacy(legacy, binding) {
-    const fleet = this.#fleet, { source } = legacy;
-    legacy.pending ??= /* @__PURE__ */ new Set();
-    let check;
-    let delivering = 0;
-    const current = () => fleet.legacy === legacy && fleet.binding === binding;
-    const busy = () => delivering > 0 || source.captureFleet().length > 0 || (source.hasPendingPublications?.() ?? legacy.pending.size > 0);
-    const schedule = () => {
-      if (!current() || check || busy()) return;
-      check = setImmediate(async () => {
-        check = void 0;
-        if (!current()) return;
-        const { runs, startup_failures } = await source.status({ scope: "recent", limit: 25 });
-        if (!current() || busy() || runs.some((run) => run.output_state === "pending")) return;
-        const prompts = /* @__PURE__ */ new Map();
-        for (const run of runs) {
-          prompts.set(run.run_epoch, await retainedPrompt(source, run));
-          if (!current()) return;
-        }
-        if (busy()) return;
-        const retained = new RunOutbox();
-        const runsByAge = [...runs.reverse(), ...fleet.outbox.recent().reverse()].sort((a, b) => a.updated_at.localeCompare(b.updated_at));
-        for (const run of runsByAge) retained.retain(run, prompts.get(run.run_epoch) ?? fleet.outbox.prompt(run.run_epoch));
-        fleet.outbox = retained;
-        fleet.failures = [...startup_failures, ...fleet.failures].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 25);
-        legacy.unsubscribe?.();
-        fleet.legacy = void 0;
-        source.beginReload();
-        await source.shutdown();
-        this.#notify();
-      });
-    };
-    const observeLegacy = () => {
-      if (!source.hasPendingPublications) {
-        void source.status({ scope: "recent", limit: 25 }).then(({ runs }) => {
-          if (!current()) return;
-          for (const run of runs) {
-            if (!isTerminal(run.status)) continue;
-            if (run.output_state === "pending") legacy.pending.add(run.run_epoch);
-            else if (run.output_state !== "evicted") legacy.pending.delete(run.run_epoch);
-          }
-          schedule();
-        }, () => {
-        });
-      } else schedule();
-    };
-    const off = source.subscribe(() => {
-      observeLegacy();
-      this.#notify();
-    });
-    legacy.unsubscribe = () => {
-      off();
-      clearImmediate(check);
-    };
-    const session = binding.childSession;
-    const previous = { ...binding, steer: async (message) => {
-      delivering++;
-      const id = message.customType === "larva-subagent-result" && message.details.callback_id;
-      if (session && typeof id === "string") this.barrier.register("larva-subagent-result", id);
-      try {
-        await binding.steer(message);
-        if (session && typeof id === "string") this.barrier.delivery(id, "delivered");
-      } catch (error) {
-        if (session && typeof id === "string") this.barrier.delivery(id, "failed");
-        throw error;
-      } finally {
-        if (typeof id === "string") legacy.pending.delete(id);
-        delivering--;
-        schedule();
-      }
-    } };
-    if (!session) source.rebind(previous);
-    else {
-      let older = (frame) => [frame];
-      source.rebind({ ...previous, childSession: { ...session, bridge: {
-        configure: (transform) => {
-          older = transform;
-        },
-        emit: (frames) => session.bridge.emit(frames)
-      } } });
-      this.barrier.bind({
-        configure: (transform) => {
-          session.bridge.configure((frame) => {
-            const frames = transform(frame).flatMap((record2) => {
-              if (!(abnormalSettlement in record2)) return older(record2);
-              older({ ...record2, aborted: true });
-              return [record2];
-            });
-            if (!fleet.legacy && frames.some((record2) => record2.type === "agent_settled")) older = (next) => [next];
-            return frames;
-          });
-        },
-        emit: (frames) => session.bridge.emit(frames.flatMap(older))
-      }, () => session.branch(), () => session.activePersona(), session);
-    }
-    observeLegacy();
   }
   rebind(binding) {
     const fleet = this.#fleet;
     if (fleet.sessionKey !== void 0 && fleet.sessionKey !== binding.sessionKey) {
-      fleet.legacy?.pending?.clear();
       fleet.profile = "default";
       fleet.map = void 0;
       ++fleet.generation;
@@ -11815,8 +11549,7 @@ var SubagentSupervisor = class {
     fleet.binding = binding;
     fleet.reloading = false;
     const session = binding.childSession;
-    if (fleet.legacy) this.#bindLegacy(fleet.legacy, binding);
-    else if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
+    if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
     this.#deliver();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
@@ -11933,7 +11666,7 @@ var SubagentSupervisor = class {
       const home = await canonicalPath(this.home);
       const root = getLarvaHomePaths(home).sessions;
       const chain = await lineage(this.#env, root, ctx.selfTaskId ?? this.#env.LARVA_PI_TASK_ID);
-      const config = await loadLarvaConfig(this.home, async (p) => await entryExists(p) ? readBoundedRegularText2(p) : void 0);
+      const config = await loadLarvaConfig(this.home, readTextIfPresent);
       if (config.subagent.max_depth !== void 0 && chain.depth + 1 > config.subagent.max_depth) throw new LarvaError("LARVA_SPAWN_NOT_ALLOWED", "Configured maximum depth exceeded.");
       const descendant = this.#env.LARVA_PI_LAUNCHED === "1" || chain.depth > 0;
       if (ctx.surface === "pi" && !descendant && !ctx.activePersona) throw new LarvaError("LARVA_NO_ACTIVE_PERSONA", "No active persona.");
@@ -11953,11 +11686,10 @@ var SubagentSupervisor = class {
       const spec = await this.#personas.get(input.persona_id);
       checkAdmission();
       const id = taskId2 ?? join11(root, `${randomUUID3()}.jsonl`);
-      const legacyRuns = fleet.legacy?.source.captureFleet() ?? [];
-      if (chain.ancestors.includes(id) || fleet.active.has(id) || legacyRuns.some((run2) => run2.task_id === id)) {
+      if (chain.ancestors.includes(id) || fleet.active.has(id)) {
         throw new LarvaError("LARVA_SESSION_BUSY", "Session is already owned.");
       }
-      if (fleet.closing || fleet.active.size + legacyRuns.length >= (config.subagent.max_active_runs ?? Infinity)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Supervisor cannot admit another child.");
+      if (fleet.closing || fleet.active.size >= (config.subagent.max_active_runs ?? Infinity)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Supervisor cannot admit another child.");
       const started_at = now();
       const run = {
         s: {
@@ -12058,13 +11790,6 @@ var SubagentSupervisor = class {
     const run = this.#fleet.active.get(task_id);
     if (!run) {
       const known = this.#fleet.outbox.lookup(task_id);
-      if (!known && this.#fleet.legacy) {
-        const s = (await this.status({ task_id })).runs[0];
-        if (s && !isTerminal(s.status)) {
-          throw new LarvaError("LARVA_TOOL_DENIED", "Legacy pre-reload runs do not support larva_subagent_send.");
-        }
-        throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
-      }
       if (!await this.#admitExactHandle(task_id) && !known) throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Unknown child session.");
       throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     }
@@ -12190,7 +11915,7 @@ var SubagentSupervisor = class {
       const parent = this.#env.LARVA_PI_CAPSULE_ROOT;
       if (parent !== void 0) {
         if (!capsuleParentPid(home, parent)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Invalid parent capsule.");
-        manifest = join11(parent, "descendants", `${basename11(box.root)}.json`);
+        manifest = join11(parent, "descendants", `${basename10(box.root)}.json`);
         await writeMetadata(manifest, { capsule_root: box.root });
       }
       await lease.markSpawning(box.root);
@@ -12204,7 +11929,6 @@ var SubagentSupervisor = class {
         home,
         basePiAgentDir,
         capsule: box.root,
-        capsuleToken: box.spawn_token,
         agentDir: box.agent_dir,
         cwd: s.cwd,
         taskId: id,
@@ -12341,37 +12065,31 @@ var SubagentSupervisor = class {
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
     run.s.pending_input = null;
-    this.#fleet.publications.add(run.s.run_epoch);
     this.#fleet.outbox.retain(run.s, run.prompt);
     this.#notify();
   }
   async #publish(run, text2) {
     const fleet = this.#fleet, epoch = run.s.run_epoch;
+    let output;
     try {
-      let output;
-      try {
-        if (text2 === void 0) throw new Error();
-        output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text2);
-      } catch {
-        output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } };
+      if (text2 === void 0) throw new Error();
+      output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text2);
+    } catch {
+      output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } };
+    }
+    fleet.outbox.publish(run.s, output);
+    this.#notify();
+    if (run.parent !== void 0) {
+      await run.cleaned.promise;
+      if (fleet.closing || run.parent === void 0 || run.sessionEpoch !== fleet.sessionEpoch) {
+        this.barrier.delivery(epoch, "stale");
+        return;
       }
-      fleet.outbox.publish(run.s, output);
-      this.#notify();
-      if (run.parent !== void 0) {
-        await run.cleaned.promise;
-        if (fleet.closing || run.parent === void 0 || run.sessionEpoch !== fleet.sessionEpoch) {
-          this.barrier.delivery(epoch, "stale");
-          return;
-        }
-        fleet.callbacks.set(epoch, { key: run.parent, message: {
-          customType: "larva-subagent-result",
-          details: terminalOutput(run.s, output)
-        } });
-        this.#deliver();
-      }
-    } finally {
-      fleet.publications.delete(epoch);
-      this.#notify();
+      fleet.callbacks.set(epoch, { key: run.parent, message: {
+        customType: "larva-subagent-result",
+        details: terminalOutput(run.s, output)
+      } });
+      this.#deliver();
     }
   }
   #abort(run, reason) {
@@ -12401,9 +12119,8 @@ var SubagentSupervisor = class {
   async pinned(taskId2, epoch) {
     await this.#admitExactHandle(taskId2);
     const s = this.#fleet.active.get(taskId2)?.s;
-    const local = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId2, epoch);
-    const row = local ?? await this.#fleet.legacy?.source.pinned(taskId2, epoch);
-    return row && "status" in row ? structuredClone(row) : row ?? { task_id: taskId2, run_epoch: epoch, output_state: "evicted" };
+    const row = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId2, epoch);
+    return row ? structuredClone(row) : { task_id: taskId2, run_epoch: epoch, output_state: "evicted" };
   }
   readRunTextSlice = async (query) => {
     const unavailable = { state: "unavailable" };
@@ -12413,25 +12130,14 @@ var SubagentSupervisor = class {
       const exists = await this.#admitExactHandle(task_id);
       const active = this.#fleet.active.get(task_id);
       const local = active && (run_epoch === void 0 || active.s.run_epoch === run_epoch) ? active : void 0;
-      let snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
-      const legacy = this.#fleet.legacy?.source;
-      if (!snapshot && legacy) {
-        if (source === "output") {
-          const row = run_epoch === void 0 ? (await legacy.status({ task_id })).runs[0] : await legacy.pinned(task_id, run_epoch);
-          if (row && "status" in row) snapshot = row;
-        } else if (source === "prompt" && run_epoch !== void 0) {
-          const page = await legacy.readRunTextSlice(query);
-          if (page.state === "ok") return page;
-        }
-      }
+      const snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
       if (source === "prompt") {
         if (snapshot) {
           const text2 = local?.prompt ?? this.#fleet.outbox.prompt(snapshot.run_epoch);
           return text2 === void 0 ? unavailable : versionedMemorySlice(text2, snapshot.run_epoch, query);
         }
         if (run_epoch === void 0 && exists && await this.#leases.diskLockState(task_id) === "unlocked") {
-          const page = await diskPrompt(this.home, query);
-          if (page && await this.#leases.diskLockState(task_id) === "unlocked") return page;
+          return await diskPrompt(this.home, query) ?? unavailable;
         }
       }
       if (source === "output") {
@@ -12495,55 +12201,16 @@ var SubagentSupervisor = class {
     this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 1e4 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 864e5) bad("Invalid wait condition or timeout.");
-    const local = input.task_ids.map((id) => this.#lookup(id));
-    const legacyIds = input.task_ids.filter((_, index) => !local[index]);
-    const legacy = this.#fleet.legacy?.source;
-    if (legacyIds.length && !legacy) return bad("No observed run for requested task_id.");
-    const waitLegacy = legacy && (async (query, stop2, update) => {
-      try {
-        const result2 = surface === "pi" ? await legacy.wait(query, "pi", stop2, update && ((rows) => update(structuredClone(rows)))) : await legacy.wait(query, "mcp", stop2);
-        return { ...result2, runs: structuredClone(result2.runs) };
-      } catch (error) {
-        if (isRecord(error) && error.code === "LARVA_BAD_INPUT") bad("No observed run for requested task_id.");
-        if (stop2?.aborted) throw cancelled("Subagent wait was aborted.");
-        throw error;
-      }
-    });
-    const legacyRows = /* @__PURE__ */ new Map();
-    const updateLegacy = (rows) => {
-      for (const row of rows) legacyRows.set(row.task_id, row);
-    };
-    const mixed = waitLegacy && legacyIds.length ? waitLegacy : void 0;
-    if (mixed) updateLegacy((await mixed({ task_ids: legacyIds, timeout_ms: 0 }, signal)).runs);
-    const bound = () => input.task_ids.map((id, index) => local[index] ?? legacyRows.get(id));
+    const bound = input.task_ids.map((id) => this.#lookup(id) ?? bad("No observed run for requested task_id."));
     const matches3 = (s) => waitStatusMatches(s.status, mode);
     let captured;
-    const deadline = start + timeout;
-    const controller = mixed && new AbortController();
-    const stop = controller ? signal ? AbortSignal.any([signal, controller.signal]) : controller.signal : signal;
-    const observe = this.#observe(() => {
-      const runs2 = bound(), done = (s) => matches3(s) && (surface === "pi" || s.output_state !== "pending");
-      if (!runs2.some((s) => s.status === "awaiting_input") && !(mode === "all" ? runs2.every(done) : runs2.some(done))) return false;
-      captured = structuredClone(runs2);
+    await this.#observe(() => {
+      const done = (s) => matches3(s) && (surface === "pi" || s.output_state !== "pending");
+      if (!bound.some((s) => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done))) return false;
+      captured = structuredClone(bound);
       return true;
-    }, deadline, stop, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound())) : void 0);
-    try {
-      const remaining = Math.floor(deadline - performance.now());
-      if (mixed && !captured && remaining > 0) {
-        const refreshed = (rows) => {
-          updateLegacy(rows);
-          this.#notify();
-        };
-        const watcher = mixed({ task_ids: legacyIds, return_when: mode, timeout_ms: remaining }, stop, refreshed).then(({ runs: runs2 }) => {
-          refreshed(runs2);
-          return observe;
-        });
-        await Promise.race([observe, watcher]);
-      } else await observe;
-    } finally {
-      controller?.abort();
-    }
-    const runs = captured ?? structuredClone(bound());
+    }, start + timeout, signal, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : void 0);
+    const runs = captured ?? structuredClone(bound);
     const ready = mode === "all" ? runs.every(matches3) : runs.some(matches3);
     const paused = runs.some((s) => s.status === "awaiting_input");
     const result = { runs, ready, timed_out: !captured, ...paused && { awaiting_input: true } };
@@ -12567,16 +12234,7 @@ var SubagentSupervisor = class {
     const results = await Promise.all(input.task_ids.map(async (task_id) => {
       const run = this.#fleet.active.get(task_id), s = this.#lookup(task_id);
       const epoch = guards.get(task_id);
-      if (!s) {
-        const legacy = this.#fleet.legacy?.source;
-        if (!legacy) return { task_id, outcome: "not_found" };
-        const { results: results2 } = await legacy.cancel({
-          task_ids: [task_id],
-          reason: input.reason,
-          ...epoch !== void 0 && { expected_run_epochs: [{ task_id, run_epoch: epoch }] }
-        });
-        return results2[0];
-      }
+      if (!s) return { task_id, outcome: "not_found" };
       if (!run || epoch !== void 0 && epoch !== s.run_epoch) return { task_id, outcome: "already_terminal" };
       const terminal = isTerminal(s.status);
       if (!terminal) this.#abort(run, input.reason.trim());
@@ -12591,15 +12249,6 @@ var SubagentSupervisor = class {
       const exists = await this.#admitExactHandle(input.task_id);
       const s = this.#lookup(input.task_id);
       if (s) return { runs: [structuredClone(s)], startup_failures: [] };
-      if (this.#fleet.legacy) {
-        try {
-          const result = await this.#fleet.legacy.source.status(input);
-          return { ...result, runs: structuredClone(result.runs) };
-        } catch (error) {
-          if (!isRecord(error) || error.code !== "LARVA_SESSION_NOT_FOUND") throw error;
-          throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
-        }
-      }
       if (!exists) throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
       return { runs: [], startup_failures: [], disk_sessions: [await readDiskSession(this.home, input.task_id, this.#leases)] };
     }
@@ -12609,15 +12258,11 @@ var SubagentSupervisor = class {
     const { active: owned, activity, outbox, failures } = this.#fleet;
     const active = [...owned.values()].map((r) => r.s);
     const runs = scope === "active" ? active : [.../* @__PURE__ */ new Set([...active, ...outbox.recent()])];
-    const legacy = this.#fleet.legacy?.source;
-    const previous = legacy && await legacy.status(input);
-    const sorted = previous ? [...runs, ...previous.runs].sort((a, b) => b.updated_at.localeCompare(a.updated_at)) : runs.sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0));
-    const startup = previous ? [...failures, ...previous.startup_failures].sort((a, b) => b.updated_at.localeCompare(a.updated_at)) : failures;
-    return { runs: structuredClone(sorted.slice(0, limit)), startup_failures: structuredClone(startup.slice(0, limit)) };
+    runs.sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0));
+    return { runs: structuredClone(runs.slice(0, limit)), startup_failures: structuredClone(failures.slice(0, limit)) };
   }
   liveCounts() {
-    const legacy = this.#fleet.legacy?.source.liveCounts();
-    const counts = { running: legacy?.running ?? 0, awaiting_input: legacy?.awaiting_input ?? 0, cancelling: legacy?.cancelling ?? 0 };
+    const counts = { running: 0, awaiting_input: 0, cancelling: 0 };
     for (const { s } of this.#fleet.active.values()) {
       if (s.status === "running" || s.status === "accepted") counts.running++;
       else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
@@ -12626,10 +12271,7 @@ var SubagentSupervisor = class {
   }
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
   captureFleet() {
-    return [
-      ...[...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch })),
-      ...this.#fleet.legacy?.source.captureFleet() ?? []
-    ];
+    return [...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch }));
   }
   /** Omit the map to use disk routing; explicitly pass undefined to pin its absence. */
   async commitProfile(profile, fleet = this.captureFleet(), ...committedMap) {
@@ -12638,11 +12280,7 @@ var SubagentSupervisor = class {
     this.#fleet.map = map ? structuredClone(map) : committedMap.length ? null : void 0;
     this.#fleet.profile = profile;
     ++this.#fleet.generation;
-    const legacy = this.#fleet.legacy?.source;
-    const priorEpochs = new Set(legacy?.captureFleet().map((run) => run.run_epoch));
-    const previous = legacy?.commitProfile(profile, fleet.filter((run) => priorEpochs.has(run.run_epoch)), ...committedMap);
-    const outcomes = Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
-      if (previous && priorEpochs.has(run_epoch)) return (await previous).find((run2) => run2.run_epoch === run_epoch);
+    return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
       const run = this.#fleet.active.get(task_id);
       let state;
       if (!run || run.s.run_epoch !== run_epoch || isTerminal(run.s.status)) state = "ended_during_switch";
@@ -12657,8 +12295,6 @@ var SubagentSupervisor = class {
       }
       return { task_id, run_epoch, state };
     }));
-    const [, results] = await Promise.all([previous, outcomes]);
-    return results;
   }
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown() {
@@ -12670,15 +12306,12 @@ var SubagentSupervisor = class {
       const confirmed = await (run.reconcile?.() ?? run.cleaned.promise);
       return confirmed || wasClosingNormally && (await run.reconcile?.() ?? false);
     });
-    const legacy = this.#fleet.legacy;
-    legacy?.unsubscribe?.();
-    const settled = (await Promise.all([...cleanup, legacy?.source.shutdown().then((result) => result.settled) ?? true])).every(Boolean);
-    return { settled };
+    return { settled: (await Promise.all(cleanup)).every(Boolean) };
   }
 };
 
 // src/surfaces/pi-commands.ts
-import { readdir as readdir4 } from "node:fs/promises";
+import { readdir as readdir3 } from "node:fs/promises";
 
 // src/ui/pi-selector-tui.ts
 import { Input, SelectList, matchesKey, visibleWidth as visibleWidth3 } from "@earendil-works/pi-tui";
@@ -12878,17 +12511,17 @@ Reason: ${reason}`, inner);
 import { matchesKey as matchesKey2, visibleWidth as visibleWidth4, wrapTextWithAnsi as wrapTextWithAnsi2 } from "@earendil-works/pi-tui";
 
 // src/activity/inspector.ts
-import { createHash as createHash6 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 import { constants as constants9 } from "node:fs";
-import { open as open7, stat as stat6 } from "node:fs/promises";
-var ACTIVITY_WIRE_MAX_BYTES = 8192;
+import { lstat as lstat7, open as open7, realpath as realpath7 } from "node:fs/promises";
+import { basename as basename11, dirname as dirname10, isAbsolute as isAbsolute5 } from "node:path";
 var READ_BYTES = 64 * 1024;
 var HEADER_BYTES = 1024 * 1024;
 var RECORD_BYTES = 8 * 1024 * 1024;
 var ACTION_CHARS = 200;
-var JOIN_STEPS = 1e6;
+var RESULT_CHARS = 500;
 var decoder3 = new TextDecoder("utf-8", { fatal: true });
-var hash = (value) => createHash6("sha256").update(value).digest("hex");
+var hash = (value) => createHash4("sha256").update(value).digest("hex");
 var nonempty = (value) => typeof value === "string" && value.length > 0;
 var uint = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 function badInput2(message) {
@@ -12901,18 +12534,9 @@ function stale() {
   return invalidSession("The recorded session snapshot changed.");
 }
 function timestamp(value) {
-  if (typeof value !== "string" || value.length > 128) return;
-  const match = /^(\d{4})-(\d\d)-(\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
-  if (!match) return;
-  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
-  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) return;
-  const ms = Date.parse(value.slice(0, 19) + match[5]);
-  if (Number.isFinite(ms)) return [ms, (match[4] ?? "").replace(/0+$/, "")];
-}
-function compareTime([a, fractionA], [b, fractionB]) {
-  return a - b || (fractionA < fractionB ? -1 : fractionA > fractionB ? 1 : 0);
+  if (typeof value !== "string" || value.length > 128 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return;
+  const time2 = Date.parse(value);
+  if (Number.isFinite(time2)) return time2;
 }
 var queryKeys = {
   task_id: true,
@@ -12931,7 +12555,7 @@ var queryKeys = {
   source_version: true,
   signal: true
 };
-var compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+var compare = (a, b) => a[0] - b[0] || a[1] - b[1];
 var encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 function token2(value, extraKeys) {
   if (typeof value !== "string" || value.length > 1024 || !/^[A-Za-z0-9_-]+$/.test(value)) {
@@ -12943,11 +12567,11 @@ function token2(value, extraKeys) {
   } catch {
     badInput2("Invalid activity continuation token.");
   }
-  const keys2 = ["file", "end", "digest", ...extraKeys];
-  if (!isRecord(data) || Object.keys(data).some((key2) => !keys2.includes(key2)) || !uint(data.end) || typeof data.file !== "string" || !/^[a-f0-9]{64}$/.test(data.file) || typeof data.digest !== "string" || !/^[a-f0-9]{64}$/.test(data.digest)) {
+  const keys2 = ["file", "end", ...extraKeys];
+  if (!isRecord(data) || Object.keys(data).some((key2) => !keys2.includes(key2)) || !uint(data.end) || typeof data.file !== "string" || !/^[a-f0-9]{64}$/.test(data.file)) {
     badInput2("Invalid activity continuation fields.");
   }
-  return { ...data, file: data.file, end: data.end, digest: data.digest };
+  return { ...data, file: data.file, end: data.end };
 }
 function parse2(input) {
   if (!isRecord(input) || Object.keys(input).some((key2) => !Object.hasOwn(queryKeys, key2))) {
@@ -12982,34 +12606,27 @@ function parse2(input) {
   if (entry_id !== void 0 && disambiguation_index !== void 0) badInput2("Use only one call selector.");
   if (segment_part !== void 0 && segment_part !== "args" && segment_part !== "result") badInput2("Invalid segment_part.");
   const since = timestamp(since_timestamp), until = timestamp(until_timestamp);
-  if (since_timestamp !== void 0 && since === void 0 || until_timestamp !== void 0 && until === void 0 || since && until && compareTime(since, until) > 0) badInput2("Expected an ordered range of timezone-qualified ISO timestamps.");
+  if (since_timestamp !== void 0 && since === void 0 || until_timestamp !== void 0 && until === void 0 || since !== void 0 && until !== void 0 && since > until) badInput2("Expected an ordered range of timezone-qualified ISO timestamps.");
   if (tool_call_id === void 0) {
     if ([entry_id, disambiguation_index, result_index, segment_part, input.offset, input.length, source_version].some((value) => value !== void 0)) badInput2("Detail parameters require tool_call_id.");
   } else if ([cursor, tool_name, since, until].some((value) => value !== void 0)) {
     badInput2("Exact lookup does not take listing parameters.");
   }
-  const filter = hash(JSON.stringify([tool_name ?? null, since ?? null, until ?? null]));
+  const filter = hash(JSON.stringify([tool ?? null, since ?? null, until ?? null]));
   let page;
   if (cursor !== void 0) {
     const data = token2(cursor, ["filter", "base", "after"]);
     const { base, after } = data;
-    if (data.filter !== filter || !uint(base) || base > data.end || after !== void 0 && (!Array.isArray(after) || after.length !== 3 || !after.every(uint) || after[0] >= data.end || after[1] > after[0]) || after === void 0 && base !== data.end) {
+    if (data.filter !== filter || !uint(base) || base > data.end || after !== void 0 && (!Array.isArray(after) || after.length !== 2 || !after.every(uint) || after[0] < base || after[0] >= data.end) || after === void 0 && base !== data.end) {
       badInput2("Cursor does not match this activity query or position.");
     }
-    page = {
-      file: data.file,
-      digest: data.digest,
-      end: data.end,
-      filter,
-      base,
-      after: after === void 0 ? void 0 : [after[0], after[1], after[2]]
-    };
+    page = { file: data.file, end: data.end, filter, base, after: after && [after[0], after[1]] };
   }
   let version;
   if (source_version !== void 0) {
     const data = token2(source_version, ["selection"]);
     if (typeof data.selection !== "string" || !/^[a-f0-9]{64}$/.test(data.selection)) badInput2("Invalid source_version selection.");
-    version = { file: data.file, digest: data.digest, end: data.end, selection: data.selection };
+    version = { file: data.file, end: data.end, selection: data.selection };
   }
   if (offset > 0 && !version) badInput2("Continued segments require source_version.");
   const part = segment_part ?? "result";
@@ -13045,20 +12662,42 @@ function record(bytes) {
     return { kind: "malformed_json", message: "Malformed JSON record." };
   }
 }
+function serialize(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return invalidSession("Recorded payload exceeds the supported JSON nesting depth.");
+  }
+}
+function splitsPair(text2, at) {
+  const before = text2.charCodeAt(at - 1), after = text2.charCodeAt(at);
+  return before >= 55296 && before <= 56319 && after >= 56320 && after <= 57343;
+}
+function previewPrefix(text2, length) {
+  return text2.slice(0, splitsPair(text2, length) ? length - 1 : length);
+}
+function actionPreview(name, args) {
+  const remaining = ACTION_CHARS - name.length - 1;
+  if (remaining < 0) return { action: previewPrefix(name, ACTION_CHARS), action_truncated: true };
+  const text2 = serialize(args);
+  return { action: `${name} ${previewPrefix(text2, remaining)}`, action_truncated: text2.length > remaining || void 0 };
+}
 function substantialDetails(details) {
   if (isRecord(details)) return Object.entries(details).some(([key2, value]) => key2 !== "truncated" && key2 !== "fullOutputPath" && value != null && (key2 !== "truncation" || !isRecord(value) || Object.keys(value).some((key3) => key3 !== "truncated")));
   if (typeof details === "string" || Array.isArray(details)) return details.length > 0;
   return typeof details === "number" || typeof details === "boolean";
 }
-var detached = (value) => Buffer.from(value, "utf16le").toString("utf16le");
 function resultPreview(content, details, isError) {
   let text2 = "", chars = 0, pieces = 0;
   let hasImage = false, nonText = false;
   for (const part of typeof content === "string" ? [content] : content) {
     const value = typeof part === "string" ? part : isRecord(part) && part.type === "text" ? part.text : void 0;
     if (typeof value === "string") {
-      if (pieces++ && chars++ < 500) text2 += "\n";
-      text2 += value.slice(0, Math.max(0, 500 - chars));
+      if (pieces++ > 0) {
+        if (chars < RESULT_CHARS) text2 += "\n";
+        chars++;
+      }
+      if (chars < RESULT_CHARS) text2 += previewPrefix(value, RESULT_CHARS - chars);
       chars += value.length;
     } else if (isRecord(part) && part.type === "image") hasImage = true;
     else if (part != null) nonText = true;
@@ -13068,21 +12707,23 @@ function resultPreview(content, details, isError) {
   const upstream = top === true || nested === true ? true : top === false || nested === false ? false : void 0;
   const hasDetails = substantialDetails(details);
   return {
-    result: detached(text2),
+    result: text2,
     is_error: isError,
-    result_truncated: chars > 500 || hasImage || nonText || hasDetails || void 0,
+    result_truncated: chars > RESULT_CHARS || hasImage || nonText || hasDetails || void 0,
     has_image: hasImage || void 0,
     non_text: nonText || void 0,
     has_details: hasDetails || void 0,
     upstream_truncated: upstream
   };
 }
-async function readSnapshot(file, size, q, header, prior) {
-  const pagingBase = q.page?.base ?? 0;
+function callMatches(call, q) {
+  return (q.callIndex === void 0 || q.callIndex === call.index) && (q.entryId === void 0 || q.entryId === call.location.entry_id);
+}
+async function readSnapshot(file, size, q, prior) {
+  const base = q.page?.base ?? 0;
   const byId = /* @__PURE__ */ new Map();
-  const entries = /* @__PURE__ */ new Map();
   const diagnostics = [];
-  let diagnosticCount = 0, remainingAmbiguous = JOIN_STEPS;
+  let diagnosticCount = 0;
   const diagnose = (kind, message, location) => {
     diagnosticCount++;
     if (diagnostics.length < 5) diagnostics.push({
@@ -13094,8 +12735,9 @@ async function readSnapshot(file, size, q, header, prior) {
       content_index: location.content_index
     });
   };
-  const inRange = (time2) => !q.since && !q.until || time2 !== void 0 && (!q.since || compareTime(time2, q.since) >= 0) && (!q.until || compareTime(time2, q.until) <= 0);
-  let sessionId;
+  const inRange = (time2) => q.since === void 0 && q.until === void 0 || time2 !== void 0 && (q.since === void 0 || time2 >= q.since) && (q.until === void 0 || time2 <= q.until);
+  let sessionId, selectedCall, argsValue;
+  let selectedResult;
   const accept = (parts2, location) => {
     const bytes = parts2.length === 1 ? parts2[0] : parts2.length > 1 ? Buffer.concat(parts2, location.line_byte_length) : void 0;
     const parsed = bytes ? record(bytes) : { kind: "oversized_record", message: "Record exceeds the inspection byte limit." };
@@ -13106,8 +12748,7 @@ async function readSnapshot(file, size, q, header, prior) {
     }
     const row = parsed.value;
     if (location.line_number === 1) {
-      if (!isRecord(row) || row.type !== "session" || !nonempty(row.id)) invalidSession("Pi session header lacks an ID.");
-      if (row.version !== header.version || row.cwd !== header.cwd) stale();
+      if (!isRecord(row) || row.type !== "session" || !nonempty(row.id) || row.version !== 2 && row.version !== 3 || typeof row.cwd !== "string" || !isAbsolute5(row.cwd) || row.cwd.includes("\0")) invalidSession("Invalid Pi session header.");
       sessionId = row.id;
       return;
     }
@@ -13115,12 +12756,6 @@ async function readSnapshot(file, size, q, header, prior) {
       diagnose("malformed_record", "Record must be an object.", location);
       return;
     }
-    if (nonempty(row.id)) location.entry_id = row.id;
-    if (typeof row.parentId === "string" || row.parentId === null) location.parent_id = row.parentId;
-    const parent = typeof location.parent_id === "string" ? entries.get(location.parent_id) : void 0;
-    const id = location.entry_id;
-    const unique = id !== void 0 && !entries.has(id);
-    if (id !== void 0) entries.set(id, unique ? parent : void 0);
     if (row.type !== "message") return;
     const m = row.message;
     if (!isRecord(m)) {
@@ -13128,6 +12763,8 @@ async function readSnapshot(file, size, q, header, prior) {
       return;
     }
     if (m.role !== "assistant" && m.role !== "toolResult") return;
+    if (nonempty(row.id)) location.entry_id = row.id;
+    if (typeof row.parentId === "string" || row.parentId === null) location.parent_id = row.parentId;
     const time2 = timestamp(row.timestamp);
     if (!location.entry_id || time2 === void 0 || row.parentId !== void 0 && location.parent_id === void 0) {
       diagnose("malformed_provenance", "Missing or invalid recorded provenance.", location);
@@ -13138,14 +12775,11 @@ async function readSnapshot(file, size, q, header, prior) {
       timestamp: time2 === void 0 ? void 0 : String(row.timestamp),
       messageTime: typeof m.timestamp === "number" && Number.isFinite(m.timestamp) ? m.timestamp : void 0
     };
-    let digest;
-    const recordDigest = (id2) => id2 === q.callId && bytes ? digest ??= createHash6("sha256").update(bytes).digest("hex") : void 0;
     if (m.role === "assistant") {
       if (!Array.isArray(m.content)) {
         diagnose("malformed_record", "Assistant content must be an array.", location);
         return;
       }
-      const ancestor = { parent, calls: [] };
       for (const [contentIndex, block] of m.content.entries()) {
         if (!isRecord(block) || block.type !== "toolCall") continue;
         const callLocation = { ...location, content_index: contentIndex };
@@ -13155,69 +12789,49 @@ async function readSnapshot(file, size, q, header, prior) {
         }
         if (q.callId !== void 0 && q.callId !== block.id) continue;
         let group = byId.get(block.id);
-        if (!group) byId.set(block.id, group = { count: 0, calls: [] });
+        if (!group) byId.set(block.id, group = { count: 0, calls: [], byName: /* @__PURE__ */ new Map() });
         const index = group.count++;
         if (q.tool !== void 0 && q.tool !== block.name) continue;
-        const action = q.callId !== void 0 ? "" : detached(block.name.length >= ACTION_CHARS + 1 ? block.name.slice(0, ACTION_CHARS + 1) : `${block.name} ${serialize(block.arguments).slice(0, ACTION_CHARS - block.name.length)}`);
+        let matches3 = group.byName.get(block.name);
+        if (!matches3) group.byName.set(block.name, matches3 = { byEntry: /* @__PURE__ */ new Map(), unresolved: [], lastInRange: -1 });
+        const action = q.callId === void 0 && location.byte_offset >= base ? actionPreview(block.name, block.arguments) : { action: "" };
         const call = {
           ...provenance,
+          ...action,
           location: callLocation,
           id: block.id,
           name: block.name,
           index,
-          action,
-          recordDigest: recordDigest(block.id),
           results: [],
-          uncertain: 0
+          matches: matches3,
+          unresolvedStart: matches3.unresolved.length
         };
         group.calls.push(call);
-        ancestor.calls.push(call);
+        matches3.only = matches3.only === void 0 ? call : null;
+        const id = location.entry_id;
+        if (id !== void 0) matches3.byEntry.set(id, matches3.byEntry.has(id) ? null : call);
+        if (q.callId !== void 0 && !selectedCall && callMatches(call, q)) {
+          selectedCall = call;
+          if (q.part === "args") argsValue = block.arguments;
+        }
       }
-      if (unique && ancestor.calls.length) entries.set(id, ancestor);
     } else if (nonempty(m.toolCallId) && nonempty(m.toolName) && (typeof m.content === "string" || Array.isArray(m.content)) && (m.isError === void 0 || typeof m.isError === "boolean")) {
-      if (q.tool !== void 0 && q.tool !== m.toolName || location.byte_offset < pagingBase) return;
-      const { toolCallId, toolName, content, details, isError } = m;
-      const group = byId.get(toolCallId);
-      if (!group?.calls.length) return;
-      let remaining = JOIN_STEPS;
-      const step = () => {
-        if (--remaining < 0) invalidSession("Activity association exceeds the inspection work limit.");
-      };
-      let assigned;
-      ancestry: for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
-        for (const call of ancestor.calls) {
-          step();
-          if (call.id !== toolCallId || call.name !== toolName) continue;
-          if (assigned) {
-            assigned = void 0;
-            break ancestry;
-          }
-          assigned = call;
-        }
-        if (assigned) break;
+      const matches3 = byId.get(m.toolCallId)?.byName.get(m.toolName);
+      if (!matches3) return;
+      const parent = location.parent_id;
+      const call = matches3.only ?? (typeof parent === "string" ? matches3.byEntry.get(parent) : void 0);
+      const result = { ...provenance, preview: resultPreview(m.content, m.details, m.isError) };
+      if (selectedCall?.matches === matches3 && (!call || call === selectedCall) && resultCount(selectedCall) === (q.resultIndex ?? 0)) {
+        selectedResult = { result, message: q.part === "result" ? m : void 0 };
       }
-      let result;
-      const attach = (call, uncertain) => {
-        if (call.location.byte_offset < pagingBase && !call.inRange && !provenance.inRange) return;
-        result ??= { ...provenance, preview: {}, recordDigest: recordDigest(toolCallId) };
-        if (result.preview.result === void 0 && (q.callId !== void 0 || !uncertain && (call.inRange || provenance.inRange))) {
-          result.preview = resultPreview(content, details, isError);
-        }
-        if (uncertain) {
-          if (--remainingAmbiguous < 0) invalidSession("Activity association exceeds the inspection work limit.");
-          call.uncertain++;
-        }
-        call.results.push({ result, uncertain });
-      };
-      if (assigned) attach(assigned, false);
-      else for (const call of group.calls) {
-        step();
-        if (call.name === toolName) attach(call, true);
+      if (call) call.results.push(result);
+      else {
+        if (result.inRange) matches3.lastInRange = matches3.unresolved.length;
+        matches3.unresolved.push(result);
       }
     } else diagnose("malformed_record", "Tool result requires an ID, name, content and an optional boolean error marker.", location);
   };
-  let hasher = createHash6("sha256"), pendingHash;
-  let pos = 0, end = 0, line = 0, pending = 0, priorVerified = !prior, sawBase = pagingBase === 0;
+  let pos = 0, end = 0, line = 0, pending = 0, sawPrior = !prior, sawBase = base === 0;
   let parts = [];
   q.signal?.throwIfAborted();
   while (pos < size) {
@@ -13231,24 +12845,13 @@ async function readSnapshot(file, size, q, header, prior) {
       const next = nl === -1 ? bytesRead : nl + 1;
       const piece = chunk.subarray(from, next);
       pending += piece.length;
-      if (nl === -1) (pendingHash ??= hasher.copy()).update(piece);
-      else {
-        if (pendingHash) {
-          hasher = pendingHash;
-          pendingHash = void 0;
-        }
-        hasher.update(piece);
-      }
       if (pending <= (line === 0 ? HEADER_BYTES + 1 : RECORD_BYTES)) parts.push(piece);
       else parts = [];
       if (nl !== -1) {
         const location = { byte_offset: end, line_number: ++line, line_byte_length: pending };
         end = pos + next;
-        if (end === pagingBase) sawBase = true;
-        if (!priorVerified && prior && end >= prior.end) {
-          if (end !== prior.end || hasher.copy().digest("hex") !== prior.digest) stale();
-          priorVerified = true;
-        }
+        if (end === base) sawBase = true;
+        if (end === prior?.end) sawPrior = true;
         accept(parts, location);
         pending = 0;
         parts = [];
@@ -13257,7 +12860,7 @@ async function readSnapshot(file, size, q, header, prior) {
     }
     pos += bytesRead;
   }
-  if (!priorVerified) stale();
+  if (!sawPrior) stale();
   if (!sawBase) badInput2("Cursor base is not a recorded line boundary.");
   if (!sessionId) invalidSession("No complete Pi session header.");
   if (pending) diagnose(
@@ -13265,26 +12868,7 @@ async function readSnapshot(file, size, q, header, prior) {
     "Pending tail has no terminating newline.",
     { byte_offset: end, line_number: line + 1, line_byte_length: pending }
   );
-  return { sessionId, end, digest: hasher.digest("hex"), byId, diagnosticCount, diagnostics };
-}
-function serialize(value) {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return invalidSession("Recorded payload exceeds the supported JSON nesting depth.");
-  }
-}
-async function prefixDigest(file, end, signal) {
-  signal?.throwIfAborted();
-  const buffer = Buffer.allocUnsafe(READ_BYTES), hasher = createHash6("sha256");
-  for (let position = 0; position < end; ) {
-    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, end - position), position);
-    signal?.throwIfAborted();
-    if (!bytesRead) stale();
-    hasher.update(buffer.subarray(0, bytesRead));
-    position += bytesRead;
-  }
-  return hasher.digest("hex");
+  return { sessionId, end, byId, argsValue, selectedResult, diagnosticCount, diagnostics };
 }
 function diagnosticsFor(snapshot) {
   const { diagnosticCount, diagnostics } = snapshot;
@@ -13301,57 +12885,25 @@ function missingResult(snapshot) {
 function piActivityResult(details) {
   return { content: [{ type: "text", text: JSON.stringify(details) }], details, isError: "error" in details };
 }
-function mcpActivityResult(response) {
-  const isError = "error" in response;
-  const text2 = isError ? response.error.message : response.status === "ambiguous" ? `${response.total_candidates_count} matching recorded calls; select a candidate.` : "items" in response ? `${response.items.length} recorded tool calls.` : "Recorded tool call details.";
-  const content = [{ type: "text", text: text2 }];
-  return { content, structuredContent: response, isError };
+function resultCount(call) {
+  return call.results.length + call.matches.unresolved.length - call.unresolvedStart;
 }
-function fitsActivityWire(response) {
-  return [piActivityResult, mcpActivityResult].every((format) => Buffer.byteLength(JSON.stringify(format(response)), "utf8") <= ACTIVITY_WIRE_MAX_BYTES);
-}
-function boundedActivity(response) {
-  if (!fitsActivityWire(response)) invalidSession("Required activity metadata exceeds the wire byte limit.");
-  return response;
-}
-async function savedSegment(file, call, result, q) {
-  const target = q.part === "args" ? call : result;
-  if (!target?.recordDigest) stale();
-  const { byte_offset, line_byte_length } = target.location;
-  q.signal?.throwIfAborted();
-  const buffer = Buffer.allocUnsafe(line_byte_length), hasher = createHash6("sha256");
-  for (let at = 0; at < buffer.length; ) {
-    const { bytesRead } = await file.read(buffer, at, Math.min(READ_BYTES, buffer.length - at), byte_offset + at);
-    q.signal?.throwIfAborted();
-    if (!bytesRead) stale();
-    hasher.update(buffer.subarray(at, at + bytesRead));
-    at += bytesRead;
-  }
-  if (hasher.digest("hex") !== target.recordDigest) stale();
-  const row = record(buffer);
-  if (!("value" in row) || !isRecord(row.value) || !isRecord(row.value.message)) stale();
-  const message = row.value.message;
-  if (q.part === "result") return serialize(message);
-  const block = Array.isArray(message.content) ? message.content[call.location.content_index] : void 0;
-  if (!isRecord(block) || !Object.hasOwn(block, "arguments")) stale();
-  return serialize(block.arguments);
-}
-async function detail(file, snapshot, source, q) {
+function detail(snapshot, source, q) {
   const group = q.callId === void 0 ? [] : snapshot.byId.get(q.callId)?.calls ?? [];
   const diagnostics = diagnosticsFor(snapshot);
   if (!group.length) {
     if (q.version) badInput2("source_version does not match the selected call.");
-    return boundedActivity({
+    return {
       status: snapshot.diagnosticCount ? "partial" : "not_found",
       ...diagnostics,
       error: snapshot.diagnosticCount ? { code: "LARVA_SESSION_INVALID", message: "Call ID not observed; inspection was incomplete." } : { code: "LARVA_SESSION_NOT_FOUND", message: "Call ID not found in recorded session." }
-    });
+    };
   }
-  const matching = q.callIndex !== void 0 ? group.slice(q.callIndex, q.callIndex + 1) : q.entryId !== void 0 ? group.filter((call2) => call2.location.entry_id === q.entryId) : group;
+  const matching = q.callIndex !== void 0 ? group.slice(q.callIndex, q.callIndex + 1) : q.entryId !== void 0 ? group.filter((call2) => callMatches(call2, q)) : group;
   if (!matching.length) badInput2("Call selector is out of range or does not match.");
   if (matching.length > 1) {
     if (q.version) badInput2("source_version requires an exact call selection.");
-    return boundedActivity({
+    return {
       status: "ambiguous",
       candidates: matching.slice(0, 5).map((c) => ({
         index: c.index,
@@ -13362,11 +12914,21 @@ async function detail(file, snapshot, source, q) {
       candidates_truncated: matching.length > 5,
       selection: "Use the zero-based disambiguation_index or an entry_id that selects one call.",
       ...diagnostics
-    });
+    };
   }
-  const call = matching[0], count = call.results.length;
-  const result = (q.resultIndex !== void 0 ? call.results[q.resultIndex] : !call.uncertain && count === 1 ? call.results[0] : void 0)?.result;
-  if (q.resultIndex !== void 0 && !result) badInput2("result_index is out of range for recorded candidates.");
+  const call = matching[0], count = resultCount(call);
+  const ambiguous = count > 1 || count > call.results.length;
+  if (q.resultIndex !== void 0 && q.resultIndex >= count) badInput2("result_index is out of range for recorded candidates.");
+  const candidates2 = [];
+  const result = !ambiguous || q.resultIndex !== void 0 ? snapshot.selectedResult?.result : void 0;
+  if (ambiguous) {
+    let attached = 0, unresolved = call.unresolvedStart;
+    for (let index = 0; index < Math.min(count, 5); index++) {
+      const direct = call.results[attached], shared = call.matches.unresolved[unresolved];
+      const next2 = direct && (!shared || direct.location.byte_offset < shared.location.byte_offset) ? call.results[attached++] : call.matches.unresolved[unresolved++];
+      candidates2.push({ ...next2.location, index, result_timestamp: next2.timestamp, is_error: next2.preview.is_error });
+    }
+  }
   const response = {
     status: "success",
     session_id: snapshot.sessionId,
@@ -13377,25 +12939,17 @@ async function detail(file, snapshot, source, q) {
       call_location: call.location,
       call_timestamp: call.timestamp,
       call_message_timestamp: call.messageTime,
-      result_state: call.uncertain || count > 1 && !result ? "ambiguous" : result ? void 0 : missingResult(snapshot),
-      result_association: call.uncertain ? "ambiguous" : void 0,
-      unassociated_results_count: call.uncertain || void 0,
+      result_state: result ? void 0 : ambiguous ? "ambiguous" : missingResult(snapshot),
       result_location: result?.location,
       result_timestamp: result?.timestamp,
       result_message_timestamp: result?.messageTime,
       is_error: result?.preview.is_error,
       upstream_truncated: result?.preview.upstream_truncated,
-      result_candidates_count: count > 1 || call.uncertain ? count : void 0,
-      result_candidates: count > 1 || call.uncertain ? call.results.slice(0, 5).map(({ result: r }, index) => ({
-        index,
-        ...r.location,
-        result_timestamp: r.timestamp,
-        is_error: r.preview.is_error
-      })) : void 0,
+      result_candidates_count: ambiguous ? count : void 0,
+      result_candidates: ambiguous ? candidates2 : void 0,
       selected_result_index: q.resultIndex
     }
   };
-  boundedActivity(response);
   if (q.part === "result" && !result) {
     if (q.version) badInput2("source_version does not match an available segment.");
     return response;
@@ -13407,119 +12961,68 @@ async function detail(file, snapshot, source, q) {
     q.part === "result" ? result?.location.byte_offset : null
   ]));
   if (q.version && q.version.selection !== selection) badInput2("source_version belongs to a different call, result or segment part.");
-  const text2 = await savedSegment(file, call, result, q);
+  const text2 = serialize(q.part === "args" ? snapshot.argsValue : snapshot.selectedResult?.message);
   if (q.offset > text2.length) badInput2("Offset exceeds saved data length.");
-  const splitsPair = (at) => {
-    const before = text2.charCodeAt(at - 1), after = text2.charCodeAt(at);
-    return before >= 55296 && before <= 56319 && after >= 56320 && after <= 57343;
+  if (splitsPair(text2, q.offset)) badInput2("Offset splits a UTF-16 surrogate pair.");
+  let next = Math.min(q.offset + q.length, text2.length);
+  if (splitsPair(text2, next)) next += next === q.offset + 1 ? 1 : -1;
+  const more = next < text2.length;
+  response.call.segment = {
+    part: q.part,
+    encoding: "json",
+    offset_units: "UTF-16 code units",
+    text: text2.slice(q.offset, next),
+    offset: q.offset,
+    length: next - q.offset,
+    total_chars: text2.length,
+    has_more: more,
+    continuation_offset: more ? next : void 0,
+    source_version: encode({ ...source, selection }),
+    upstream_truncated: q.part === "result" ? result?.preview.upstream_truncated : void 0
   };
-  if (splitsPair(q.offset)) badInput2("Offset splits a UTF-16 surrogate pair.");
-  const source_version = encode({ ...source, selection });
-  const segment = (length2) => {
-    const next = q.offset + length2;
-    return {
-      part: q.part,
-      encoding: "json",
-      offset_units: "UTF-16 code units",
-      text: text2.slice(q.offset, next),
-      offset: q.offset,
-      length: length2,
-      total_chars: text2.length,
-      has_more: next < text2.length,
-      continuation_offset: next < text2.length ? next : void 0,
-      source_version,
-      upstream_truncated: q.part === "result" ? result?.preview.upstream_truncated : void 0
-    };
-  };
-  const minimum = q.offset === text2.length ? 0 : splitsPair(q.offset + 1) ? 2 : 1;
-  let length = Math.max(minimum, Math.min(q.length, text2.length - q.offset));
-  for (; ; ) {
-    if (splitsPair(q.offset + length)) length--;
-    response.call.segment = segment(length);
-    if (fitsActivityWire(response)) return response;
-    if (length === minimum) invalidSession("Required activity segment exceeds the wire byte limit.");
-    length = Math.max(minimum, Math.floor(length * 0.75));
-  }
+  return response;
 }
 function listing(snapshot, source, q) {
   const base = q.page?.base ?? 0, after = q.page?.after;
   let eligible = 0, sawAfter = !after;
   const selected = [];
-  const timeFiltered = q.since !== void 0 || q.until !== void 0;
-  const offer = (call, position, count, result, lateUncertain) => {
-    if (after && compare(position, after) === 0) sawAfter = true;
-    if (after && compare(position, after) <= 0) return;
-    eligible++;
-    if (selected.length === q.limit && compare(position, selected[q.page ? q.limit - 1 : 0].position) * (q.page ? 1 : -1) >= 0) return;
-    const item = {
-      call_id: call.id,
-      action: call.action.slice(0, ACTION_CHARS),
-      action_truncated: call.action.length > ACTION_CHARS || void 0,
-      disambiguation_index: count > 1 ? call.index : void 0,
-      update_type: lateUncertain === void 0 ? void 0 : "late_result",
-      matched_by: timeFiltered ? call.inRange ? "call_timestamp" : "result_timestamp" : void 0
-    };
-    if (lateUncertain ?? call.uncertain > 0) {
-      item.result_state = "ambiguous";
-      item.result_association = "ambiguous";
-      item.unassociated_results_count = lateUncertain ? void 0 : call.uncertain;
-    } else if (!result && call.results.length > 1) {
-      item.result_state = "ambiguous";
-      item.result_candidates_count = call.results.length;
-      item.result_selection = "Use exact call lookup with result_index.";
-    } else if (!result) item.result_state = missingResult(snapshot);
-    else Object.assign(item, result.preview);
-    selected.push({ position, item });
-    selected.sort((a, b) => compare(a.position, b.position));
-    if (selected.length > q.limit) q.page ? selected.pop() : selected.shift();
-  };
   for (const { calls, count } of snapshot.byId.values()) {
     for (const call of calls) {
       const start = call.location.byte_offset;
-      if (start < base) {
-        for (const { result, uncertain } of call.results) {
-          offer(call, [result.location.byte_offset, start, call.location.content_index], count, result, uncertain);
-        }
-      } else if (call.inRange || call.results.some(({ result }) => result.inRange)) {
-        offer(call, [start, start, call.location.content_index], count, call.results.length === 1 ? call.results[0].result : void 0);
-      }
+      if (start < base || !(call.inRange || call.matches.lastInRange >= call.unresolvedStart || call.results.some((r) => r.inRange))) continue;
+      const position = [start, call.location.content_index];
+      if (after && compare(position, after) === 0) sawAfter = true;
+      if (after && compare(position, after) <= 0) continue;
+      eligible++;
+      selected.push({ position, call, count });
+      selected.sort((a, b) => compare(a.position, b.position));
+      if (selected.length > q.limit) q.page ? selected.pop() : selected.shift();
     }
   }
-  if (!sawAfter) badInput2("Cursor position does not identify a matching recorded event.");
-  if (!q.page) eligible = selected.length;
-  const makeResponse = () => {
-    const more = eligible > selected.length;
-    return {
-      status: "success",
-      items: selected.map((x) => x.item),
-      has_more: more,
-      cursor: encode({
-        ...source,
-        filter: q.filter,
-        base: more ? base : source.end,
-        after: more ? selected.at(-1)?.position : void 0
-      }),
-      ...diagnosticsFor(snapshot)
+  if (!sawAfter) badInput2("Cursor position does not identify a matching recorded call.");
+  const more = q.page !== void 0 && eligible > selected.length;
+  const items = selected.map(({ call, count }) => {
+    const item = {
+      call_id: call.id,
+      action: call.action,
+      action_truncated: call.action_truncated,
+      disambiguation_index: count > 1 ? call.index : void 0
     };
-  };
-  let response = makeResponse();
-  while (!fitsActivityWire(response) && selected.length > 1) {
-    selected.pop();
-    response = makeResponse();
-  }
-  if (!fitsActivityWire(response) && selected.length) {
-    const item = selected[0].item;
-    if (item.result !== void 0) {
-      delete item.result;
-      item.result_state = "present_omitted";
-      item.result_truncated = true;
-    }
-    if (!fitsActivityWire(response) && item.action.length > 50) {
-      item.action = item.action.slice(0, 50);
-      item.action_truncated = true;
-    }
-  }
-  return boundedActivity(response);
+    const resultCandidates = resultCount(call);
+    if (resultCandidates > 1 || resultCandidates > call.results.length) {
+      item.result_state = "ambiguous";
+      item.result_candidates_count = resultCandidates;
+      item.result_selection = "Use exact call lookup with result_index.";
+    } else if (resultCandidates === 0) item.result_state = missingResult(snapshot);
+    else Object.assign(item, call.results[0].preview);
+    return item;
+  });
+  return { status: "success", items, has_more: more, cursor: encode({
+    ...source,
+    filter: q.filter,
+    base: more ? base : source.end,
+    after: more ? selected.at(-1)?.position : void 0
+  }), ...diagnosticsFor(snapshot) };
 }
 async function inspectSubagentActivity(larvaHome, input) {
   let signal;
@@ -13527,27 +13030,30 @@ async function inspectSubagentActivity(larvaHome, input) {
     const q = parse2(input);
     signal = q.signal;
     signal?.throwIfAborted();
-    const target = await resolveCanonicalSessionPath(larvaHome, q.path);
+    const target = q.path, root = getLarvaHomePaths(await canonicalPath(larvaHome)).sessions;
+    if (dirname10(target) !== root || Buffer.byteLength(basename11(target)) > MAX_SESSION_NAME_BYTES) {
+      invalidSession("Invalid Pi session transcript path.");
+    }
+    await requireStateDirectory(root).catch((error) => {
+      if (isErrno(error, "ENOENT")) throw error;
+      invalidSession("Invalid Pi session transcript directory.");
+    });
+    const entry = await lstat7(target, { bigint: true });
+    if (!entry.isFile() || await realpath7(target) !== target) invalidSession("Invalid Pi session transcript path.");
     const file = await open7(target, constants9.O_RDONLY | constants9.O_NONBLOCK | constants9.O_NOFOLLOW);
     let response;
     try {
       const initial = await file.stat({ bigint: true });
-      if (!initial.isFile()) invalidSession("Target is not a regular session file.");
-      const checkTarget = async () => {
-        const current = await resolveCanonicalSessionPath(larvaHome, target).then((path) => stat6(path, { bigint: true })).catch(stale);
-        if (current.dev !== initial.dev || current.ino !== initial.ino || current.size < initial.size) stale();
-      };
-      await checkTarget();
+      if (!initial.isFile() || entry.dev !== initial.dev || entry.ino !== initial.ino) stale();
       const identity = hash(JSON.stringify([target, String(initial.dev), String(initial.ino)]));
       const prior = q.version ?? q.page;
       if (prior && (prior.file !== identity || BigInt(prior.end) > initial.size)) stale();
       const size = q.version?.end ?? (q.page?.after ? q.page.end : Number(initial.size));
-      const header = await readSessionHeader(larvaHome, target);
-      const snapshot = await readSnapshot(file, size, q, header, prior);
-      const source = { file: identity, end: snapshot.end, digest: snapshot.digest };
-      response = q.callId !== void 0 ? await detail(file, snapshot, source, q) : listing(snapshot, source, q);
-      if (await prefixDigest(file, snapshot.end, signal) !== snapshot.digest) stale();
-      await checkTarget();
+      if (!uint(size)) invalidSession("Session size exceeds the supported byte offset range.");
+      const snapshot = await readSnapshot(file, size, q, prior);
+      const source = { file: identity, end: snapshot.end };
+      signal?.throwIfAborted();
+      response = q.callId !== void 0 ? detail(snapshot, source, q) : listing(snapshot, source, q);
     } finally {
       await file.close();
     }
@@ -13561,8 +13067,7 @@ async function inspectSubagentActivity(larvaHome, input) {
     if (isErrno(error, "ELOOP")) {
       return { status: "failed", error: { code: "LARVA_SESSION_INVALID", message: "Session path changed before opening." } };
     }
-    const failure = { status: "failed", error: toErrorEnvelope(error).error };
-    return fitsActivityWire(failure) ? failure : { status: "failed", error: { code: failure.error.code, message: "Activity inspection failed; diagnostic exceeds the wire byte limit." } };
+    return { status: "failed", error: toErrorEnvelope(error).error };
   }
 }
 
@@ -13755,17 +13260,16 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
           }
         }
       };
-      const inspectRecorded = async (part, page, selection) => {
+      const inspectRecorded = async (part, page) => {
         const current = row();
         if (!current || detailLoading) return;
         const id = ++detailRequest;
         detailLoading = true;
         repaint();
         const item = recorded?.items[recorded.index];
-        const coordinates = selection ?? { disambiguation_index: item?.disambiguation_index };
         const args = { task_id: current.task_id, ...part && item ? {
           tool_call_id: item.call_id,
-          ...coordinates,
+          disambiguation_index: item.disambiguation_index,
           segment_part: part,
           ...page?.continuation_offset !== void 0 && { offset: page.continuation_offset, source_version: page.source_version }
         } : { limit: 20, cursor: recorded?.cursor } };
@@ -13776,12 +13280,9 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
             recorded = { items: result.items, index: 0, cursor: result.cursor, more: result.has_more, incomplete: result.inspection_complete === false };
             segment = void 0;
           } else if (part) {
-            const base = { part, selection: coordinates, incomplete: result.inspection_complete === false };
-            if (result.status === "ambiguous") segment = { ...base, kind: "choose", coordinate: "disambiguation_index", index: 0, count: result.total_candidates_count };
-            else if (result.status === "success" && "call" in result && result.call.segment) segment = { ...base, kind: "page", page: result.call.segment };
-            else if (result.status === "success" && "call" in result && result.call.result_candidates_count) {
-              segment = { ...base, kind: "choose", coordinate: "result_index", index: 0, count: result.call.result_candidates_count };
-            } else segment = { ...base, kind: "error", message: "error" in result ? result.error.message : "No unambiguous saved segment." };
+            const base = { part, incomplete: result.inspection_complete === false };
+            if (result.status === "success" && "call" in result && result.call.segment) segment = { ...base, kind: "page", page: result.call.segment };
+            else segment = { ...base, kind: "error", message: "error" in result ? result.error.message : "No unambiguous saved segment. Inspect the transcript for details." };
           } else actionStatus = "error" in result ? result.error.message : "No recorded activity.";
           scroll = 0;
         } catch (error) {
@@ -13827,7 +13328,7 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
                 accent(`Recorded ${segment.part} \xB7 Esc back${page?.has_more ? " \xB7 N next page" : ""}`),
                 ...segment.incomplete ? [dim("Inspection incomplete")] : [],
                 ...page?.upstream_truncated ? [dim("Recording truncated upstream")] : [],
-                ...terminalLines(segment.kind === "choose" ? `Candidate ${segment.index + 1}/${segment.count} \xB7 J/K select \xB7 Enter open` : segment.kind === "error" ? segment.message : segment.page.text, inner)
+                ...terminalLines(segment.kind === "error" ? segment.message : segment.page.text, inner)
               ];
             }
             if (recorded) return [
@@ -13862,7 +13363,7 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
           case "Prompt":
           case "Output": {
             const page = textPage?.result;
-            const content = page?.state === "ok" ? literalTerminalLines(page.text, inner) : terminalLines(!page ? "Loading text\u2026" : run && activeTab() === "Output" ? run.output_diagnostic?.message ?? (run.output_state === "pending" ? "Output pending" : `Output ${run.output_state.replaceAll("_", " ")} (text unavailable)`) : "Text unavailable for this run.", inner);
+            const content = page?.state === "ok" ? terminalLines(page.text, inner) : terminalLines(!page ? "Loading text\u2026" : run && activeTab() === "Output" ? run.output_diagnostic?.message ?? (run.output_state === "pending" ? "Output pending" : `Output ${run.output_state.replaceAll("_", " ")} (text unavailable)`) : "Text unavailable for this run.", inner);
             return [...rule(activeTab() === "Output" ? "Result" : "Prompt"), ...content];
           }
         }
@@ -13997,21 +13498,13 @@ Enter/y confirm \xB7 Esc/n back`, inner);
           else if (matchesKey2(data, "enter") && mode === "selector") {
             if (row()) setMode("detail");
           } else if (matchesKey2(data, "n")) {
-            if (segment?.kind === "page" && segment.page.has_more) void inspectRecorded(segment.part, segment.page, segment.selection);
+            if (segment?.kind === "page" && segment.page.has_more) void inspectRecorded(segment.part, segment.page);
             else if (!segment && recorded?.more) void inspectRecorded();
             else if (textPage?.result?.state === "ok" && textPage.result.continuation_offset !== void 0) {
               void readPage(textPage.result.continuation_offset, textPage.result.source_version);
             }
-          } else if (mode === "detail" && activeTab() === "Timeline") {
-            if (segment) {
-              if (segment.kind === "choose" && !detailLoading) {
-                if (matchesKey2(data, "enter")) void inspectRecorded(segment.part, void 0, { ...segment.selection, [segment.coordinate]: segment.index });
-                else if (matchesKey2(data, "j") || matchesKey2(data, "k")) {
-                  segment.index = Math.max(0, Math.min(segment.count - 1, segment.index + (matchesKey2(data, "j") ? 1 : -1)));
-                  repaint();
-                }
-              }
-            } else if (matchesKey2(data, "f")) {
+          } else if (mode === "detail" && activeTab() === "Timeline" && !segment) {
+            if (matchesKey2(data, "f")) {
               following = !following;
               repaint();
             } else if (matchesKey2(data, "enter")) void inspectRecorded(recorded?.items.length ? "args" : void 0);
@@ -14096,9 +13589,6 @@ function registerPiCommands(pi, current, modelMap) {
       return true;
     };
   };
-  const reportLegacyFailure = (ctx, action, session, error) => {
-    if (typeof session.exportReloadSnapshot !== "function") reportPiOutcome(ctx, action, toErrorEnvelope(normalizeLegacyLarvaError(error)));
-  };
   const choosePersona = handle("larva-persona", async (id, ctx) => {
     const state = current(), { session, personas } = state;
     const active = session.activePersona?.id ?? null;
@@ -14107,7 +13597,7 @@ function registerPiCommands(pi, current, modelMap) {
     check();
     const selected = id || await selectPersona(ctx, await personas.list(), active);
     if (selected === void 0) reportPiOutcome(ctx, "larva-persona", { status: "dismissed" });
-    else await session.selectPersona(selected, check).catch((error) => reportLegacyFailure(ctx, "larva-persona", session, error));
+    else await session.selectPersona(selected, check).catch(() => void 0);
   });
   pi.registerCommand("larva-persona", {
     description: "Select or inspect the active Larva persona",
@@ -14145,11 +13635,11 @@ function registerPiCommands(pi, current, modelMap) {
         check();
         args = choice2;
       }
-      await session.setMode(args).catch((error) => reportLegacyFailure(ctx, "larva-mode", session, error));
+      await session.setMode(args).catch(() => void 0);
     })
   });
   const profiles = async (home) => {
-    const names = (await readdir4(home).catch(() => [])).flatMap((file) => {
+    const names = (await readdir3(home).catch(() => [])).flatMap((file) => {
       const name = /^model-map\.(.+)\.json$/.exec(file)?.[1];
       return isValidProfileName(name) ? [name] : [];
     }).sort();
@@ -14240,15 +13730,10 @@ function registerPiCommands(pi, current, modelMap) {
 import { randomUUID as randomUUID4 } from "node:crypto";
 
 // src/surfaces/tool-schemas.ts
-var isPlainObject2 = (value) => {
-  if (!isRecord(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
-};
 var hasRequired = (value, keys2) => keys2.every((key2) => Object.hasOwn(value, key2));
 function matches2(schema, value) {
   if ("anyOf" in schema) return schema.anyOf.some((option) => matches2(option, value));
-  if (!("type" in schema)) return isPlainObject2(value) && hasRequired(value, schema.required);
+  if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required);
   switch (schema.type) {
     case "string": {
       if (typeof value !== "string" || !value.isWellFormed() || schema.minLength && !value.length || schema.enum && !schema.enum.includes(value)) return false;
@@ -14265,7 +13750,7 @@ function matches2(schema, value) {
     case "array":
       return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? Infinity) && (!schema.uniqueItems || new Set(value).size === value.length) && value.every((item) => matches2(schema.items, item));
     case "object": {
-      if (!isPlainObject2(value) || !hasRequired(value, schema.required ?? []) || schema.not && matches2(schema.not, value)) return false;
+      if (!isPlainObject(value) || !hasRequired(value, schema.required ?? []) || schema.not && matches2(schema.not, value)) return false;
       return Object.entries(value).every(([key2, field2]) => Object.hasOwn(schema.properties, key2) && matches2(schema.properties[key2], field2));
     }
   }
@@ -14367,13 +13852,13 @@ var searchMentionsSchema = object3({
   path: described({ type: "array", items: text }, "Non-empty components of the mention path.")
 }, "query");
 var statusSchema = commonToolSchemas.larva_subagent_status;
-var panelQueryKeys = [...Object.keys(statusSchema.properties), "cursor", "include_fleet_epochs"];
+var panelQueryKeys = [...Object.keys(statusSchema.properties), "cursor"];
 var subagentPanelSchema = {
   ...statusSchema,
   properties: {
     ...statusSchema.properties,
+    limit: described(statusSchema.properties.limit, "Base list size (default 25 for explicit active or recent scope, otherwise 10); live runs may extend active and recent replies."),
     cursor: described(text, "Continue a disk session listing after this cursor."),
-    include_fleet_epochs: described(boolean, "Include all live run epochs independently of the status limit."),
     run_epochs: described({ ...epochs, minItems: 1 }, "Pin refreshes to the exact run instances."),
     slice: described(object3({
       task_id: taskId,
@@ -14485,7 +13970,7 @@ function registerPiTools(pi, bindings, launchedChild = false) {
       };
       const outcome = await session.larva_persona_switch(input, request);
       if (outcome.ok) return outcome;
-      const envelope = toErrorEnvelope(typeof session.exportReloadSnapshot === "function" ? outcome.error : normalizeLegacyLarvaError(outcome.error));
+      const envelope = toErrorEnvelope(outcome.error);
       const details = envelope.error.details;
       const confirmation = isRecord(details) ? details.denial : void 0;
       if ((confirmation === "deny" || confirmation === "dismissed" || confirmation === "timeout") && ctx.mode === "tui") {
@@ -14610,19 +14095,8 @@ function nativeRouteFlags() {
 }
 function startupErrorLine(error) {
   const { error: { code, message } } = toErrorEnvelope(error);
-  const encode2 = (message2) => `${JSON.stringify({ ok: false, error: { code, message: message2 } })}
+  return `${JSON.stringify({ ok: false, error: { code, message: clipCodePoints(redactCredentials(message), 512) } })}
 `;
-  const redacted = redactCredentials(message);
-  const line = encode2(redacted);
-  if (Buffer.byteLength(line) <= 4096) return line;
-  const points = Array.from(redacted.slice(0, 4096));
-  let low = 0, high = points.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (Buffer.byteLength(encode2(points.slice(0, mid).join("") + "\u2026")) <= 4096) low = mid;
-    else high = mid - 1;
-  }
-  return encode2(points.slice(0, low).join("") + "\u2026");
 }
 function frameBridge() {
   const bridge = Reflect.get(globalThis, childBridge);
@@ -14630,78 +14104,6 @@ function frameBridge() {
     throw new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", "The Larva child RPC frame bridge is unavailable.");
   }
   return bridge;
-}
-function projectProviderPrompt(payload, compose) {
-  if (!isRecord(payload)) return;
-  const patchText = (record2, key2, transform2) => {
-    const text2 = record2[key2];
-    if (typeof text2 !== "string") return;
-    const updated = transform2(text2);
-    return updated === text2 ? null : { [key2]: updated };
-  };
-  const patchList = (record2, key2, transform2, update) => {
-    const items = record2[key2];
-    if (!Array.isArray(items)) return;
-    let handled = false;
-    let next;
-    for (const [index, item] of items.entries()) {
-      if (!isRecord(item)) continue;
-      const patch = update(item, handled ? stripPersonaPrompt : transform2);
-      if (patch === void 0) continue;
-      handled = true;
-      if (patch) (next ??= items.slice())[index] = { ...item, ...patch };
-    }
-    return next ? { [key2]: next } : handled ? null : void 0;
-  };
-  const patchPart = (part, transform2) => patchText(part, "text", transform2);
-  const patchMessage = (message, transform2) => {
-    if (message.role !== "system" && message.role !== "developer") return;
-    return typeof message.content === "string" ? patchText(message, "content", transform2) : patchList(message, "content", transform2, patchPart);
-  };
-  const context = isRecord(payload.context) ? payload.context : void 0;
-  const config = isRecord(payload.config) ? payload.config : void 0;
-  let transform = compose;
-  const claim = (patch) => {
-    if (patch !== void 0) transform = stripPersonaPrompt;
-    return patch;
-  };
-  const flatPrompt = claim(patchText(payload, "systemPrompt", transform));
-  const contextPrompt = claim(context && patchText(context, "systemPrompt", transform));
-  const contextMessages = claim(context && patchList(context, "messages", transform, patchMessage));
-  const configPrompt = claim(config && patchText(config, "systemInstruction", transform));
-  const systemInstruction = claim(patchText(payload, "systemInstruction", transform));
-  const system = claim(typeof payload.system === "string" ? patchText(payload, "system", transform) : patchList(payload, "system", transform, (part, project) => part.text === "You are Claude Code, Anthropic's official CLI for Claude." ? void 0 : patchPart(part, project)));
-  const input = claim(patchList(payload, "input", transform, patchMessage));
-  const instructions = claim(patchText(payload, "instructions", transform));
-  const messages = patchList(payload, "messages", transform, patchMessage);
-  if (flatPrompt || contextPrompt || contextMessages || configPrompt || systemInstruction || system || input || instructions || messages) {
-    return {
-      ...payload,
-      ...flatPrompt,
-      ...systemInstruction,
-      ...system,
-      ...input,
-      ...instructions,
-      ...messages,
-      ...(contextPrompt || contextMessages) && { context: { ...context, ...contextPrompt, ...contextMessages } },
-      ...configPrompt && { config: { ...config, ...configPrompt } }
-    };
-  }
-}
-function hasDisallowedDeclaration(payload, denies) {
-  if (!isRecord(payload)) return false;
-  const field2 = (value, key2) => isRecord(value) ? value[key2] : void 0;
-  const some = (value, predicate) => Array.isArray(value) && value.some((entry) => isRecord(entry) && predicate(entry));
-  const catalog = (value) => some(value, (tool) => {
-    const name = field2(tool.function, "name") ?? field2(tool.custom, "name") ?? field2(tool.toolSpec, "name") ?? tool.name;
-    return typeof name === "string" && denies(name) || catalog(tool.functionDeclarations);
-  });
-  const messages = (value) => some(value, (message) => message.role === "system" && (catalog(message.tools) || catalog(message.toolsAdded) || some(message.content, (block) => {
-    const tool = block.type === "tool_addition" ? block.tool : block;
-    const name = field2(field2(tool, "definition"), "name");
-    return field2(tool, "type") === "tool_definition" && typeof name === "string" && denies(name);
-  })));
-  return catalog(payload.tools) || catalog(field2(payload.config, "tools")) || catalog(field2(payload.toolConfig, "tools")) || catalog(field2(payload.context, "tools")) || messages(field2(payload.context, "messages")) || messages(payload.messages) || some(payload.input, (item) => (item.type === "additional_tools" || item.type === "tool_search_output") && catalog(item.tools));
 }
 function formatSubagentMessage({ customType, details }) {
   const fields = (keys2) => keys2.map((key2) => `${key2}: ${JSON.stringify(details[key2] ?? null)}`);
@@ -14760,19 +14162,7 @@ function larvaExtension(pi) {
       return;
     }
     const visible = new Set(composeToolPolicy(pi.getActiveTools(), policy(state)));
-    const allows = (name) => visible.has(name);
-    const { session } = state;
-    if (typeof session.exportReloadSnapshot === "function") session.resolveSystemPrompt(request, allows);
-    else {
-      session.resolveSystemPrompt({ scope: "main", systemPrompt: "", reply(result) {
-        const compose = (base) => session.composeSystemPrompt(base);
-        replyToSystemPrompt(
-          request,
-          result.status === "ok" ? compose : void 0,
-          (context) => projectTranscript(context, compose(""), allows)
-        );
-      } });
-    }
+    state.session.resolveSystemPrompt(request, (name) => visible.has(name));
   });
   let unsubscribePrompt = subscribePrompt();
   const autocompleteUIs = /* @__PURE__ */ new WeakSet();
@@ -14941,7 +14331,7 @@ function larvaExtension(pi) {
       await retireLegacyFleet(ctx, false);
       const key2 = `${ctx.sessionManager.getSessionId()}\0${ctx.sessionManager.getSessionFile() ?? ""}`;
       const home = await canonicalPath(resolveLarvaHome(env));
-      const saved = reason === "reload" && key2 === retained?.key && home === retained.home ? retained : void 0;
+      const saved = reason === "reload" && retained?.schema_version === 1 && key2 === retained.key && home === retained.home ? retained : void 0;
       if (unclaimed && !saved) {
         const supervisor2 = unclaimed;
         unclaimed = void 0;
@@ -14949,7 +14339,6 @@ function larvaExtension(pi) {
       }
       const baseline = pi.getActiveTools();
       const personas = new PersonaStore(home);
-      let opaque = false;
       const adapter = {
         readRoute() {
           return {
@@ -14976,17 +14365,16 @@ function larvaExtension(pi) {
           if (action === "route_uncertain") uncertainModelEntry = lastModelEntry(ctx)?.id;
           if (action === "larva-model-map" && isRecord(data)) {
             if (data.status === "inspect") return;
-            if (profileTransition?.session === session && data.status === "switched" && typeof data.profile === "string") {
+            if (profileTransition?.session === session && data.status === "switched") {
               const committed2 = session.committedModelMap;
               const { supervisor: supervisor2, fleet } = profileTransition;
-              profileTransition.fence = committed2 ? supervisor2.commitProfile(committed2.name, fleet, committed2.map) : supervisor2.commitProfile(data.profile, fleet);
+              if (committed2) profileTransition.fence = supervisor2.commitProfile(committed2.name, fleet, committed2.map);
             }
           }
           if (live?.session === session) {
             badge(ctx, session);
             if (action !== "startup") syncTools();
           }
-          if (opaque && (action === "larva-persona" || action === "larva-mode") && isRecord(data) && data.ok === false) return;
           if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         }
       };
@@ -15005,33 +14393,16 @@ function larvaExtension(pi) {
         },
         loadProfile: (profile) => loadDiskModelMap(home, modelMapProfilePath(home, profile))
       };
-      const legacy = saved?.schema_version === void 0 ? saved : void 0;
-      const snapshot = saved?.schema_version === 1 ? saved.snapshot : typeof legacy?.session.exportReloadSnapshot === "function" ? await legacy.session.exportReloadSnapshot() : void 0;
-      opaque = !!legacy && !snapshot;
-      const session = snapshot ? SessionContext.fromReloadSnapshot(snapshot, sessionOptions, config) : legacy?.session ?? new SessionContext({ ...sessionOptions, flags: { persona, mode, native: reason === "startup" ? nativeRouteFlags() : void 0 } });
+      const session = saved ? SessionContext.fromReloadSnapshot(saved.snapshot, sessionOptions, config) : new SessionContext({ ...sessionOptions, flags: { persona, mode, native: reason === "startup" ? nativeRouteFlags() : void 0 } });
       const branch = ctx.sessionManager.getBranch();
-      if (snapshot) {
+      if (saved) {
         await session.refreshReloadAuthority(config);
         reportPiOutcome(ctx, "reload", { persona_id: session.activePersona?.id ?? null, switch_mode: session.switchMode });
-      } else if (legacy) {
-        try {
-          await session.reload(config, adapter);
-        } catch (error) {
-          throw normalizeLegacyLarvaError(error);
-        }
       } else if (config) await session.initialize(config, branch);
       if (session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
       const childBridge2 = child ? frameBridge() : void 0;
       const supervisor = new SubagentSupervisor({ home, env, personas });
-      if (saved?.schema_version === 1) supervisor.adoptReloadSource(saved.supervisor);
-      else if (legacy) {
-        if ("adoptReloadSource" in legacy.supervisor) supervisor.adoptReloadSource(legacy.supervisor);
-        else {
-          const { profile } = await session.modelMap();
-          await supervisor.commitProfile(profile, []);
-          supervisor.drainReloadSource(legacy.supervisor);
-        }
-      }
+      if (saved) supervisor.adoptReloadSource(saved.supervisor);
       const committed = child ? void 0 : session.committedModelMap;
       if (committed) await supervisor.commitProfile(committed.name, [], committed.map);
       else if (!saved && !child) await supervisor.commitProfile("default", []);
@@ -15123,7 +14494,7 @@ function larvaExtension(pi) {
         return;
       }
       const fleet = { key: key2, home, supervisor, initialTools, baseline, visible };
-      const record2 = typeof session.exportReloadSnapshot === "function" ? { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() } : { ...fleet, session: await session.detach().then(() => session) };
+      const record2 = { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() };
       const expiry = setTimeout(() => {
         if (host[handoverKey]?.expiry !== expiry) return;
         delete host[handoverKey];
@@ -15180,7 +14551,7 @@ function larvaExtension(pi) {
   });
   pi.on("message_start", async ({ message }) => {
     const state = live;
-    if (state && message.role === "user" && typeof state.session.continueTurn === "function") {
+    if (state && message.role === "user") {
       await state.session.beginUserTurn();
     }
   });
@@ -15196,37 +14567,30 @@ function larvaExtension(pi) {
       const managed = state.session.composeSystemPrompt("");
       const visible = new Set(state.visible);
       const messages = projectTranscript(event, managed, (name) => visible.has(name));
-      projection = { managed, tools, narrowedAfterSnapshot: false };
+      projection = { managed, tools };
       return messages && { messages };
     } catch {
       ctx.abort();
     }
   });
-  pi.on("before_provider_request", async ({ payload }, ctx) => {
-    const state = live;
-    if (!state) {
+  pi.on("before_provider_request", async (_event, ctx) => {
+    const state = live, prior = projection;
+    if (!state || !prior) {
       ctx.abort();
       return;
     }
     try {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
-      const compose = (text2) => state.session.composeSystemPrompt(text2);
-      const registered = new Set(pi.getAllTools().map((tool) => tool.name));
-      if (state.session.routeUncertain || projection && projection.managed !== compose("") || hasDisallowedDeclaration(payload, (name) => !allowed.has(name) && (registered.has(name) || evaluateToolInvocation(name, [name], rules).action === "deny"))) {
-        if (projection) projection.narrowedAfterSnapshot = true;
-        ctx.abort();
-        return;
-      }
-      if (projection && !(isRecord(payload) && payload.systemPrompt === "")) return;
-      return projectProviderPrompt(payload, compose);
+      if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every((name) => allowed.has(name))) return;
     } catch {
-      ctx.abort();
     }
+    if (projection === prior) projection = void 0;
+    ctx.abort();
   });
   pi.on("cache_warming_decision", async () => {
     const state = live;
-    if (!state || !projection || projection.narrowedAfterSnapshot || state.session.routeUncertain) return { action: "stop" };
+    if (!state || !projection || state.session.routeUncertain) return { action: "stop" };
     const prior = projection;
     try {
       const tools = allowedTools(state, await refreshTools(state));
@@ -15241,12 +14605,12 @@ function larvaExtension(pi) {
     state.session.endContinuationTurn();
     await refreshTools(state);
     if (event.outcome !== "completed" || !event.toolResults.some((result2) => result2.toolName === "larva_persona_switch" && !result2.isError && isRecord(result2.details) && result2.details.terminate === true)) return;
-    const result = typeof state.session.continueTurn === "function" ? await state.session.continueTurn() : await state.session.settleTurn();
+    const result = await state.session.continueTurn();
     if (result.status === "continue") return { continue: true };
   });
   pi.on("agent_before_settle", async (event) => {
     const state = live;
-    if (!state || event.outcome !== "completed" || typeof state.session.continueTurn !== "function") return;
+    if (!state || event.outcome !== "completed") return;
     const result = await state.session.continueTurn();
     if (result.status === "continue") return { continue: true };
   });

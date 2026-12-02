@@ -1,12 +1,6 @@
 import { createRequire as larvaCreateRequire } from "node:module";
 const require = larvaCreateRequire(import.meta.url);
 
-// src/child-rpc-preload.ts
-import { randomUUID } from "node:crypto";
-import { closeSync, linkSync, lstatSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { basename as basename3, dirname as dirname3, join as join4, resolve as resolve2 } from "node:path";
-
 // src/core/predicates.ts
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -34,7 +28,6 @@ function redactCredentials(text) {
 
 // src/runtime/settlement-barrier.ts
 var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
-var abnormalSettlement = /* @__PURE__ */ Symbol.for("pi-larva.abnormal-settlement.v1");
 function parentStatus(raw) {
   if (typeof raw !== "string") return;
   let parsed;
@@ -170,7 +163,7 @@ function childSettlementBarrier() {
         if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
           pending.clear();
           clearTurnState();
-          return [Object.defineProperty({ ...frame }, abnormalSettlement, { value: true })];
+          return [frame];
         }
         if (!pendingAsk && !pending.size) {
           parked = void 0;
@@ -198,115 +191,6 @@ function childSettlementBarrier() {
   };
 }
 
-// src/store/capsule.ts
-import { randomBytes } from "node:crypto";
-import { constants as constants2 } from "node:fs";
-import { access, lstat as lstat2, mkdir as mkdir2, open as open2, opendir, realpath as realpath2, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { basename as basename2, dirname as dirname2, join as join3 } from "node:path";
-
-// src/core/errors.ts
-import { types } from "node:util";
-
-// src/core/paths.ts
-import { Buffer as Buffer2 } from "node:buffer";
-import { homedir } from "node:os";
-import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-
-// src/store/bounded-read.ts
-import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath } from "node:fs/promises";
-import { basename, dirname, join as join2 } from "node:path";
-var decoder = new TextDecoder("utf-8", { fatal: true });
-async function readBoundedRegularBytes(path, { maxBytes, flags = 0 }) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | flags);
-  try {
-    const metadata = await file.stat({ bigint: true });
-    if (!metadata.isFile() || metadata.size > maxBytes) throw new Error("Invalid regular file size or type.");
-    const bytes = Buffer.allocUnsafe(Number(metadata.size) + 1);
-    let used = 0;
-    while (used < bytes.length) {
-      const { bytesRead } = await file.read(bytes, used, bytes.length - used, null);
-      if (bytesRead === 0) return { bytes: bytes.subarray(0, used), metadata };
-      used += bytesRead;
-    }
-    throw new Error("File grew while being read.");
-  } finally {
-    await file.close();
-  }
-}
-async function readBoundedRegularText(path, options) {
-  const { bytes } = await readBoundedRegularBytes(path, options);
-  return decoder.decode(bytes);
-}
-
-// src/store/process-identity.ts
-import { execFile } from "node:child_process";
-import { readFile, readlink } from "node:fs/promises";
-import { promisify } from "node:util";
-var exec = promisify(execFile);
-async function readStartToken(pid) {
-  if (process.platform === "linux") {
-    if (await readlink("/proc/self") !== String(process.pid)) return void 0;
-    const [system, stat2] = await Promise.all([
-      readFile("/proc/stat", "utf-8"),
-      readFile(`/proc/${pid}/stat`, "utf-8")
-    ]);
-    const boot = /^btime[ \t]+([0-9]+)$/m.exec(system)?.[1];
-    const commEnd = stat2.lastIndexOf(")");
-    if (!stat2.startsWith(`${pid} (`) || commEnd < 0 || !boot) return void 0;
-    const ticks = stat2.slice(commEnd + 1).trimStart().split(/\s+/)[19];
-    if (ticks !== void 0 && /^[0-9]+$/.test(ticks)) return `linux:${boot}:${ticks}`;
-  } else if (process.platform === "darwin") {
-    const { stdout } = await exec("/bin/ps", ["-p", String(pid), "-o", "stat=,lstart="], {
-      env: { TZ: "UTC", LC_ALL: "C" },
-      maxBuffer: 4096,
-      timeout: 2e3
-    });
-    const started = /^\S+[ \t]+([A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] \d{2}:\d{2}:\d{2} \d{4})$/.exec(stdout.trim())?.[1];
-    if (started !== void 0) return `darwin:${started}`;
-  }
-  return void 0;
-}
-function isProcessId(pid) {
-  return Number.isInteger(pid) && pid > 0 && pid <= 2147483647;
-}
-async function captureProcessIdentity(pid = process.pid) {
-  if (!isProcessId(pid)) return void 0;
-  const start_token = await readStartToken(pid).catch(() => void 0);
-  return start_token === void 0 ? void 0 : { pid, start_token };
-}
-
-// src/store/capsule.ts
-var { O_NOFOLLOW, R_OK, X_OK } = constants2;
-function isStartToken(value) {
-  return typeof value === "string" && value.trim().length > 0;
-}
-function isPid(value) {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2147483647;
-}
-async function readMetadata(path) {
-  return JSON.parse(await readBoundedRegularText(path, { maxBytes: 65536, flags: O_NOFOLLOW }));
-}
-async function readCapsuleOwner(root) {
-  const value = await readMetadata(join3(root, "owner.json"));
-  if (!isRecord(value) || Object.keys(value).some((key) => ![
-    "owner_pid",
-    "owner_start_token",
-    "state",
-    "child_pid",
-    "child_start_token",
-    "spawn_token"
-  ].includes(key))) {
-    throw new Error("Invalid capsule owner metadata.");
-  }
-  const { owner_pid, owner_start_token, state, child_pid, child_start_token, spawn_token } = value;
-  if (!isPid(owner_pid) || state !== "reserving" && state !== "spawning" && state !== "running" && state !== "unreconciled" || owner_start_token !== void 0 && !isStartToken(owner_start_token) || child_pid != null && !isPid(child_pid) || child_start_token !== void 0 && (!isPid(child_pid) || !isStartToken(child_start_token)) || spawn_token !== void 0 && (typeof spawn_token !== "string" || !/^[a-f0-9]{32}$/.test(spawn_token)) || state === "running" && !isPid(child_pid) || (state === "reserving" || state === "spawning") && isPid(child_pid)) {
-    throw new Error("Invalid capsule owner metadata.");
-  }
-  return { owner_pid, owner_start_token, state, child_pid, child_start_token, spawn_token };
-}
-
 // src/child-rpc-preload.ts
 var BRIDGE = /* @__PURE__ */ Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 var MAX_RECORD_BYTES = 1048576;
@@ -316,46 +200,12 @@ var CAPABILITY = {
   framing: "lf-only",
   terminal: "agent_settled"
 };
-async function recordChildPid() {
-  const home = process.env.LARVA_HOME || join4(homedir3(), ".larva");
-  const root = process.env.LARVA_PI_CAPSULE_ROOT;
-  if (root === void 0 || home !== resolve2(home) || root !== resolve2(root) || home.includes("\0") || root.includes("\0")) {
-    throw new Error("Invalid Larva child capsule path.");
-  }
-  const canonicalHome = realpathSync(home);
-  const parent = join4(canonicalHome, "state", "capsules");
-  const name = basename3(root);
-  const match = /^child-([1-9][0-9]*)-[a-f0-9]+$/.exec(name);
-  if (dirname3(root) !== parent && dirname3(root) !== join4(home, "state", "capsules") || !match || realpathSync(root) !== join4(parent, name) || !lstatSync(root).isDirectory()) {
-    throw new Error("Larva child capsule is not an owned directory under LARVA_HOME/state/capsules.");
-  }
-  const owner = await readCapsuleOwner(root);
-  const token = process.env.LARVA_PI_CAPSULE_TOKEN;
-  if (String(owner.owner_pid) !== match[1] || token === void 0 || token !== owner.spawn_token) {
-    throw new Error("Invalid Larva child capsule token.");
-  }
-  const identity = await captureProcessIdentity();
-  if (!identity) throw new Error("Could not verify Larva child process identity.");
-  const staging = join4(parent, name, `.child_self.${randomUUID()}.tmp`);
-  const fd = openSync(staging, "wx", 384);
-  try {
-    try {
-      writeFileSync(fd, `${JSON.stringify(identity)}
-`);
-    } finally {
-      closeSync(fd);
-    }
-    linkSync(staging, join4(parent, name, "child_self.json"));
-  } finally {
-    unlinkSync(staging);
-  }
-}
 function frameError(message) {
   return JSON.stringify({ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message } });
 }
 var OVERSIZED = frameError("Child RPC frame exceeds 1048576 bytes.");
 var MALFORMED = frameError("Child RPC frame is not a UTF-8 JSON object.");
-var decoder2 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+var decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function excerpt(value, limit = 1e3) {
   return typeof value === "string" ? clipCodePoints(redactCredentials(value), limit).toWellFormed() : void 0;
 }
@@ -424,8 +274,7 @@ function project(frame) {
     }
   }
 }
-async function install() {
-  await recordChildPid();
+function install() {
   const nativeWrite = process.stdout.write.bind(process.stdout);
   const pending = [];
   let transform;
@@ -524,7 +373,7 @@ async function install() {
       pending.length = 0;
       let frame;
       try {
-        frame = JSON.parse(decoder2.decode(record));
+        frame = JSON.parse(decoder.decode(record));
       } catch {
       }
       const oversized = record.length > MAX_RECORD_BYTES;
@@ -538,9 +387,5 @@ async function install() {
 var argv = process.argv.slice(2);
 var mode = argv.indexOf("--mode");
 if (!Object.hasOwn(globalThis, BRIDGE) && process.env.LARVA_PI_LAUNCHED === "1" && mode !== -1 && argv[mode + 1] === "rpc" && argv.includes("--larva-persona")) {
-  try {
-    await install();
-  } catch {
-    throw new Error("Larva child RPC preload could not record child_self.json in the owned capsule.");
-  }
+  install();
 }
