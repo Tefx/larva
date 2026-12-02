@@ -163116,7 +163116,7 @@ phases:
     agent: gate-reviewer
   - id: larva_0_9_native_substrate_debloat.fix_model_map_apfs_case_without_readdir
     name: Fix model-map APFS exact-case check without readdir (P10)
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163175,3 +163175,5 @@ phases:
     - src/core/model-map.ts
     - tests/unit/store-personas-artifacts.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T18:43:05.502495Z'
