@@ -163310,3 +163310,97 @@ phases:
       and fast-forwarded onto `v0.9` at `c4e479a3`. Verified `npm run typecheck &&
       npm run build`, clean `plugins/codex/`, and 54/54 + 32/32 tests passed (0 failed,
       0 skipped).'
+  - id: larva_0_9_native_substrate_debloat.fix_gc_unreadable_manifest_and_delete_order
+    name: Fix GC unreadable descendant manifest retention and ancestor-first delete
+      order (F1)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - `[F1-UNREADABLE]` `src/store/gc.ts:runGc` and `src/store/capsule.ts`: do not
+      swallow read errors on `descendants/` or `descendants/*.json` (e.g., POSIX `EACCES`);
+      whenever reading any capsule''s `descendants/` directory or manifest fails with
+      a non-`ENOENT` error, mark that capsule `unreconciled` (`unreconciled_capsules`)
+      and withhold capsule deletion for potentially referenced capsules (`unknownReferences`)
+      until readability is restored.
+
+      - `[F1-ORDER]` `src/store/gc.ts:runGc`: when deleting collectable capsules,
+      delete ancestors before their referenced descendants and do not delete a descendant
+      if deleting its ancestor failed, so a temporary deletion failure on an ancestor
+      leaves both collectable on retry (independent of basename/PID order) while unrelated
+      dead capsules remain collectable.
+
+      - Add regression tests in `tests/unit/store-leases-gc.test.ts` covering: (1)
+      temporary `EACCES` on an active ancestor''s `descendants/*.json` manifest followed
+      by `0600` restore and lease release; and (2) temporary deletion failure on a
+      collectable ancestor whose descendant sorts first lexicographically, followed
+      by retry deleting both.
+
+      - Run `npm run typecheck && npm run build`, verify `test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)"`, and run `node --test tests/unit/store-leases-gc.test.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - `src/store/capsule.ts:readDescendants` currently catches all `readMetadata`
+      errors as `undefined`, and `src/store/capsule.ts:linkedCapsuleRoots` silently
+      swallows `lstat`/`readdir` errors and skips `undefined` records. Surface non-`ENOENT`
+      read failures on `descendants/` or `descendants/*.json` to `runGc` while preserving
+      existing `inspectCapsule` and `inspectDescendantPids` fail-closed semantics.
+
+      - In `src/store/gc.ts:runGc`, `provenDead` is currently deleted in lexicographical
+      `readdir().sort()` order without tracking ancestor-to-descendant edges or per-capsule
+      deletion failures. Ordering deletions parent-before-child and skipping descendants
+      of failed ancestors ensures retry collectability without blocking unrelated
+      proven-dead capsules.
+
+
+      Boundary:
+
+      - Owner: `software-engineer`
+
+      - Authority: repo source, unit tests, and committed build artifacts (`dist/**`,
+      `plugins/codex/dist/**`) within `allowed_paths`.
+
+      - `scope.allowed_paths`: `["src/store/gc.ts", "src/store/capsule.ts", "tests/unit/store-leases-gc.test.ts",
+      "dist/**", "plugins/codex/dist/**"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json"]`
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; keep `src/core/**`
+      pure with zero I/O, zero runtime npm deps, and zero `@earendil-works/pi-tui`
+      references in non-TUI layers or `.mjs` bundles.
+
+      - Rollback class: reversible git commit/worktree.
+
+
+      Admit:
+
+      - `npm run typecheck && npm run build` exits 0.
+
+      - `test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"`
+      exits 0 on the committed tree after `npm run build` (commit any regenerated
+      `plugins/codex/dist/**` artifacts first if changed by the build).
+
+      - `node --test tests/unit/store-leases-gc.test.ts` passes with 0 failures and
+      0 skips.
+
+      - Downstream consumer: `larva_0_9_native_substrate_debloat.phase_full_acceptance_gate`
+      (`gate-reviewer` DELTA re-check).
+
+
+      Recovery:
+
+      - Preserve worktree and failing output on any test or build failure; do not
+      weaken assertions or edit `plan.yaml`.'
+    verification: npm run typecheck && npm run build && test -z "$(git status --porcelain
+      --untracked-files=all plugins/codex/)" && node --test tests/unit/store-leases-gc.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    agent: software-engineer
