@@ -163527,7 +163527,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.fix_gc_corrupt_manifest_stem_and_utf8
     name: Fix GC corrupt descendant manifest UTF-8 handling and reservation stem retention
       (F1-ISOLATION)
-    status: pending
+    status: claimed
     description: '```yaml
 
       step_type: implementation
@@ -163616,3 +163616,5 @@ phases:
     - src/store/gc.ts
     - tests/unit/store-leases-gc.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T19:29:04.427165Z'
