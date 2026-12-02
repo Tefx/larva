@@ -7,6 +7,7 @@ import { LarvaError } from "../core/errors.ts";
 import { getLarvaHomePaths, resolveExtensionSources } from "../core/paths.ts";
 import { isRecord } from "../core/predicates.ts";
 import { canonicalPath, isErrno, readBoundedRegularBytes, readBoundedRegularText, requireStateDirectory } from "./bounded-read.ts";
+import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } from "./process-identity.ts";
 
 export { isErrno } from "./bounded-read.ts";
 
@@ -16,7 +17,20 @@ const MAX_TREE_DEPTH = 100;
 const MAX_CENSUS_ENTRIES = 10_000;
 
 type OwnerState = "reserving" | "spawning" | "running" | "unreconciled";
-type CapsuleOwner = { owner_pid: number; state: OwnerState; child_pid?: number | null };
+type CapsuleOwner = {
+  owner_pid: number; owner_start_token?: string; state: OwnerState;
+  child_pid?: number | null; child_start_token?: string; spawn_token?: string;
+};
+type ProcessReference = { pid: number; start_token?: string };
+
+export function isStartToken(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function parseProcessReference(value: unknown): ProcessReference | undefined {
+  if (!isRecord(value) || !isPid(value.pid) || (value.start_token !== undefined && !isStartToken(value.start_token))) return undefined;
+  return { pid: value.pid, start_token: value.start_token };
+}
 
 type CapsuleOptions = {
   home: string;
@@ -86,12 +100,18 @@ async function snapshotPiConfig(agentDir: string, name: "settings.json" | "model
   }
 }
 
+/** Check exactly the models.json admission used by capsule creation, without writing state. */
+export async function verifyBaseModelsForCapsule(agentDir: string): Promise<void> {
+  await snapshotPiConfig(agentDir, "models.json");
+}
+
 const privatePiEntries = new Set(["settings.json", "models.json", "sessions", "backups", "crashes.json"]);
 async function projectPiResources(base: string, agentDir: string) {
   const entries = await opendir(base).catch(error => { if (!missingBase(error)) throw error; });
   if (!entries) return;
   for await (const { name } of entries) {
-    if (privatePiEntries.has(name) || name.endsWith("-debug.log") || name.endsWith(".lock")) continue;
+    const folded = name.toLowerCase();
+    if (privatePiEntries.has(folded) || folded.endsWith("-debug.log") || folded.endsWith(".lock")) continue;
     let target: string, info: Awaited<ReturnType<typeof stat>>;
     try {
       target = await realpath(join(base, name));
@@ -104,14 +124,16 @@ async function projectPiResources(base: string, agentDir: string) {
   }
 }
 
-export type CapsulePaths = { root: string; agent_dir: string; settings_path: string; models_path?: string; extension_sources: string[] };
+export type CreatedCapsule = {
+  root: string; agent_dir: string; settings_path: string; models_path?: string; extension_sources: string[]; spawn_token: string;
+};
 
-export async function createCapsule(options: CapsuleOptions): Promise<CapsulePaths> {
+export async function createCapsule(options: CapsuleOptions): Promise<CreatedCapsule> {
   const home = await canonicalPath(options.home);
   const capsules = getLarvaHomePaths(home).capsules;
   const root = join(capsules, `child-${process.pid}-${randomBytes(16).toString("hex")}`);
   await privateDirectory(capsules);
-  const [extension_sources, settings, models] = await Promise.all([
+  const [extension_sources, settings, models, identity] = await Promise.all([
     resolveExtensionSources(options.extension_sources, {
       larvaHome: home,
       userHome: options.user_home ?? homedir(),
@@ -125,7 +147,9 @@ export async function createCapsule(options: CapsuleOptions): Promise<CapsulePat
     }),
     snapshotPiConfig(options.pi_agent_dir, "settings.json"),
     snapshotPiConfig(options.pi_agent_dir, "models.json"),
+    captureProcessIdentity(),
   ]);
+  const spawn_token = randomBytes(16).toString("hex");
   const agent_dir = join(root, "agent");
   const settings_path = join(agent_dir, "settings.json");
   const models_path = models === undefined ? undefined : join(agent_dir, "models.json");
@@ -138,9 +162,11 @@ export async function createCapsule(options: CapsuleOptions): Promise<CapsulePat
     await writeFile(join(stagedAgent, "settings.json"), settings ?? "{}\n", { mode: 0o600, flag: "wx" });
     if (models !== undefined) await writeFile(join(stagedAgent, "models.json"), models, { mode: 0o600, flag: "wx" });
     await projectPiResources(options.pi_agent_dir, stagedAgent);
-    await writeMetadata(join(staged, "owner.json"), { owner_pid: process.pid, state: "reserving" } satisfies CapsuleOwner);
+    await writeMetadata(join(staged, "owner.json"), {
+      owner_pid: process.pid, owner_start_token: identity?.start_token, state: "reserving", child_pid: null, spawn_token,
+    } satisfies CapsuleOwner);
     await rename(staged, root);
-    return { root, agent_dir, settings_path, models_path, extension_sources };
+    return { root, agent_dir, settings_path, models_path, extension_sources, spawn_token };
   } catch (error) {
     await rm(staged, { recursive: true, force: true }).catch(() => {});
     throw error;
@@ -155,36 +181,44 @@ export function capsuleParentPid(home: string, root: string): number | undefined
   return isPid(pid) ? pid : undefined;
 }
 
-function parseOwner(value: unknown): CapsuleOwner {
-  if (!isRecord(value) || Object.keys(value).some(key => !["owner_pid", "state", "child_pid"].includes(key))) {
+export async function readCapsuleOwner(root: string): Promise<CapsuleOwner> {
+  const value = await readMetadata(join(root, "owner.json"));
+  if (!isRecord(value) || Object.keys(value).some(key => ![
+    "owner_pid", "owner_start_token", "state", "child_pid", "child_start_token", "spawn_token",
+  ].includes(key))) {
     throw new Error("Invalid capsule owner metadata.");
   }
-  const { owner_pid, state, child_pid } = value;
+  const { owner_pid, owner_start_token, state, child_pid, child_start_token, spawn_token } = value;
   if (!isPid(owner_pid) || (state !== "reserving" && state !== "spawning" && state !== "running" && state !== "unreconciled")
-      || (child_pid !== undefined && child_pid !== null && !isPid(child_pid))
+      || (owner_start_token !== undefined && !isStartToken(owner_start_token))
+      || (child_pid != null && !isPid(child_pid))
+      || (child_start_token !== undefined && (!isPid(child_pid) || !isStartToken(child_start_token)))
+      || (spawn_token !== undefined && (typeof spawn_token !== "string" || !/^[a-f0-9]{32}$/.test(spawn_token)))
       || (state === "running" && !isPid(child_pid)) || ((state === "reserving" || state === "spawning") && isPid(child_pid))) {
     throw new Error("Invalid capsule owner metadata.");
   }
-  return { owner_pid, state, child_pid };
+  return { owner_pid, owner_start_token, state, child_pid, child_start_token, spawn_token };
 }
 
-type DescendantRecord = { pid: number | undefined; linked?: { root: string; owner: number } };
+type DescendantRecord = { child?: ProcessReference; linked?: { root: string; owner: number } };
 
 async function* readDescendants(home: string, dir: string, names: readonly string[]): AsyncGenerator<DescendantRecord | undefined> {
   for (const name of names) {
+    if (!name.endsWith(".json")) continue;
     const record = await readMetadata(join(dir, name)).catch(() => undefined);
-    if (!isRecord(record)) {
+    if (!isRecord(record) || Object.keys(record).some(key => key !== "pid" && key !== "start_token" && key !== "capsule_root")) {
       yield undefined;
       continue;
     }
-    const { pid, capsule_root: root } = record;
+    const { pid, start_token, capsule_root: root } = record;
+    const child = parseProcessReference(record);
     const owner = typeof root === "string" ? capsuleParentPid(home, root) : undefined;
-    if ((pid !== undefined && !isPid(pid)) || (pid === undefined && owner === undefined)) {
+    if ((!child && (pid !== undefined || start_token !== undefined)) || (!child && owner === undefined)) {
       yield undefined;
       continue;
     }
-    yield typeof root === "string" && owner !== undefined ? { pid, linked: { root, owner } }
-      : root === undefined ? { pid } : undefined;
+    yield typeof root === "string" && owner !== undefined ? { child, linked: { root, owner } }
+      : root === undefined ? { child } : undefined;
   }
 }
 
@@ -194,7 +228,7 @@ function descendantCensus() {
     const names: string[] = [];
     for await (const entry of await opendir(dir)) {
       if (--remaining < 0) throw new Error("Capsule proof exceeds the census limit.");
-      if (entry.name.endsWith(".json")) names.push(entry.name);
+      names.push(entry.name);
     }
     return names.sort();
   };
@@ -215,50 +249,75 @@ export async function linkedCapsuleRoots(home: string, root: string): Promise<Se
   return links;
 }
 
-async function readCapsulePids(root: string, owner: CapsuleOwner, expectedPid?: number | null): Promise<Set<number>> {
-  const pids = new Set<number>();
-  if (expectedPid != null) pids.add(expectedPid);
-  if (owner.child_pid != null) pids.add(owner.child_pid);
+async function readCapsuleChildren(root: string, owner: CapsuleOwner, expected?: number | ProcessReference | null) {
+  const children: ProcessReference[] = [];
+  if (expected != null) children.push(typeof expected === "number" ? { pid: expected } : expected);
+  if (owner.child_pid != null) children.push({ pid: owner.child_pid, start_token: owner.child_start_token });
+  let complete = true;
   try {
-    const self = await readMetadata(join(root, "child_self.json"));
-    if (!isRecord(self) || !isPid(self.pid)) throw new Error("Invalid capsule PID record.");
-    pids.add(self.pid);
+    const value = await readMetadata(join(root, "child_self.json"));
+    const self = parseProcessReference(value);
+    if (!self || !isRecord(value) || Object.keys(value).some(key => key !== "pid" && key !== "start_token")) {
+      throw new Error("Invalid capsule PID record.");
+    }
+    children.push(self);
   } catch (error) {
-    if (!isErrno(error, "ENOENT")) throw error;
+    if (!isErrno(error, "ENOENT")) complete = false;
   }
-  return pids;
+  // Tokenless records of the same child add no evidence when a token is known.
+  const unique = children.filter(({ pid, start_token }, index) => start_token === undefined
+    ? !children.some((other, i) => other.pid === pid && (other.start_token !== undefined || i < index))
+    : !children.slice(0, index).some(other => other.pid === pid && other.start_token === start_token));
+  return { children: unique, complete };
 }
 
-/** Discover recorded child PIDs even while the tree is live. Not an exit proof. */
-export async function inspectDescendantPids(home: string, root: string): Promise<{ pids: number[]; complete: boolean }> {
+const probe = ({ pid, start_token }: ProcessReference) => probeProcessIdentity(pid, start_token);
+
+/** Discover only live, verified identities. A census is not itself an exit proof. */
+export async function inspectDescendantPids(home: string, root: string): Promise<{
+  identities: ProcessIdentity[]; pids: number[]; complete: boolean;
+}> {
   const seen = new Set<string>();
-  const pids = new Set<number>();
+  const identities = new Map<number, ProcessIdentity>();
   const records = descendantCensus();
   let complete = true;
-  async function visit(canonicalHome: string, path: string, ownerPid: number, depth: number): Promise<void> {
+  async function observe(child: ProcessReference) {
+    const status = await probe(child);
+    if (status === "alive_same" && child.start_token !== undefined) {
+      identities.set(child.pid, { pid: child.pid, start_token: child.start_token });
+    } else if (status === "indeterminate") complete = false;
+    return status;
+  }
+  async function visit(canonicalHome: string, path: string, ownerPid: number, depth: number, expected?: ProcessReference): Promise<void> {
     if (depth > MAX_TREE_DEPTH || seen.has(path) || !(await lstat(path)).isDirectory()) throw new Error("Invalid capsule tree.");
     seen.add(path);
+    let state: OwnerState | undefined;
     try {
-      const owner = parseOwner(await readMetadata(join(path, "owner.json")));
+      const owner = await readCapsuleOwner(path);
       if (owner.owner_pid !== ownerPid) throw new Error("Capsule owner does not match its path.");
-      if (owner.child_pid != null) pids.add(owner.child_pid);
-      const children = await readCapsulePids(path, owner);
-      for (const pid of children) pids.add(pid);
-      if ((owner.state === "spawning" || owner.state === "unreconciled") && children.size === 0) complete = false;
+      state = owner.state;
+      const evidence = await readCapsuleChildren(path, owner, expected);
+      for (const child of evidence.children) await observe(child);
+      if (!evidence.complete || (state === "reserving" ? evidence.children.length !== 0 : evidence.children.length === 0)) complete = false;
     } catch {
       complete = false;
+      if (expected) await observe(expected);
     }
     const dir = join(path, "descendants");
     if (!(await lstat(dir)).isDirectory()) throw new Error("Invalid descendant directory.");
-    for await (const record of readDescendants(canonicalHome, dir, await records(dir))) {
+    const names = await records(dir);
+    if (state === "reserving" && names.length !== 0) complete = false;
+    for await (const record of readDescendants(canonicalHome, dir, names)) {
       if (!record) { complete = false; continue; }
-      if (record.pid !== undefined) pids.add(record.pid);
-      if (record.linked) {
-        const { root, owner } = record.linked;
-        try { await visit(canonicalHome, root, owner, depth + 1); }
-        catch (error) {
-          if (!(record.pid !== undefined && isErrno(error, "ENOENT") && pidExited(record.pid) && pidExited(owner))) complete = false;
-        }
+      const { child, linked } = record;
+      if (!linked) {
+        if (child) await observe(child);
+        continue;
+      }
+      try { await visit(canonicalHome, linked.root, linked.owner, depth + 1, child); }
+      catch (error) {
+        if (!(child && await observe(child) === "exited" && isErrno(error, "ENOENT")
+            && await probeProcessIdentity(linked.owner) === "exited")) complete = false;
       }
     }
   }
@@ -271,54 +330,68 @@ export async function inspectDescendantPids(home: string, root: string): Promise
   } catch {
     complete = false;
   }
-  return { pids: [...pids], complete };
+  return { identities: [...identities.values()], pids: [...identities.keys()], complete };
 }
 
-type CapsuleProof = { all_exited: boolean; has_child: boolean; state: OwnerState };
+type CapsuleProof = {
+  all_exited: boolean; has_child: boolean; state: OwnerState;
+  owner_status: Awaited<ReturnType<typeof probeProcessIdentity>>;
+};
 
 /** Live settlement permits only this process as the root owner; every descendant owner must be exited. */
 export async function inspectCapsule(
-  home: string, root: string, leaseChildPid?: number | null, ownerMode: "exited" | "live" = "exited",
+  home: string, root: string, leaseChild?: number | ProcessReference | null, ownerMode: "exited" | "live" = "exited",
 ): Promise<CapsuleProof | undefined> {
   const seen = new Set<string>();
   const records = descendantCensus();
 
-  async function inspect(canonicalHome: string, root: string, ppid: number, expectedPid: number | null | undefined, depth: number): Promise<CapsuleProof> {
+  async function inspect(canonicalHome: string, root: string, ppid: number, expected: typeof leaseChild, depth: number): Promise<CapsuleProof> {
     if (depth > MAX_TREE_DEPTH || seen.has(root) || !(await lstat(root)).isDirectory()) {
       throw new Error("Invalid capsule tree.");
     }
     seen.add(root);
     const ownedHere = depth === 0 && ownerMode === "live";
-    // Prove a stale owner is dead before sampling the child records it publishes.
-    const ownerSettled = ownedHere ? ppid === process.pid : pidExited(ppid);
-    const owner = parseOwner(await readMetadata(join(root, "owner.json")));
-    if (owner.owner_pid !== ppid) throw new Error("Capsule owner does not match its path.");
-    const childPids = await readCapsulePids(root, owner, expectedPid);
-    const proof = { all_exited: false, has_child: childPids.size > 0, state: owner.state };
-    if (!ownerSettled || (ownedHere && expectedPid != null && childPids.size !== 1)) return proof;
-    if (![...childPids].every(pidExited)) return proof;
+    const observed = await readCapsuleOwner(root);
+    if (observed.owner_pid !== ppid) throw new Error("Capsule owner does not match its path.");
+    const owner_status = await probeProcessIdentity(ppid, observed.owner_start_token);
+    const ownerSettled = ownedHere ? ppid === process.pid && owner_status === "alive_same" : owner_status === "exited";
+    // A writer may have published spawn intent between the first read and exit.
+    const owner = owner_status === "exited" ? await readCapsuleOwner(root) : observed;
+    if (owner.owner_pid !== ppid || owner.owner_start_token !== observed.owner_start_token || owner.spawn_token !== observed.spawn_token) {
+      throw new Error("Capsule owner changed during inspection.");
+    }
+    const proof = { all_exited: false, has_child: owner.child_pid != null, state: owner.state, owner_status };
+    if (!ownerSettled) return proof;
+    const { children, complete } = await readCapsuleChildren(root, owner, expected);
+    proof.has_child = children.length > 0;
+    if (!complete) return proof;
+    if (owner.state === "reserving" ? proof.has_child : !proof.has_child) return proof;
+    if (ownedHere && expected != null && children.length !== 1) return proof;
+    for (const child of children) if (await probe(child) !== "exited") return proof;
 
     // Start the census only once the processes that publish records have exited.
     const descendants = join(root, "descendants");
     const before = await lstat(descendants, { bigint: true });
     if (!before.isDirectory()) throw new Error("Invalid descendant directory.");
     const names = await records(descendants);
+    if (owner.state === "reserving" && names.length !== 0) return proof;
     for await (const record of readDescendants(canonicalHome, descendants, names)) {
       if (!record) throw new Error("Invalid descendant record.");
-      const { pid, linked } = record;
-      if (pid !== undefined && !pidExited(pid)) return proof;
-      if (!linked) continue;
+      const { child, linked } = record;
+      if (!linked) {
+        if (!child || await probe(child) !== "exited") return proof;
+        continue;
+      }
       if (seen.has(linked.root)) return proof;
       try {
         await lstat(linked.root);
       } catch (error) {
-        // Only a published, exited PID can stand in for a retired capsule.
+        // Only a published, exited child can stand in for a retired capsule.
         if (!isErrno(error, "ENOENT")) throw error;
-        if (pid === undefined || !pidExited(linked.owner)) return proof;
+        if (!child || await probe(child) !== "exited" || await probeProcessIdentity(linked.owner) !== "exited") return proof;
         continue;
       }
-      const nested = await inspect(canonicalHome, linked.root, linked.owner, pid ?? null, depth + 1);
-      if (!nested.all_exited || (!nested.has_child && pid === undefined)) return proof;
+      if (!(await inspect(canonicalHome, linked.root, linked.owner, child, depth + 1)).all_exited) return proof;
     }
     const finalNames = await records(descendants);
     const after = await lstat(descendants, { bigint: true });
@@ -333,7 +406,7 @@ export async function inspectCapsule(
     const ppid = capsuleParentPid(canonicalHome, root);
     if (ppid !== undefined) {
       await requireStateDirectory(dirname(root));
-      return await inspect(canonicalHome, root, ppid, leaseChildPid, 0);
+      return await inspect(canonicalHome, root, ppid, leaseChild, 0);
     }
   } catch {
     // Missing, partial, malformed, or over-limit evidence is not proof.

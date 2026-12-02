@@ -11,6 +11,7 @@ import { getLarvaHomePaths } from "../../src/core/paths.ts";
 import { writeOutputSnapshot } from "../../src/store/artifacts.ts";
 import * as capsules from "../../src/store/capsule.ts";
 import { runGc } from "../../src/store/gc.ts";
+import { captureProcessIdentity } from "../../src/store/process-identity.ts";
 import { MAX_SESSION_NAME_BYTES, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../../src/store/session-index.ts";
 import { createSessionLeaseStore } from "../../src/store/session-lease.ts";
 
@@ -28,7 +29,7 @@ async function fixture<T>(run: (f: {
     const paths = getLarvaHomePaths(home);
     const piAgentDir = join(home, "pi-agent");
     await Promise.all([paths.sessions, paths.artifacts, paths.capsules, piAgentDir].map(path => mkdir(path, { recursive: true, mode: 0o700 })));
-    return await run({ paths, leases: createSessionLeaseStore(home, capsules), piAgentDir });
+    return await run({ paths, leases: createSessionLeaseStore(home), piAgentDir });
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -50,6 +51,12 @@ async function leaseFromExitedOwner(home: string, task: string, spawnIn: string 
   const result = JSON.parse(stdout) as { lease_id: string; pid: number; root?: string };
   assert.equal(capsules.pidExited(result.pid), true);
   return result;
+}
+
+async function selfIdentity() {
+  const identity = await captureProcessIdentity();
+  assert.ok(identity, "expected a process start token on this host");
+  return identity;
 }
 
 async function agedFile(path: string, bytes: number, age: number): Promise<void> {
@@ -113,7 +120,8 @@ test("atomic acquisitions install one private populated lock", () => fixture(asy
   assert.equal((await lstat(lock)).mode & 0o777, 0o700);
   assert.equal((await lstat(join(lock, "lease.json"))).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(await readFile(join(lock, "lease.json"), "utf8")), {
-    lease_id: winner.value.lease_id, owner_pid: process.pid, state: "reserving", child_pid: null, capsule_root: null,
+    lease_id: winner.value.lease_id, owner_pid: process.pid, owner_start_token: (await selfIdentity()).start_token,
+    state: "reserving", child_pid: null, capsule_root: null,
   });
   await winner.value.release();
   assert.deepEqual(await fileNames(paths.sessions), []);
@@ -134,7 +142,8 @@ test("stale reclaimers compare the observed lease ID and cannot detach a success
   assert.equal(await leases.reclaim(task, lease_id), false);
   assert.deepEqual(await leases.inspect(task), {
     disposition: "active",
-    record: { owner_pid: process.pid, lease_id: successor.lease_id, state: "reserving", child_pid: null, capsule_root: null },
+    record: { owner_pid: process.pid, owner_start_token: (await selfIdentity()).start_token,
+      lease_id: successor.lease_id, state: "reserving", child_pid: null, capsule_root: null },
   });
   await successor.release();
   assert.deepEqual(await fileNames(paths.sessions), []);
@@ -145,12 +154,72 @@ test("a settled hardlink claim cannot self-lock a later reclaim in the same proc
   const { lease_id } = await leaseFromExitedOwner(paths.home, task);
   const digest = createHash("sha256").update(lease_id).digest("hex");
   const source = join(paths.sessions, "private-claim");
-  await capsules.writeMetadata(source, { pid: process.pid });
+  await capsules.writeMetadata(source, await selfIdentity());
   await link(source, join(`${task}.lock`, `.reclaim.${digest}.0`));
   assert.equal(await leases.reclaim(task, lease_id), false);
   await rm(source);
   assert.equal(await leases.reclaim(task, lease_id), true);
   assert.equal((await leases.inspect(task)).disposition, "missing");
+}));
+
+test("PID reuse does not preserve a stale lease or an unsettled reclaim slot", () => fixture(async ({ paths, leases }) => {
+  const task = join(paths.sessions, "reused.jsonl");
+  const { lease_id } = await leases.acquire(task);
+  const identity = await selfIdentity();
+  const previous = { ...identity, start_token: `${identity.start_token}-previous` };
+  const lock = `${task}.lock`, leasePath = join(lock, "lease.json");
+  const lease = JSON.parse(await readFile(leasePath, "utf8"));
+  await capsules.writeMetadata(leasePath, { ...lease, owner_start_token: undefined });
+  assert.equal(await leases.diskLockState(task), "unreconciled");
+  assert.equal(await leases.reclaim(task, lease_id), false);
+  await capsules.writeMetadata(leasePath, { ...lease, owner_start_token: previous.start_token });
+  assert.equal(await leases.diskLockState(task), "unlocked");
+
+  const source = join(paths.sessions, "previous-claim");
+  const digest = createHash("sha256").update(lease_id).digest("hex");
+  const slot = join(lock, `.reclaim.${digest}.0`);
+  await capsules.writeMetadata(source, previous);
+  await link(source, slot);
+  assert.equal((await lstat(slot)).nlink, 2);
+  assert.equal(await leases.reclaim(task, lease_id), true);
+  assert.equal((await leases.inspect(task)).disposition, "missing");
+  assert.deepEqual(await capsules.readMetadata(source), previous);
+}));
+
+test("capsule GC proves exited process instances, including empty reservations", () => fixture(async ({ paths, leases, piAgentDir }) => {
+  const identity = await selfIdentity();
+  const previous = { ...identity, start_token: `${identity.start_token}-previous` };
+  async function box(state: "reserving" | "spawning" | "unreconciled") {
+    const { root } = await capsules.createCapsule({ home: paths.home, pi_agent_dir: piAgentDir, extension_sources: [] });
+    const owner = await capsules.readCapsuleOwner(root);
+    await capsules.writeMetadata(join(root, "owner.json"), { ...owner, state, owner_start_token: previous.start_token });
+    return root;
+  }
+  const empty = await box("reserving"), dirty = await box("reserving");
+  const spawning = await box("spawning"), unreconciled = await box("unreconciled");
+  const settled = await box("spawning");
+  await writeFile(join(dirty, "descendants", ".partial.tmp"), "not empty");
+  await capsules.writeMetadata(join(settled, "child_self.json"), previous);
+  const descendant = join(settled, "descendants", "child.json");
+  await capsules.writeMetadata(join(settled, "descendants", "reservation.json"), { capsule_root: empty });
+  await capsules.writeMetadata(descendant, identity);
+  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, settled), { identities: [identity], pids: [identity.pid], complete: true });
+  assert.equal((await capsules.inspectCapsule(paths.home, settled))?.all_exited, false);
+  await capsules.writeMetadata(descendant, previous);
+  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, settled), { identities: [], pids: [], complete: true });
+  assert.equal((await capsules.inspectCapsule(paths.home, settled))?.all_exited, true);
+  assert.equal((await capsules.inspectCapsule(paths.home, empty))?.all_exited, true);
+  for (const root of [dirty, spawning, unreconciled]) {
+    assert.equal((await capsules.inspectCapsule(paths.home, root))?.all_exited, false);
+  }
+  const options = { leases, capsules };
+  const preview = await runGc({ ...options, dry_run: true });
+  assert.equal(preview.deleted_capsules, 2);
+  assert.deepEqual(preview.unreconciled_capsules, [dirty, spawning, unreconciled].sort());
+  await lstat(empty);
+  await lstat(settled);
+  assert.deepEqual(await runGc(options), preview);
+  assert.deepEqual(await fileNames(paths.capsules), [dirty, spawning, unreconciled].map(root => basename(root)).sort());
 }));
 
 test("dead spawning owners remain unreconciled until child and descendant exit evidence exists", () => fixture(async ({ paths, leases, piAgentDir }) => {
@@ -199,6 +268,8 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
   const closed = once(leaf, "close");
   try {
     assert.ok(leaf.pid);
+    const leafIdentity = await captureProcessIdentity(leaf.pid);
+    assert.ok(leafIdentity);
     const tree = [
       { root: ancestor.root, pid: child.pid }, { root: child.root, pid: grandchild.pid }, { root: grandchild.root, pid: leaf.pid },
     ];
@@ -210,6 +281,8 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
       });
     }
     const local = await capsules.createCapsule({ home: paths.home, pi_agent_dir: piAgentDir, extension_sources: [] });
+    const localLease = await leases.acquire(join(paths.sessions, "local.jsonl"));
+    await localLease.markSpawning(local.root);
     await capsules.writeMetadata(join(local.root, "child_self.json"), { pid: ancestor.pid });
     const localLink = join(local.root, "descendants", `${basename(ancestor.root)}.json`);
     await capsules.writeMetadata(localLink, { pid: child.pid, capsule_root: ancestor.root });
@@ -217,16 +290,13 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
     await symlink(paths.home, aliasedHome, "dir");
     const gc = { leases: createSessionLeaseStore(aliasedHome, capsules), capsules, max_age_days: 1 };
     const allCapsules = [local.root, ...tree.map(({ root }) => root)].map(root => basename(root)).sort();
-    const leafOwner = join(grandchild.root, "owner.json");
-    for (const state of ["reserving", "spawning"]) {
-      await capsules.writeMetadata(leafOwner, { owner_pid: grandchild.pid, state });
-      assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, false);
-      assert.equal((await runGc({ ...gc, dry_run: true })).deleted_sessions, 0);
-      assert.equal((await runGc(gc)).deleted_sessions, 0);
-      assert.deepEqual(await fileNames(paths.capsules), allCapsules);
-      await assert.rejects(leases.acquire(task), { code: "LARVA_SESSION_BUSY" });
-    }
-    await capsules.writeMetadata(join(grandchild.root, "child_self.json"), { pid: leaf.pid });
+    // A linked spawning capsule without a published child is not exit proof.
+    assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, false);
+    assert.equal((await runGc({ ...gc, dry_run: true })).deleted_sessions, 0);
+    assert.equal((await runGc(gc)).deleted_sessions, 0);
+    assert.deepEqual(await fileNames(paths.capsules), allCapsules);
+    await assert.rejects(leases.acquire(task), { code: "LARVA_SESSION_BUSY" });
+    await capsules.writeMetadata(join(grandchild.root, "child_self.json"), leafIdentity);
     assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, false);
     const preview = await runGc({ ...gc, dry_run: true });
     assert.equal(capsules.pidExited(leaf.pid), false);
@@ -251,6 +321,7 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
     assert.equal((await capsules.inspectCapsule(paths.home, local.root))?.all_exited, false);
     assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, true);
     assert.equal((await leases.inspect(task)).disposition, "stale");
+    await localLease.release();
     const absent = join(grandchild.root, "descendants", "missing-intent.json");
     await capsules.writeMetadata(absent, { capsule_root: join(paths.capsules, `child-${leaf.pid}-f00`) });
     assert.equal((await leases.inspect(task)).disposition, "uncertain");
@@ -303,8 +374,26 @@ test("capsule settings are private copies and extension paths resolve before sta
   ]);
   const task = join(paths.sessions, "running.jsonl");
   const lease = await leases.acquire(task);
-  await Promise.all([lease.markSpawning(capsule.root), lease.markRunning(process.pid)]);
-  assert.equal((await leases.inspect(task)).disposition, "active");
+  const identity = await selfIdentity();
+  assert.match(capsule.spawn_token, /^[a-f0-9]{32}$/);
+  const second = await capsules.createCapsule({ home: paths.home, pi_agent_dir: piAgentDir, extension_sources: [] });
+  assert.notEqual(second.spawn_token, capsule.spawn_token);
+  assert.equal((await capsules.readCapsuleOwner(capsule.root)).spawn_token, capsule.spawn_token);
+  await Promise.all([lease.markSpawning(capsule.root), lease.markRunning(identity)]);
+  assert.deepEqual(await capsules.readCapsuleOwner(capsule.root), {
+    owner_pid: identity.pid, owner_start_token: identity.start_token, state: "running",
+    child_pid: identity.pid, child_start_token: identity.start_token, spawn_token: capsule.spawn_token,
+  });
+  const inspection = await leases.inspect(task);
+  assert.equal(inspection.disposition, "active");
+  assert.ok("record" in inspection);
+  assert.equal(inspection.record.child_start_token, identity.start_token);
+  const selfPath = join(capsule.root, "child_self.json");
+  await capsules.writeMetadata(selfPath, { pid: identity.pid, start_token: null });
+  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, capsule.root), {
+    identities: [identity], pids: [identity.pid], complete: false,
+  });
+  await rm(selfPath);
   await assert.rejects(lease.markSpawning(capsule.root), { code: "LARVA_SESSION_BUSY" });
   await lease.markUnreconciled();
   assert.equal(await leases.diskLockState(task), "unreconciled");
@@ -326,8 +415,16 @@ test("capsule projects canonical shared resources and snapshots an external mode
   await symlink(agents, join(piAgentDir, "AGENTS.md"));
   await symlink("absent", join(piAgentDir, "dangling"));
   await symlink("loop", join(piAgentDir, "loop"));
-  for (const name of ["sessions", "backups"]) await mkdir(join(piAgentDir, name));
-  for (const name of ["crashes.json", "pi-debug.log", "auth.json.lock"]) await writeFile(join(piAgentDir, name), "");
+  for (const name of ["SeSsIoNs", "BACKUPS"]) await mkdir(join(piAgentDir, name));
+  for (const name of ["Crashes.JSON", "Pi-DeBuG.LoG", "auth.json.LOCK"]) await writeFile(join(piAgentDir, name), "");
+  // On case-sensitive volumes these are distinct from the canonical snapshots.
+  // On case-insensitive volumes canonical config admission sees the same file.
+  for (const name of ["SeTTings.JSON", "Models.JSON"]) await writeFile(join(piAgentDir, name), "{}");
+  await capsules.verifyBaseModelsForCapsule(piAgentDir);
+  const mixed = await create();
+  assert.ok(!(await fileNames(mixed.agent_dir)).some(name => name === "SeTTings.JSON" || name === "Models.JSON"));
+  await rm(join(piAgentDir, "SeTTings.JSON"));
+  await rm(join(piAgentDir, "Models.JSON"));
   for (const base of [piAgentDir, join(paths.home, "missing"), auth]) {
     const absent = await create(base);
     assert.equal(absent.models_path, undefined);
@@ -338,6 +435,9 @@ test("capsule projects canonical shared resources and snapshots an external mode
   const original = join(paths.home, "catalog.json");
   await writeFile(original, contents);
   await symlink(original, modelPath);
+  const beforeCheck = await fileNames(paths.capsules);
+  await capsules.verifyBaseModelsForCapsule(piAgentDir);
+  assert.deepEqual(await fileNames(paths.capsules), beforeCheck);
   const box = await create();
   const copy = join(box.agent_dir, "models.json");
   assert.equal(box.models_path, copy);
@@ -354,12 +454,17 @@ test("capsule projects canonical shared resources and snapshots an external mode
   assert.equal(await readFile(join(skills, "example.md"), "utf8"), "shared skill");
 
   const before = await fileNames(paths.capsules);
+  const rejectsModels = async () => {
+    for (const run of [create, () => capsules.verifyBaseModelsForCapsule(piAgentDir)]) {
+      await assert.rejects(run(), { code: "LARVA_CONFIG_INVALID", message: /Pi models\.json/ });
+    }
+  };
   await writeFile(original, Buffer.alloc(MIB + 1));
-  await assert.rejects(create(), { code: "LARVA_CONFIG_INVALID" });
+  await rejectsModels();
   await rm(original);
-  await assert.rejects(create(), { code: "LARVA_CONFIG_INVALID" });
+  await rejectsModels();
   await mkdir(original);
-  await assert.rejects(create(), { code: "LARVA_CONFIG_INVALID" });
+  await rejectsModels();
   await rm(modelPath);
   await symlink(original + ".absent", join(piAgentDir, "settings.json"));
   await assert.rejects(create(), { code: "LARVA_CONFIG_INVALID", message: /Pi settings\.json/ });
@@ -469,6 +574,9 @@ test("session paths are flat, byte-bounded, and refuse symlinked managed directo
   await assert.rejects(leases.acquire(task), { code: "LARVA_STORE_WRITE_FAILED" });
   await assert.rejects(readSessionHeader(paths.home, task), { code: "LARVA_SESSION_INVALID" });
   await assert.rejects(capsules.createCapsule({ home: paths.home, pi_agent_dir: piAgentDir, extension_sources: [] }), { code: "LARVA_STORE_WRITE_FAILED" });
+  for (const dry_run of [true, false]) {
+    await assert.rejects(runGc({ leases, capsules, dry_run }), /Expected a real directory/);
+  }
   assert.deepEqual(await fileNames(moved), ["sessions"]);
 }));
 
@@ -493,10 +601,46 @@ test("GC keeps unreadable descendant evidence and removes only dead-PID staging 
   assert.deepEqual((await runGc(options)).unreconciled_capsules, [root]);
   for (const path of [...deadDebris, artifactStage]) await assert.rejects(lstat(path), { code: "ENOENT" });
   assert.equal(await readFile(live, "utf8"), "live");
-  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, root), { pids: [pid], complete: false });
+  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, root), { identities: [], pids: [], complete: false });
   await rm(record);
-  await capsules.writeMetadata(join(root, "descendants", "live.json"), { pid: process.pid });
-  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, root), { pids: [pid, process.pid], complete: true });
+  const identity = await selfIdentity();
+  const liveRecord = join(root, "descendants", "live.json");
+  await capsules.writeMetadata(liveRecord, { pid: identity.pid });
+  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, root), { identities: [], pids: [], complete: false });
+  await capsules.writeMetadata(liveRecord, identity);
+  assert.deepEqual(await capsules.inspectDescendantPids(paths.home, root), { identities: [identity], pids: [identity.pid], complete: true });
+}));
+
+test("persona GC sweeps dead write locks and staging without touching an active writer", () => fixture(async ({ paths, leases }) => {
+  await rm(paths.state, { recursive: true });
+  await mkdir(paths.personas);
+  const identity = await selfIdentity();
+  const previous = { ...identity, start_token: `${identity.start_token}-previous` };
+  const uuid = (digit: string) => `${digit.repeat(8)}-0000-0000-0000-000000000000`;
+  const lock = join(paths.personas, ".write.lock");
+  const stage = join(paths.personas, `.write.${identity.pid}.${uuid("1")}.tmp`);
+  const liveStage = join(paths.personas, `.write.${identity.pid}.${uuid("2")}.tmp`);
+  const retired = join(paths.personas, `.write.${identity.pid}.${uuid("3")}.retired`);
+  const fileStage = join(paths.personas, `.${uuid("4")}.tmp`);
+  const guard = join(paths.personas, `.guard.tmp.${identity.pid}.${"5".repeat(32)}`);
+  for (const path of [lock, stage, liveStage, retired]) await mkdir(path);
+  await capsules.writeMetadata(join(lock, "owner.json"), { ...identity, id: uuid("4") });
+  await capsules.writeMetadata(join(stage, "owner.json"), { ...previous, id: uuid("1") });
+  await capsules.writeMetadata(join(liveStage, "owner.json"), { ...identity, id: uuid("2") });
+  await capsules.writeMetadata(guard, previous);
+  await writeFile(fileStage, "partial");
+  await writeFile(join(paths.personas, "kept.json"), "unchanged");
+
+  const options = { leases, capsules };
+  const before = await fileNames(paths.personas);
+  await runGc({ ...options, dry_run: true });
+  assert.deepEqual(await fileNames(paths.personas), before);
+  await runGc(options);
+  assert.deepEqual(await fileNames(paths.personas), [fileStage, lock, liveStage, join(paths.personas, "kept.json")].map(path => basename(path)).sort());
+  await capsules.writeMetadata(join(lock, "owner.json"), { ...previous, id: uuid("4") });
+  await runGc(options);
+  assert.deepEqual(await fileNames(paths.personas), [basename(liveStage), "kept.json"]);
+  assert.equal(await readFile(join(paths.personas, "kept.json"), "utf8"), "unchanged");
 }));
 
 test("GC reports committed session deletions even when the GC lease cannot release", () => fixture(async ({ paths, leases }) => {

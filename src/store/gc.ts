@@ -1,11 +1,16 @@
+import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstat, readdir, rm, unlink } from "node:fs/promises";
+import { lstat, readdir, rename, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { parseLarvaConfig } from "../core/config.ts";
 import { isLarvaError } from "../core/errors.ts";
 import { getLarvaHomePaths } from "../core/paths.ts";
+import { isRecord } from "../core/predicates.ts";
 import type { GcConfig, GcReport, SessionLeaseRecord } from "../core/types.ts";
-import { canonicalPath, isErrno } from "./bounded-read.ts";
+import { canonicalPath, isErrno, verifyStateRootIfPresent } from "./bounded-read.ts";
+import { parseProcessReference, readMetadata } from "./capsule.ts";
+import { probeProcessIdentity } from "./process-identity.ts";
+import { withReclaimClaim } from "./session-lease.ts";
 
 type GcOptions = Partial<GcConfig> & {
   dry_run?: boolean;
@@ -18,18 +23,22 @@ type GcOptions = Partial<GcConfig> & {
     reclaim(taskId: string, leaseId: string): Promise<boolean>;
     acquire(taskId: string, state: "gc_unlinking"): Promise<{ release(): Promise<void> }>;
   };
-  capsules: Pick<typeof import("./capsule.ts"), "capsuleParentPid" | "pidExited" | "inspectCapsule" | "linkedCapsuleRoots">;
+  capsules: Pick<typeof import("./capsule.ts"), "capsuleParentPid" | "inspectCapsule" | "linkedCapsuleRoots">;
 };
 
 type Candidate = { path: string; session: boolean; stat: Stats };
 const DAY_MS = 86_400_000;
 
 const absent = (error: unknown) => isErrno(error, "ENOENT");
-const SESSION_DEBRIS = /^(?:[\s\S]*\.jsonl\.lock\.(?:tmp|guard\.tmp)|\.guard\.tmp)\.([1-9][0-9]{0,9})\.[a-f0-9]{32}(?:\.tmp\.[1-9][0-9]{0,9}\.[a-f0-9]{32})?$/;
+const LEASE_DEBRIS = /^[\s\S]*\.jsonl\.lock\.tmp\.([1-9][0-9]{0,9})\.[a-f0-9]{32}$/;
+const GUARD_DEBRIS = /^(?:[\s\S]*\.jsonl\.lock)?\.guard\.tmp\.([1-9][0-9]{0,9})\.[a-f0-9]{32}(?:\.tmp\.[1-9][0-9]{0,9}\.[a-f0-9]{32})?$/;
 // Public lease detachment is the commit point; no PID proof is needed afterward.
 const RETIRED_LEASE = /^[\s\S]*\.jsonl\.lock\.retired\.([1-9][0-9]{0,9})\.[a-f0-9]{32}$/;
 const CAPSULE_DEBRIS = /^\.child-([1-9][0-9]{0,9})-[a-f0-9]{32}\.tmp$/;
 const ARTIFACT_DEBRIS = /^\.artifact\.tmp\.([1-9][0-9]{0,9})\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const PERSONA_STAGE = /^\.write\.([1-9][0-9]{0,9})\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
+const PERSONA_RETIRED = /^\.write\.([1-9][0-9]{0,9})\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.retired$/;
+const PERSONA_FILE_STAGE = /^\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
 
 async function entry(path: string): Promise<Stats | undefined> {
   try {
@@ -49,10 +58,68 @@ async function names(path: string): Promise<string[]> {
   }
 }
 
+async function cleanDebris(
+  directory: string, entries: string[], pattern: RegExp,
+  ownership: "retired" | "filename" | "guard" | "persona" | "capsule" | "lease" = "filename",
+) {
+  for (const name of entries) {
+    const pid = Number(pattern.exec(name)?.[1]);
+    if (!Number.isInteger(pid) || pid > 0x7fff_ffff) continue;
+    const path = join(directory, name);
+    const info = await entry(path);
+    if (!info?.isDirectory() && !info?.isFile()) continue;
+    if (ownership !== "retired") {
+      const metadata = ownership === "guard" && info.isFile() ? path
+        : (ownership === "capsule" || ownership === "persona" || ownership === "lease") && info.isDirectory()
+          ? join(path, ownership === "lease" ? "lease.json" : "owner.json") : undefined;
+      const value = metadata === undefined ? undefined : await readMetadata(metadata).catch(() => undefined);
+      const owner = parseProcessReference((ownership === "capsule" || ownership === "lease") && isRecord(value)
+        ? { pid: value.owner_pid, start_token: value.owner_start_token } : value);
+      if (await probeProcessIdentity(pid, owner?.pid === pid ? owner.start_token : undefined) !== "exited") continue;
+    }
+    await rm(path, { recursive: info.isDirectory(), force: true });
+  }
+}
+
+async function sweepPersonaDebris(directory: string) {
+  const entries = await names(directory);
+  if (entries.includes(".write.lock")) {
+    const path = join(directory, ".write.lock");
+    async function readOwner() {
+      if (!(await entry(path))?.isDirectory()) return;
+      const value = await readMetadata(join(path, "owner.json")).catch(() => undefined);
+      const owner = parseProcessReference(value);
+      if (owner && isRecord(value) && typeof value.id === "string" && value.id.trim()) return { ...owner, id: value.id };
+    }
+    const observed = await readOwner();
+    if (observed && await probeProcessIdentity(observed.pid, observed.start_token) === "exited") {
+      await withReclaimClaim(path, observed.id, async () => {
+        const current = await readOwner();
+        if (current?.id !== observed.id || current.pid !== observed.pid || current.start_token !== observed.start_token) return false;
+        // Untagged file stages can only be swept while the dead lock still
+        // excludes all persona writers. Take the census inside the claim.
+        for (const name of await names(directory)) {
+          if (!PERSONA_FILE_STAGE.test(name)) continue;
+          const staged = join(directory, name);
+          if ((await entry(staged))?.isFile()) await rm(staged, { force: true });
+        }
+        const retired = join(directory, `.write.${process.pid}.${randomUUID()}.retired`);
+        await rename(path, retired);
+        await rm(retired, { recursive: true, force: true }).catch(() => {});
+        return true;
+      });
+    }
+  }
+  await cleanDebris(directory, entries, PERSONA_STAGE, "persona");
+  await cleanDebris(directory, entries, PERSONA_RETIRED, "retired");
+  await cleanDebris(directory, entries, GUARD_DEBRIS, "guard");
+}
+
 export async function runGc(options: GcOptions): Promise<GcReport> {
   const { dry_run, leases, capsules } = options;
   const canonicalHome = await canonicalPath(leases.home);
   const paths = getLarvaHomePaths(canonicalHome);
+  await verifyStateRootIfPresent(canonicalHome);
   const { max_age_days, max_bytes } = parseLarvaConfig({ gc: {
     ...(options.max_age_days === undefined ? {} : { max_age_days: options.max_age_days }),
     ...(options.max_bytes === undefined ? {} : { max_bytes: options.max_bytes }),
@@ -63,8 +130,6 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     deleted_sessions: 0, deleted_artifacts: 0, deleted_capsules: 0, freed_bytes: 0, remaining_bytes: 0,
     protected_bytes: 0, budget_met: true, unreconciled_capsules: [],
   };
-  if (!(await entry(paths.state))?.isDirectory()) return report;
-
   // Snapshot capsule proof before sweeping leases, but don't remove any
   // evidence until the scan has reconciled and rechecked its lease references.
   const capsuleNames = await names(paths.capsules);
@@ -76,9 +141,8 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     const ppid = capsules.capsuleParentPid(canonicalHome, root);
     if (ppid === undefined || !(await entry(root))?.isDirectory()) continue;
     graph.set(root, { incoming: 0, links: new Set() });
-    if (!capsules.pidExited(ppid)) { retained.add(root); continue; }
     const proof = await capsules.inspectCapsule(canonicalHome, root);
-    if (!proof || ((proof.state === "spawning" || proof.state === "unreconciled") && (!proof.all_exited || !proof.has_child))) {
+    if (!proof || proof.owner_status === "indeterminate" || (proof.owner_status === "exited" && !proof.all_exited)) {
       unreconciled.add(root);
     }
     if (!proof?.all_exited || unreconciled.has(root)) retained.add(root);
@@ -138,20 +202,13 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     }
   }
 
-  async function cleanDebris(directory: string, entries: string[], pattern: RegExp, retired = false) {
-    for (const name of entries) {
-      const pid = Number(pattern.exec(name)?.[1]);
-      if (!Number.isInteger(pid) || pid > 0x7fff_ffff || (!retired && !capsules.pidExited(pid))) continue;
-      const path = join(directory, name);
-      const info = await entry(path);
-      if (info?.isDirectory() || info?.isFile()) await rm(path, { recursive: info.isDirectory(), force: true });
-    }
-  }
   if (!dry_run) {
-    await cleanDebris(paths.sessions, sessionNames, SESSION_DEBRIS);
-    await cleanDebris(paths.sessions, sessionNames, RETIRED_LEASE, true);
-    await cleanDebris(paths.capsules, capsuleNames, CAPSULE_DEBRIS);
+    await cleanDebris(paths.sessions, sessionNames, LEASE_DEBRIS, "lease");
+    await cleanDebris(paths.sessions, sessionNames, GUARD_DEBRIS, "guard");
+    await cleanDebris(paths.sessions, sessionNames, RETIRED_LEASE, "retired");
+    await cleanDebris(paths.capsules, capsuleNames, CAPSULE_DEBRIS, "capsule");
     await cleanDebris(paths.artifacts, await names(paths.artifacts), ARTIFACT_DEBRIS);
+    await sweepPersonaDebris(paths.personas);
   }
 
   async function locked(path: string): Promise<boolean> {

@@ -6,33 +6,35 @@ import { getLarvaHomePaths } from "../core/paths.ts";
 import { isRecord } from "../core/predicates.ts";
 import type { DiskLockState, SessionLeaseRecord } from "../core/types.ts";
 import { canonicalPath, isErrno, requireStateDirectory } from "./bounded-read.ts";
-import { isPid, pidExited, readMetadata, writeMetadata } from "./capsule.ts";
+import * as capsule from "./capsule.ts";
+import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } from "./process-identity.ts";
 import { MAX_SESSION_NAME_BYTES } from "./session-index.ts";
 
 type LeaseIO = Pick<typeof import("./capsule.ts"),
   "privateDirectory" | "readMetadata" | "writeMetadata" | "isPid"
-  | "pidExited" | "capsuleParentPid" | "inspectCapsule"
+  | "capsuleParentPid" | "inspectCapsule" | "readCapsuleOwner"
 >;
+type StoredLease = SessionLeaseRecord & { owner_start_token?: string; child_start_token?: string };
 type Inspection =
   | { disposition: "missing" | "invalid" }
-  | { disposition: "active" | "uncertain" | "stale"; record: SessionLeaseRecord };
+  | { disposition: "active" | "uncertain" | "stale"; record: StoredLease };
 type LeaseHandle = {
   lease_id: string;
   markSpawning(capsuleRoot: string): Promise<void>;
-  markRunning(childPid: number): Promise<void>;
+  markRunning(child: number | ProcessIdentity): Promise<void>;
   markUnreconciled(): Promise<void>;
   /** Called by the owner only after ownership settlement (or before spawn). */
   release(): Promise<void>;
 };
 
-const LEASE_KEYS = ["lease_id", "owner_pid", "state", "child_pid", "capsule_root"];
+const LEASE_KEYS = ["lease_id", "owner_pid", "owner_start_token", "state", "child_pid", "child_start_token", "capsule_root"];
 const randomId = () => randomBytes(16).toString("hex");
 
 /** Serialize recovery for one observed instance; the callback must recheck its ID before mutation. */
 export async function withReclaimClaim(path: string, observedId: string, recover: () => Promise<boolean>): Promise<boolean> {
   const prefix = createHash("sha256").update(observedId).digest("hex");
   const stage = join(dirname(path), `.guard.tmp.${process.pid}.${randomId()}`);
-  await writeMetadata(stage, { pid: process.pid });
+  await capsule.writeMetadata(stage, await captureProcessIdentity() ?? { pid: process.pid });
   try {
     for (let slot = 0; ; slot++) {
       const candidate = join(path, `.reclaim.${prefix}.${slot}`);
@@ -48,10 +50,10 @@ export async function withReclaimClaim(path: string, observedId: string, recover
         // link count and settles it, without rewriting the shared pathname.
         const info = await lstat(candidate);
         if (!info.isFile()) return false;
-        const guard = await readMetadata(candidate);
-        if (!isRecord(guard)) return false;
-        if (guard.done === true) continue;
-        if (!isPid(guard.pid) || (info.nlink !== 1 && !pidExited(guard.pid))) return false;
+        const guard = await capsule.readMetadata(candidate);
+        if (isRecord(guard) && guard.done === true) continue;
+        const owner = capsule.parseProcessReference(guard);
+        if (!owner || (info.nlink !== 1 && await probeProcessIdentity(owner.pid, owner.start_token) !== "exited")) return false;
       } catch {
         return false;
       }
@@ -62,8 +64,7 @@ export async function withReclaimClaim(path: string, observedId: string, recover
   }
 }
 
-/** Bind the filesystem/evidence primitives supplied by the capsule module. */
-export function createSessionLeaseStore(home: string, io: LeaseIO) {
+export function createSessionLeaseStore(home: string, io: LeaseIO = capsule) {
   const configuredSessions = getLarvaHomePaths(home).sessions;
 
   async function lockPath(taskId: string) {
@@ -76,23 +77,27 @@ export function createSessionLeaseStore(home: string, io: LeaseIO) {
     return { path: join(sessions, `${basename(taskId)}.lock`), canonicalHome };
   }
 
-  function parseRecord(value: unknown, canonicalHome: string): SessionLeaseRecord | undefined {
+  function parseRecord(value: unknown, canonicalHome: string): StoredLease | undefined {
     if (!isRecord(value) || Object.keys(value).some(key => !LEASE_KEYS.includes(key))) return undefined;
-    const { lease_id, state, owner_pid, child_pid, capsule_root } = value;
-    if (typeof lease_id !== "string" || !lease_id.trim() || !io.isPid(owner_pid)) return undefined;
+    const { lease_id, state, owner_pid, owner_start_token, child_pid, child_start_token, capsule_root } = value;
+    if (typeof lease_id !== "string" || !lease_id.trim() || !io.isPid(owner_pid)
+        || (owner_start_token !== undefined && !capsule.isStartToken(owner_start_token))
+        || (child_start_token !== undefined && (!io.isPid(child_pid) || !capsule.isStartToken(child_start_token)))) return undefined;
+    const owner = { lease_id, owner_pid, ...(owner_start_token === undefined ? {} : { owner_start_token }) };
     if ((state === "reserving" || state === "gc_unlinking") && child_pid === null && capsule_root === null) {
-      return { lease_id, state, owner_pid, child_pid, capsule_root };
+      return { ...owner, state, child_pid, capsule_root };
     }
     if (typeof capsule_root !== "string" || io.capsuleParentPid(canonicalHome, capsule_root) !== owner_pid) return undefined;
-    if (state === "spawning" && child_pid === null) return { lease_id, state, owner_pid, child_pid, capsule_root };
-    if (state === "running" && io.isPid(child_pid)) return { lease_id, state, owner_pid, child_pid, capsule_root };
+    if (state === "spawning" && child_pid === null) return { ...owner, state, child_pid, capsule_root };
+    const childToken = child_start_token === undefined ? {} : { child_start_token };
+    if (state === "running" && io.isPid(child_pid)) return { ...owner, state, child_pid, capsule_root, ...childToken };
     if (state === "unreconciled" && (child_pid === null || io.isPid(child_pid))) {
-      return { lease_id, state, owner_pid, child_pid, capsule_root };
+      return { ...owner, state, child_pid, capsule_root, ...childToken };
     }
     return undefined;
   }
 
-  async function read(path: string, canonicalHome: string): Promise<SessionLeaseRecord | "missing" | "invalid"> {
+  async function read(path: string, canonicalHome: string): Promise<StoredLease | "missing" | "invalid"> {
     try {
       await requireStateDirectory(dirname(path));
       if (!(await lstat(path)).isDirectory()) return "invalid";
@@ -107,19 +112,31 @@ export function createSessionLeaseStore(home: string, io: LeaseIO) {
     }
   }
 
-  async function assess(record: SessionLeaseRecord, canonicalHome: string): Promise<"active" | "uncertain" | "stale"> {
-    if (!io.pidExited(record.owner_pid)) return record.state === "unreconciled" ? "uncertain" : "active";
+  const probeOwner = (record: StoredLease) => probeProcessIdentity(record.owner_pid, record.owner_start_token);
+  const sameLeaseOwner = (a: StoredLease, b: StoredLease) => a.lease_id === b.lease_id
+    && a.owner_pid === b.owner_pid && a.owner_start_token === b.owner_start_token;
+
+  async function assessExited(record: StoredLease, canonicalHome: string): Promise<"uncertain" | "stale"> {
     if (record.capsule_root === null) return "stale";
-    const capsule = await io.inspectCapsule(canonicalHome, record.capsule_root, record.child_pid);
-    return capsule?.all_exited && capsule.has_child ? "stale" : "uncertain";
+    const child = record.child_pid === null ? null : { pid: record.child_pid, start_token: record.child_start_token };
+    const proof = await io.inspectCapsule(canonicalHome, record.capsule_root, child);
+    return proof?.all_exited && proof.has_child ? "stale" : "uncertain";
   }
 
   async function inspect(taskId: string): Promise<Inspection> {
     const { path, canonicalHome } = await lockPath(taskId);
     if (Buffer.byteLength(basename(taskId)) > MAX_SESSION_NAME_BYTES) return { disposition: "invalid" };
+    const observed = await read(path, canonicalHome);
+    if (typeof observed === "string") return { disposition: observed };
+    const status = await probeOwner(observed);
+    if (status !== "exited") {
+      return { disposition: status === "alive_same" && observed.state !== "unreconciled" ? "active" : "uncertain", record: observed };
+    }
+    // Use the dead owner's final state, not a pre-exit snapshot of its intent.
     const record = await read(path, canonicalHome);
     if (typeof record === "string") return { disposition: record };
-    return { disposition: await assess(record, canonicalHome), record };
+    if (!sameLeaseOwner(record, observed)) return { disposition: "uncertain", record };
+    return { disposition: await assessExited(record, canonicalHome), record };
   }
 
   async function diskLockState(taskId: string): Promise<DiskLockState> {
@@ -144,14 +161,16 @@ export function createSessionLeaseStore(home: string, io: LeaseIO) {
    */
   async function reclaimLock({ path, canonicalHome }: Awaited<ReturnType<typeof lockPath>>, observedId: string): Promise<boolean> {
     const observed = await read(path, canonicalHome);
-    if (typeof observed === "string" || observed.lease_id !== observedId || !io.pidExited(observed.owner_pid)) return false;
-    const disposition = await assess(observed, canonicalHome);
-    if (disposition !== "stale" && observed.state !== "spawning") return false;
+    if (typeof observed === "string" || observed.lease_id !== observedId || await probeOwner(observed) !== "exited") return false;
+    // Read the final intent only after exit, before installing an immutable guard slot.
+    const final = await read(path, canonicalHome);
+    if (typeof final === "string" || !sameLeaseOwner(final, observed)) return false;
+    if (final.state !== "spawning" && await assessExited(final, canonicalHome) !== "stale") return false;
 
     return withReclaimClaim(path, observedId, async () => {
       const current = await read(path, canonicalHome);
-      if (typeof current === "string" || current.lease_id !== observedId || !io.pidExited(current.owner_pid)) return false;
-      if (await assess(current, canonicalHome) === "stale") {
+      if (typeof current === "string" || !sameLeaseOwner(current, final)) return false;
+      if (await assessExited(current, canonicalHome) === "stale") {
         await detach(path);
         return true;
       }
@@ -171,7 +190,8 @@ export function createSessionLeaseStore(home: string, io: LeaseIO) {
     const lease_id = randomId();
     const temp = `${path}.tmp.${process.pid}.${lease_id}`;
     const owner_pid = process.pid;
-    const initial: SessionLeaseRecord = { lease_id, owner_pid, state, child_pid: null, capsule_root: null };
+    const owner_start_token = (await captureProcessIdentity())?.start_token;
+    const initial: StoredLease = { lease_id, owner_pid, owner_start_token, state, child_pid: null, capsule_root: null };
     const busy = () => new LarvaError("LARVA_SESSION_BUSY", "Session already has an active or unreconciled lease.");
     await io.privateDirectory(dirname(path));
     await mkdir(temp, { mode: 0o700 });
@@ -191,9 +211,9 @@ export function createSessionLeaseStore(home: string, io: LeaseIO) {
     }
 
     // Queue calls on this handle so two owner transitions cannot read the same
-    // pre-image and publish in reverse order. External reclaim needs owner ESRCH.
+    // pre-image and publish in reverse order. External reclaim needs owner exit proof.
     let settled = Promise.resolve();
-    function mutate(operation: (current: SessionLeaseRecord) => Promise<void>): Promise<void> {
+    function mutate(operation: (current: StoredLease) => Promise<void>): Promise<void> {
       const next = settled.then(async () => {
         const current = await read(path, canonicalHome);
         if (typeof current === "string" || current.lease_id !== lease_id) throw busy();
@@ -203,25 +223,37 @@ export function createSessionLeaseStore(home: string, io: LeaseIO) {
       return next;
     }
 
-    async function publish(next: SessionLeaseRecord): Promise<void> {
+    async function publish(next: StoredLease): Promise<void> {
       await io.writeMetadata(join(path, "lease.json"), next);
+    }
+
+    async function ownedCapsule(root: string, state: "reserving" | "spawning") {
+      await requireStateDirectory(dirname(root));
+      if (!(await lstat(root)).isDirectory()) throw busy();
+      const owner = await io.readCapsuleOwner(root);
+      if (owner.owner_pid !== owner_pid || owner.state !== state
+          || (owner.owner_start_token !== undefined && owner.owner_start_token !== owner_start_token)) throw busy();
+      return owner;
     }
 
     return {
       lease_id,
       markSpawning: capsule_root => mutate(async current => {
         if (current.state !== "reserving" || io.capsuleParentPid(canonicalHome, capsule_root) !== process.pid) throw busy();
-        await requireStateDirectory(dirname(capsule_root));
-        if (!(await lstat(capsule_root)).isDirectory()) throw busy();
+        const owner = await ownedCapsule(capsule_root, "reserving");
         // Write capsule intent first. An interruption between these writes may
         // retain an orphan, but can never erase ambiguous spawn evidence.
-        await io.writeMetadata(join(capsule_root, "owner.json"), { owner_pid, state: "spawning" });
+        await io.writeMetadata(join(capsule_root, "owner.json"), { ...owner, state: "spawning" });
         await publish({ ...current, state: "spawning", capsule_root });
       }),
-      markRunning: child_pid => mutate(async current => {
+      markRunning: child => mutate(async current => {
+        // Numeric callers do not attest which process instance they spawned.
+        const child_pid = typeof child === "number" ? child : child.pid;
+        const child_start_token = typeof child === "number" ? undefined : child.start_token;
         if (current.state !== "spawning" || !io.isPid(child_pid)) throw busy();
-        await io.writeMetadata(join(current.capsule_root, "owner.json"), { owner_pid, state: "running", child_pid });
-        await publish({ ...current, state: "running", child_pid });
+        const owner = await ownedCapsule(current.capsule_root, "spawning");
+        await io.writeMetadata(join(current.capsule_root, "owner.json"), { ...owner, state: "running", child_pid, child_start_token });
+        await publish({ ...current, state: "running", child_pid, child_start_token });
       }),
       markUnreconciled: () => mutate(async current => {
         if (current.state === "unreconciled") return;
