@@ -162402,3 +162402,643 @@ phases:
       and fast-forwarded onto `v0.9` at `91dfee4d`. Verified `npm run typecheck &&
       npm run build`, `node --test tests/unit/supervisor.test.ts` (39 passed, 0 failed,
       0 cancelled), and clean `plugins/codex/` status.
+- id: larva_0_9_native_substrate_debloat
+  name: Larva 0.9.0 Native-Substrate & Sub-Engine De-Bloat (Pi_down)
+  status: pending
+  gate: All P1..P11 Pi_down deletions and K1..K12 preserved invariants verified against
+    pinned spec a5cefdf0b0e387da37f42f54759d3b6f2c50af98; npm run typecheck, npm run
+    build, exact 7-file npm pack --dry-run, clean plugins/codex/ tree, zero @earendil-works/pi-tui
+    references in non-TUI layers or .mjs bundles, full LARVA_TEST_CHROME npm test
+    (0 failed, 0 skipped), and isolated live provider + pi-nunc smoke pass in gate.report.v2.
+  depends_on:
+  - larva_0_9_pre_cutover_closure
+  steps:
+  - id: larva_0_9_native_substrate_debloat.pi_extension_session_and_prompt_debloat
+    name: Pi extension, session context, and system prompt de-bloat (P1/P2/P7/P11)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [P1 Pi/Session/Surface] Delete `SessionContext.reload()`, `reportLegacyFailure`,
+      `opaque` flag, `schema_version?: undefined` `ReloadRecord` union arm, all `typeof
+      session.exportReloadSnapshot === "function"` and `typeof state.session.continueTurn
+      === "function"` probes, and all imports/calls to `normalizeLegacyLarvaError`,
+      `LegacySupervisor`, and `drainReloadSource` across `src/pi-extension.ts`, `src/runtime/session-context.ts`,
+      `src/runtime/persona-lease.ts`, `src/surfaces/pi-commands.ts`, and `src/surfaces/pi-tools.ts`.
+      Preserve real v0.8.12 seams (`retireLegacyFleet`, `LEGACY_TOOL_BASELINE`, `0.8.x`
+      `PERSONA_SWITCH_AUDIT` replay) and `schema_version: 1` `/reload`.
+
+      - [P2 Coherence Fence] Delete `projectProviderPrompt` and `hasDisallowedDeclaration`
+      from `src/pi-extension.ts`. Reduce `before_provider_request` to a fail-closed
+      coherence fence over the `projection` captured by `context_with_system` (calling
+      `ctx.abort()` if `!state || !projection || state.session.routeUncertain || projection.managed
+      !== state.session.composeSystemPrompt("")` or any tool in `projection.tools`
+      is not in `allowedTools(state, rules)`), returning `undefined` otherwise. Preserve
+      `context_with_system` + `pi-nunc` interop (`K6`).
+
+      - [P7 Prompt Composer] Delete `opaqueHeader` (`<!-- larva:opaque-body:N -->`),
+      length-framed `managedBlock`/`stripManaged`, `legacyMarkers`, and the fixpoint
+      `for (let stripped...)` loop in `src/runtime/system-prompt.ts`; perform single-pass
+      canonical managed-block stripping for `identity-policy`, `active-persona`, and
+      `persona-switch-continuation`.
+
+      - [P11 Pi Helpers] Reuse `isThinkingLevel` and `isPlainObject` from `../core/predicates.ts`
+      in `src/runtime/session-context.ts` and `src/runtime/persona-lease.ts` (deleting
+      local duplicates and tightening `parseSwitch`), and replace binary-search `startupErrorLine`
+      in `src/pi-extension.ts` with `clipCodePoints(redactCredentials(message), 512)`.
+
+      - Update `tests/unit/session-context.test.ts`, `tests/integration/pi-extension-surface.test.ts`
+      (run `context_with_system` before `before_provider_request`, change synthetic
+      `result_state` `"present_omitted"` -> `"not_observed"`, remove mock `child_self.json`
+      write), and `tests/e2e/pi-rpc.test.ts` if impacted.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Target navigation anchors: `src/pi-extension.ts:94-183`, `src/runtime/system-prompt.ts:121-168`,
+      `tests/integration/pi-extension-surface.test.ts:627,755`.
+
+      - Keep `src/core/errors.ts` untouched in this step (Wave 2 Step 6 deletes `normalizeLegacyLarvaError`
+      once all callers are removed).
+
+
+      Boundary:
+
+      - Owner: `software-engineer` (Wave 1, file-disjoint from sibling Wave 1 steps).
+
+      - `scope.allowed_paths`: `["src/pi-extension.ts", "src/runtime/session-context.ts",
+      "src/runtime/persona-lease.ts", "src/runtime/system-prompt.ts", "src/surfaces/pi-commands.ts",
+      "src/surfaces/pi-tools.ts", "tests/unit/session-context.test.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/e2e/pi-rpc.test.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json", "dist/**",
+      "plugins/codex/**"]`
+
+      - Protected invariants: `src/core/**` pure zero-I/O, zero `@earendil-works/pi-tui`
+      in `src/runtime/**`, hermetic temp `LARVA_HOME` / Pi agent dirs only.
+
+
+      Admit:
+
+      - `npm run typecheck` passes cleanly.
+
+      - Targeted suites `tests/unit/session-context.test.ts` and `tests/integration/pi-extension-surface.test.ts`
+      pass with 0 failures and 0 skips.
+
+      - Named deleted symbols have zero remaining references across `scope.allowed_paths`.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable seam conflict and report blocker
+      with exact failing check output.'
+    verification: npm run typecheck && node --test tests/unit/session-context.test.ts
+      tests/integration/pi-extension-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - src/pi-extension.ts
+    - src/runtime/session-context.ts
+    - src/runtime/persona-lease.ts
+    - src/runtime/system-prompt.ts
+    - src/surfaces/pi-commands.ts
+    - src/surfaces/pi-tools.ts
+    agent: software-engineer
+  - id: larva_0_9_native_substrate_debloat.store_locks_gc_personas_and_artifacts_debloat
+    name: Store locks, GC, persona store, and artifact slice de-bloat (P3/P4/P6/P7/P10)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [P3 Locks & Reclaim] Delete `withReclaimClaim` (`src/store/session-lease.ts`),
+      `GUARD_DEBRIS`, `PERSONA_STAGE`, `PERSONA_RETIRED`, `PERSONA_FILE_STAGE`, and
+      `sweepPersonaDebris` (`src/store/gc.ts`). In `src/store/session-lease.ts`, replace
+      multi-slot reclaim with a single `O(1)` exclusive claim file `open(join(path,
+      ".reclaim." + observedId), "wx")` storing `{ pid, start_token }` inside the
+      dead lock directory (reclaiming a dead claim when `probeProcessIdentity ===
+      "exited"`, re-verifying `lease.json` `lease_id === observedId` before `detach(path)`).
+      In `src/store/persona-store.ts`, replace directory-staging `withPersonaLock`
+      + `sweepPersonaStages` + `lockOwner` with a single-file `.write.lock` (`open(join(directory,
+      ".write.lock"), "wx")` storing `{ pid, start_token }`, unlinking and retrying
+      when `probeProcessIdentity === "exited"`). Preserve `process-identity.ts` (`K1`)
+      and directory lease semantics (`K3`).
+
+      - [P4 GC Simplification] Delete `linkedCapsuleRoots` usage, Kahn''s topological
+      DAG sort, and the `unknownReferences` global-freeze latch in `src/store/gc.ts`;
+      narrow `GcOptions["capsules"]` to `Pick<typeof import("./capsule.ts"), "capsuleParentPid"
+      | "inspectCapsule">`. Reap each dead capsule independently when unretained by
+      any session lease and `inspectCapsule` confirms `all_exited`, isolating individual
+      corrupt/indeterminate capsules into `unreconciled_capsules` without blocking
+      GC of healthy dead capsules.
+
+      - [P6 Store Read Path] In `PersonaStore.#get` (`src/store/persona-store.ts`),
+      stat `(format, dev, ino, size, mtimeNs, ctimeNs)` before reading file bytes
+      so cache hits skip disk reads and SHA-256 hashing. In `readArtifactSlice` (`src/store/artifacts.ts`),
+      verify `before.isFile() && (!expected || (Number.isSafeInteger(expected.bytes)
+      && before.size === BigInt(expected.bytes)))` at ingress (`O(1)`), break immediately
+      once `slice.add()` completes, and delete per-page full-file SHA-256 hashing
+      and post-read `mtimeNs`/`ctimeNs` re-stat.
+
+      - [P7 Ingress Guard] In `src/core/persona.ts`, reject reserved `<!--\s*larva:`
+      substrings in `description` and `prompt` with `LARVA_PERSONA_INVALID` (preserving
+      `src/core/**` pure zero-I/O).
+
+      - [P10 Persona Store Input] Delete `readdir(dirname(target))` in `src/store/persona-store.ts`
+      while retaining `PersonaStore.put` and `#get` in-memory `personaNames` `#rejectCaseAlias`
+      enforcement.
+
+      - Update `tests/unit/core-persona.test.ts`, `tests/unit/store-personas-artifacts.test.ts`,
+      and lease/GC tests in `tests/unit/store-leases-gc.test.ts` (keeping capsule
+      `spawn_token`/`pidExited` tests compiling until Wave 2 Step 5 removes them).
+
+
+      Implementation Notes (Non-Binding):
+
+      - Target navigation anchors: `src/store/session-lease.ts:34-58`, `src/store/persona-store.ts:44-129,198-200,288-305`,
+      `src/store/gc.ts:34-40,61-114,135-209`, `src/store/artifacts.ts:45-81`.
+
+      - Preserve `requireStateDirectory` containment (`K2`) across store operations.
+
+
+      Boundary:
+
+      - Owner: `software-engineer` (Wave 1, file-disjoint from sibling Wave 1 steps).
+
+      - `scope.allowed_paths`: `["src/store/session-lease.ts", "src/store/persona-store.ts",
+      "src/store/gc.ts", "src/store/artifacts.ts", "src/core/persona.ts", "tests/unit/store-personas-artifacts.test.ts",
+      "tests/unit/core-persona.test.ts", "tests/unit/store-leases-gc.test.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json", "dist/**",
+      "plugins/codex/**"]`
+
+      - Protected invariants: `src/core/**` pure zero-I/O, zero `@earendil-works/pi-tui`
+      references in `src/core/**` or `src/store/**`, hermetic temp `LARVA_HOME`.
+
+
+      Admit:
+
+      - `npm run typecheck` passes cleanly.
+
+      - `tests/unit/core-persona.test.ts`, `tests/unit/store-personas-artifacts.test.ts`,
+      and `tests/unit/store-leases-gc.test.ts` pass with 0 failures and 0 skips.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable store/GC seam conflict and report
+      blocker with exact failing check output.'
+    verification: npm run typecheck && node --test tests/unit/core-persona.test.ts
+      tests/unit/store-personas-artifacts.test.ts tests/unit/store-leases-gc.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    - src/store/session-lease.ts
+    - src/store/persona-store.ts
+    - src/store/gc.ts
+    - src/store/artifacts.ts
+    - src/core/persona.ts
+    agent: software-engineer
+  - id: larva_0_9_native_substrate_debloat.activity_inspector_single_pass_debloat
+    name: Activity inspector single-pass and O(1) bounds de-bloat (P5)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [P5 Single-Pass Read & Cursor Identity] Delete `prefixDigest` (second full-file
+      read + SHA-256), streaming `hasher`/`pendingHash`, per-line `recordDigest`,
+      and duplicate post-read `checkTarget()` in `src/activity/inspector.ts`. Verify
+      canonical session containment once on `open(O_RDONLY | O_NONBLOCK | O_NOFOLLOW)`,
+      read in a single sequential pass, and bind `cursor` / `source_version` to `(target,
+      dev, ino, endOffset)` (returning stale if `dev`/`ino` changed or `size < endOffset`).
+
+      - [P5 Deterministic O(1) Bounds] Delete `ACTIVITY_WIRE_MAX_BYTES`, `fitsActivityWire`,
+      `boundedActivity`, the `0.75x` iterative segment-shrink loop, `result_state:
+      "present_omitted"`, and 50-char `action` truncation. Enforce deterministic `O(1)`
+      bounds (`limit <= 20`, `action <= 200`, `result <= 500`, `length <= 4000` UTF-16
+      code units with surrogate-pair safety).
+
+      - [P5 Timestamp & Tool-Call Association] Replace custom leap-year/sub-ms `timestamp()`/`compareTime()`
+      with `Date.parse()`, delete `detached()` `utf16le` string copy, and replace
+      `JOIN_STEPS = 1_000_000` backward `Ancestor` DAG + `late_result` cross-page
+      replay with single-pass `toolCallId` association preserving `disambiguation_index`,
+      `entry_id`, and `result_index` when duplicate IDs exist.
+
+      - Update `tests/unit/activity-inspector.test.ts` to cover single-pass cursor
+      staleness (`dev`/`ino`/`endOffset`), surrogate-safe `O(1)` bounds, and duplicate
+      `toolCallId` disambiguation without removed legacy fields.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Removed optional `ActivityCallItem`/`ActivityCallDetail` type fields stay
+      in `src/core/types.ts` until Wave 2 Step 6; simply omit emitting `present_omitted`,
+      `late_result`, `matched_by`, `result_association`, and `unassociated_results_count`
+      in `src/activity/inspector.ts`.
+
+
+      Boundary:
+
+      - Owner: `software-engineer` (Wave 1, file-disjoint from sibling Wave 1 steps).
+
+      - `scope.allowed_paths`: `["src/activity/inspector.ts", "tests/unit/activity-inspector.test.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json", "dist/**",
+      "plugins/codex/**"]`
+
+      - Protected invariants: zero `@earendil-works/pi-tui` references in `src/activity/**`,
+      canonical symlink/containment safety on open, hermetic temp fixtures only.
+
+
+      Admit:
+
+      - `npm run typecheck` passes cleanly.
+
+      - `tests/unit/activity-inspector.test.ts` passes with 0 failures and 0 skips.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable inspector contract conflict and
+      report blocker with exact failing check output.'
+    verification: npm run typecheck && node --test tests/unit/activity-inspector.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/activity/inspector.ts
+    - tests/unit/activity-inspector.test.ts
+    agent: software-engineer
+  - id: larva_0_9_native_substrate_debloat.ui_and_panel_surface_debloat
+    name: Codex panel, Pi TUI chrome, and MCP panel schema de-bloat (P8/P9/P11)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [P8 Single-Call Server Fleet Merge & Panel De-Bloat] In `src/surfaces/mcp-tools.ts`
+      (`larva_subagent_panel`), for `scope === "active"` or `"recent"` without `task_id`,
+      enrich the snapshot server-side by resolving any `supervisor.captureFleet()`
+      epochs missing from the 25-row status slice via `supervisor.pinned()`, returning
+      the complete active/merged view in one RPC reply and omitting `active_epochs`.
+      Remove `include_fleet_epochs` from `subagentPanelSchema` in `src/surfaces/tool-schemas.ts`
+      (destructuring `include_fleet_epochs: _unused` in `mcp-tools.ts` until Wave
+      2 Step 6 removes the field from `src/core/types.ts`).
+
+      - [P8 UI Clients] In `src/ui/codex-panel-html.ts`, delete client-side `fleet()`
+      and `grouped` dual-RPC chunk-stitching, delete the `current.extra` `>= 6` candidate
+      stepper in `recording()`, simplify `readText()`/`textReader()`, and skip background
+      `render(true)` when the serialized poll snapshot/error state is unchanged from
+      the last render. In `src/ui/pi-subagent-console-tui.ts`, remove the nested `choose`
+      disambiguation wizard in `Timeline` while retaining recorded tool list + args/result
+      inspection.
+
+      - [P9 TUI Chrome] Delete `literalTerminalLines` (`src/ui/pi-tui-chrome.ts`,
+      migrating callers in `src/ui/pi-subagent-console-tui.ts` and `src/ui/pi-message-views.ts`
+      to `terminalLines`), and delete `hasCompleteMarkdownFence` + `markdownLooksIntentionallyFormatted`.
+      Strictly preserve `stripSourceSequences` (`K11`) and the 1-line `jsonLike` guard
+      (`K12`, using `Markdown` directly with `plainLines` fallback when `!jsonLike`).
+
+      - [P11 Schema Predicate Reuse] Import `isPlainObject` from `../core/predicates.ts`
+      in `src/surfaces/tool-schemas.ts`, deleting the local duplicate.
+
+      - Update `tests/unit/codex-ui-and-plugin.test.ts` and `tests/integration/mcp-server-surface.test.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Target navigation anchors: `src/ui/codex-panel-html.ts:361-409`, `src/ui/pi-tui-chrome.ts:44,58-72,119-141`,
+      `src/ui/pi-subagent-console-tui.ts:245`, `src/ui/pi-message-views.ts:197`.
+
+      - Preserve ephemeral user focus/selection state in the Codex panel when background
+      polling skips unchanged renders.
+
+
+      Boundary:
+
+      - Owner: `frontend-engineer` (Wave 1, file-disjoint from sibling Wave 1 steps).
+
+      - `scope.allowed_paths`: `["src/ui/codex-panel-html.ts", "src/ui/pi-subagent-console-tui.ts",
+      "src/ui/pi-tui-chrome.ts", "src/ui/pi-message-views.ts", "src/surfaces/mcp-tools.ts",
+      "src/surfaces/tool-schemas.ts", "tests/unit/codex-ui-and-plugin.test.ts", "tests/integration/mcp-server-surface.test.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json", "dist/**",
+      "plugins/codex/**"]`
+
+      - Protected invariants: only Pi extension/TUI modules may import `@earendil-works/pi-tui`;
+      `codex-panel-html.ts`, `mcp-tools.ts`, and `tool-schemas.ts` must not import
+      `@earendil-works/pi-tui`.
+
+
+      Admit:
+
+      - `npm run typecheck` passes cleanly.
+
+      - `tests/unit/codex-ui-and-plugin.test.ts` and `tests/integration/mcp-server-surface.test.ts`
+      pass with 0 failures and 0 skips.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable panel/TUI seam conflict and report
+      blocker with exact failing check output.'
+    verification: npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts
+      tests/integration/mcp-server-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/ui/codex-panel-html.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/pi-tui-chrome.ts
+    - src/ui/pi-message-views.ts
+    - src/surfaces/mcp-tools.ts
+    - src/surfaces/tool-schemas.ts
+    agent: frontend-engineer
+  - id: larva_0_9_native_substrate_debloat.supervisor_capsule_preload_and_rpc_debloat
+    name: Supervisor, capsule, preload, RPC, and model-map de-bloat (P1/P4/P6/P10/P11)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [P1 Supervisor & Barrier] Delete `LegacySupervisor`, `drainReloadSource`,
+      `#bindLegacy`, `retainedPrompt`, `Fleet.legacy`, and all legacy proxy/merge
+      branches in `src/runtime/supervisor.ts`, plus `abnormalSettlement` in `src/runtime/settlement-barrier.ts`.
+      Strictly preserve `adoptReloadSource`, `reloadFleet` (`K7`), and `settlement-barrier`
+      guarantees (`K5`).
+
+      - [P4 Capsule, Preload & RPC] Delete `recordChildPid()` and `child_self.json`
+      writes/reads across `src/child-rpc-preload.ts` and `src/store/capsule.ts` while
+      strictly preserving `armOrphanGuard` (`1.5s` `stdin` self-exit) and `1 MiB`
+      frame projection/chunking (`K4`). Delete `spawn_token` / `LARVA_PI_CAPSULE_TOKEN`
+      across `src/store/capsule.ts`, `src/runtime/child-rpc-client.ts`, and `src/runtime/supervisor.ts`.
+      Delete dead `pidExited` and `linkedCapsuleRoots` in `src/store/capsule.ts`,
+      and simplify `inspectCapsule` to a single-pass check of `owner.json` (`owner_pid`,
+      `child_pid`) plus recorded `descendants/*.json` `"exited"` (keeping `inspectDescendantPids`
+      and `terminateDescendants` multi-hop `SIGTERM`/`SIGKILL` intact (`K3`) while
+      removing double-`lstat` `mtimeNs`/`ctimeNs` and double-`readdir`).
+
+      - [P6 Disk Prompt] Simplify `diskPrompt` in `src/runtime/supervisor.ts` to stop
+      scanning immediately after reading the first `role === "user"` entry following
+      the session header, bind `source_version` to `${before.mtimeNs}:${before.size}`,
+      and check `diskLockState` once.
+
+      - [P10/P11 Model Map] Delete `readdir(home)` and duplicate `readBoundedRegularText`
+      / `entryExists` exports from `src/store/model-map.ts`, routing `src/runtime/supervisor.ts`
+      directly to `readTextIfPresent` from `src/store/bounded-read.ts`.
+
+      - Update `tests/unit/supervisor.test.ts`, `tests/unit/preload-and-pi-bin.test.ts`,
+      `tests/unit/store-leases-gc.test.ts`, and `tests/e2e/pi-subagents.test.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Target navigation anchors: `src/child-rpc-preload.ts:20-58,130,241-246`, `src/store/capsule.ts:342-415`,
+      `src/runtime/supervisor.ts:132-178,975-977`, `src/store/model-map.ts:19`.
+
+      - Regular `software-engineer` owns this diagnosed Pi_down batch; escalate to
+      `senior-engineer` only on an evidenced runtime/concurrency dead end.
+
+
+      Boundary:
+
+      - Owner: `software-engineer` (Wave 2, file-disjoint from Step 6).
+
+      - `scope.allowed_paths`: `["src/runtime/supervisor.ts", "src/runtime/child-rpc-client.ts",
+      "src/runtime/settlement-barrier.ts", "src/child-rpc-preload.ts", "src/store/capsule.ts",
+      "src/store/model-map.ts", "tests/unit/supervisor.test.ts", "tests/unit/preload-and-pi-bin.test.ts",
+      "tests/unit/store-leases-gc.test.ts", "tests/e2e/pi-subagents.test.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json", "dist/**",
+      "plugins/codex/**"]`
+
+      - Protected invariants: zero `@earendil-works/pi-tui` references in `src/runtime/**`
+      or `src/store/**`; hermetic temp `LARVA_HOME` and Pi agent dirs only.
+
+
+      Admit:
+
+      - `npm run typecheck` passes cleanly.
+
+      - `tests/unit/supervisor.test.ts`, `tests/unit/preload-and-pi-bin.test.ts`,
+      and `tests/unit/store-leases-gc.test.ts` pass with 0 failures and 0 skips.
+
+
+      Recovery:
+
+      - Revert worktree changes or pause for in-place escalation if an unpredicted
+      child-lifecycle race fails verification.'
+    verification: npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      tests/unit/store-leases-gc.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - src/runtime/supervisor.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/settlement-barrier.ts
+    - src/child-rpc-preload.ts
+    - src/store/capsule.ts
+    - src/store/model-map.ts
+    depends_on:
+    - larva_0_9_native_substrate_debloat.pi_extension_session_and_prompt_debloat
+    - larva_0_9_native_substrate_debloat.store_locks_gc_personas_and_artifacts_debloat
+    agent: software-engineer
+  - id: larva_0_9_native_substrate_debloat.core_errors_types_and_panel_seam_cleanup
+    name: Core errors, types, and panel seam cleanup (P1/P5/P8)
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [P1 Core Errors] Delete `normalizeLegacyLarvaError` from `src/core/errors.ts`.
+
+      - [P5/P8 Core Types & Panel Seam] Delete `include_fleet_epochs` and `active_epochs`
+      from `SubagentPanelToolInput` / `SubagentPanelOutput` in `src/core/types.ts`,
+      and remove the temporary `include_fleet_epochs: _unused` destructuring shim
+      in `src/surfaces/mcp-tools.ts`. Delete removed `present_omitted`, `late_result`,
+      `matched_by`, `result_association`, and `unassociated_results_count` fields/variants
+      from `ActivityCallItem` / `ActivityCallDetail` in `src/core/types.ts`.
+
+      - Update `tests/unit/foundation-schema.test.ts` to match the tightened core
+      error and panel/activity type contracts.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Verify zero remaining references to any deleted symbol or field across `src/`
+      and `tests/` before completing.
+
+      - Keep `src/core/**` strictly pure with zero side-effect I/O and zero `@earendil-works/pi-tui`
+      references.
+
+
+      Boundary:
+
+      - Owner: `software-engineer` (Wave 2, file-disjoint from Step 5).
+
+      - `scope.allowed_paths`: `["src/core/errors.ts", "src/core/types.ts", "src/surfaces/mcp-tools.ts",
+      "tests/unit/foundation-schema.test.ts"]`
+
+      - `scope.blocked_paths`: `["plan.yaml", "package.json", "tsconfig.json", "dist/**",
+      "plugins/codex/**"]`
+
+      - Protected invariants: `src/core/**` pure zero-I/O, strict fail-closed schema
+      admission without compatibility aliases.
+
+
+      Admit:
+
+      - `npm run typecheck` passes cleanly.
+
+      - `tests/unit/foundation-schema.test.ts` and `tests/integration/mcp-server-surface.test.ts`
+      pass with 0 failures and 0 skips.
+
+
+      Recovery:
+
+      - Revert worktree changes on any unexpected lingering caller and report the
+      exact file/symbol dependency.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/integration/mcp-server-surface.test.ts
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/core/errors.ts
+    - src/core/types.ts
+    - src/surfaces/mcp-tools.ts
+    - tests/unit/foundation-schema.test.ts
+    depends_on:
+    - larva_0_9_native_substrate_debloat.pi_extension_session_and_prompt_debloat
+    - larva_0_9_native_substrate_debloat.activity_inspector_single_pass_debloat
+    - larva_0_9_native_substrate_debloat.ui_and_panel_surface_debloat
+    agent: software-engineer
+  - id: larva_0_9_native_substrate_debloat.bundle_rebuild_and_full_regression
+    name: Bundle rebuild, Codex E2E fixture update, and full Chrome + pi-nunc regression
+    status: pending
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n[REQUIRES_SKILL:\
+      \ contract-and-simplicity]\n\nDeliver:\n- Update `tests/e2e/codex-mcp.test.ts`\
+      \ to replace the legacy `child_self.json` fixture write with `owner.json` (`{\
+      \ owner_pid, state: \"running\", child_pid, child_start_token }`).\n- Run `npm\
+      \ run typecheck` and `npm run build` to regenerate tracked `dist/**` and `plugins/codex/dist/**`\
+      \ artifacts cleanly after all Wave 1 and Wave 2 source changes are integrated.\n\
+      - Execute full post-merge closed-loop verification:\n  1. Confirm `test -z \"\
+      $(git status --porcelain --untracked-files=all plugins/codex/)\"` after build\
+      \ and commit, exact 7-file `npm pack --dry-run`, and zero `@earendil-works/pi-tui`\
+      \ references in any `.mjs` bundle.\n  2. Run full Chromium `LARVA_TEST_CHROME`\
+      \ `npm test` (`0` failed, `0` skipped) exercising real `Consumer(Producer(x))`\
+      \ seams across Pi extension, Codex panel HTML, MCP server, and supervisor/capsule\
+      \ lifecycle.\n  3. Run real `pi-larva` x `pi-nunc` dual-load-order smoke in\
+      \ isolated temp `LARVA_HOME` / `PI_CODING_AGENT_DIR`.\n  4. Record `git diff\
+      \ --shortstat a5cefdf0b0e387da37f42f54759d3b6f2c50af98..HEAD -- src/` as observational\
+      \ evidence alongside confirmation that every named `P1..P11` target symbol is\
+      \ absent from `src/`.\n\nImplementation Notes (Non-Binding):\n- Target navigation\
+      \ anchor: `tests/e2e/codex-mcp.test.ts:681`.\n- Never modify host `~/.larva`\
+      \ or `~/.pi/agent/settings.json`; keep all test/smoke fixtures inside disposable\
+      \ temp directories.\n\nBoundary:\n- Owner: `software-engineer` (Wave 3 single-writer\
+      \ packaging & full regression consolidation).\n- `scope.allowed_paths`: `[\"\
+      dist/**\", \"plugins/codex/dist/**\", \"plugins/codex/.codex-plugin/plugin.json\"\
+      , \"tests/e2e/codex-mcp.test.ts\"]`\n- `scope.blocked_paths`: `[\"plan.yaml\"\
+      , \"package.json\", \"tsconfig.json\"]`\n- Protected invariants: zero runtime\
+      \ npm dependencies, zero `@earendil-works/pi-tui` in `.mjs` bundles, tracked\
+      \ `plugins/codex/` artifacts match build output.\n\nAdmit:\n- `npm run typecheck`,\
+      \ `npm run build`, exact 7-file `npm pack --dry-run`, zero `.mjs` `@earendil-works/pi-tui`\
+      \ references, `git diff --exit-code plugins/codex/`, full `LARVA_TEST_CHROME`\
+      \ `npm test` (0 failed, 0 skipped), and dual-load-order `pi-larva` x `pi-nunc`\
+      \ smoke all pass with recorded commands and observed counts.\n\nRecovery:\n\
+      - If an integrated seam test fails after Wave 2 merge, stop without masking\
+      \ or weakening assertions and report the exact failing test and root cause."
+    verification: npm run typecheck && npm run build && npm pack --dry-run && git
+      diff --exit-code plugins/codex/ && npm test
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - tests/e2e/codex-mcp.test.ts
+    depends_on:
+    - larva_0_9_native_substrate_debloat.supervisor_capsule_preload_and_rpc_debloat
+    - larva_0_9_native_substrate_debloat.core_errors_types_and_panel_seam_cleanup
+    agent: software-engineer
+  - id: larva_0_9_native_substrate_debloat.phase_full_acceptance_gate
+    name: Phase FULL acceptance gate (P1..P11 de-bloat, K1..K12 invariants, Chrome
+      & live smoke)
+    status: pending
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Emit terminal `FULL` acceptance `gate.report.v2` over `a5cefdf0b0e387da37f42f54759d3b6f2c50af98..HEAD`\
+      \ against `design/larva-0.9-architecture.md`, `contracts/persona_spec.schema.json`,\
+      \ `docs/reference/INTERFACES.md`, and `docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md`:\n\
+      \  1. Verify every `P1..P11` `Pi_down` deletion is complete and every `K1..K12`\
+      \ invariant is preserved (`process-identity.ts`, capsule sandbox + `requireStateDirectory`,\
+      \ directory lease + parent-written `descendants/*.json` multi-hop `SIGKILL`,\
+      \ `1 MiB` preload/RPC framing + `1.5s` `armOrphanGuard`, `settlement-barrier`,\
+      \ `context_with_system` + `pi-nunc` interop, `schema_version: 1` `/reload`,\
+      \ real v0.8.12 upgrade seams, `stripSourceSequences`, 1-line `jsonLike` Markdown\
+      \ guard, `src/core/**` pure zero-I/O, zero runtime npm deps, zero `@earendil-works/pi-tui`\
+      \ in non-TUI layers or `.mjs` bundles). Record `git diff --shortstat a5cefdf0b0e387da37f42f54759d3b6f2c50af98..HEAD\
+      \ -- src/` as observational evidence.\n  2. Independently verify `npm run typecheck`,\
+      \ `npm run build`, exact 7-file `npm pack --dry-run`, and `test -z \"$(git status\
+      \ --porcelain --untracked-files=all plugins/codex/)\"`.\n  3. Independently\
+      \ verify full `LARVA_TEST_CHROME` `npm test` (`0` failures, `0` skipped).\n\
+      \  4. Execute live `openai/gpt-6.2-sol` + `google-vertex/gemini-3.1-pro-preview`\
+      \ + `pi-nunc` smoke in isolated disposable temp `LARVA_HOME` + `PI_CODING_AGENT_DIR`,\
+      \ preserving host `~/.pi/agent/auth.json` verbatim (including its `GOOGLE_APPLICATION_CREDENTIALS`\
+      \ Service Account path `/Users/tefx/.pi/agent/RDAEngineeringAIModel.json` —\
+      \ never overwriting it with `~/.config/gcloud/application_default_credentials.json`).\n\
+      \nImplementation Notes (Non-Binding):\n- Inspect `git diff a5cefdf0b0e387da37f42f54759d3b6f2c50af98..HEAD`\
+      \ across `src/` and `tests/` and verify zero leftover references to deleted\
+      \ symbols (`normalizeLegacyLarvaError`, `LegacySupervisor`, `drainReloadSource`,\
+      \ `abnormalSettlement`, `projectProviderPrompt`, `hasDisallowedDeclaration`,\
+      \ `withReclaimClaim`, `linkedCapsuleRoots`, `pidExited`, `spawn_token`, `LARVA_PI_CAPSULE_TOKEN`,\
+      \ `child_self.json`, `literalTerminalLines`, `hasCompleteMarkdownFence`, `markdownLooksIntentionallyFormatted`,\
+      \ `include_fleet_epochs`, `active_epochs`, `present_omitted`, `late_result`,\
+      \ `matched_by`, `result_association`, `unassociated_results_count`).\n\nBoundary:\n\
+      - Owner: `gate-reviewer` (read-only terminal `FULL` gate).\n- `scope.allowed_paths`:\
+      \ `[]`\n- `scope.blocked_paths`: `[\"plan.yaml\", \"src/**\", \"tests/**\",\
+      \ \"dist/**\", \"plugins/**\", \"package.json\", \"tsconfig.json\"]`\n- Protected\
+      \ state: host `~/.larva`, `~/.pi/agent/settings.json`, and `~/.pi/agent/auth.json`\
+      \ (must remain untouched; copy/read auth verbatim into disposable temp dirs\
+      \ only).\n\nAdmit:\n- `gate.report.v2` verdicts `PASS` only when all four verification\
+      \ groups pass with observed commands, exit codes, and zero regressions or skipped\
+      \ tests.\n\nRecovery:\n- On any failing invariant, build/pack drift, test failure,\
+      \ or live smoke error, emit `FAIL` in `gate.report.v2` with exact counterexamples\
+      \ and file:symbol citations without modifying repo files."
+    verification: npm run typecheck && npm run build && npm pack --dry-run && test
+      -z "$(git status --porcelain --untracked-files=all plugins/codex/)" && npm test
+    refs:
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    depends_on:
+    - larva_0_9_native_substrate_debloat.bundle_rebuild_and_full_regression
+    agent: gate-reviewer
