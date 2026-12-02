@@ -163313,7 +163313,7 @@ phases:
   - id: larva_0_9_native_substrate_debloat.fix_gc_unreadable_manifest_and_delete_order
     name: Fix GC unreadable descendant manifest retention and ancestor-first delete
       order (F1)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163406,3 +163406,14 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T19:10:59.907474Z'
+    done_at: '2026-12-02T19:16:16.891815+00:00'
+    evidence: 'Fixed both F1 GC failure paths in `src/store/gc.ts` + `src/store/capsule.ts`:
+      (1) non-`ENOENT` errors reading `descendants/` or manifests mark the capsule
+      unreconciled and block deletion of potentially referenced capsules until readability
+      returns; (2) GC deletes ancestors before their referenced descendants and preserves
+      descendant reservations if ancestor deletion fails. Added both regression tests
+      in `tests/unit/store-leases-gc.test.ts` (failed before fix, passed after). Rebuilt
+      `dist/` and `plugins/codex/dist/` and fast-forwarded onto `v0.9` at `9c0564d8`.
+      Verified `npm run typecheck && npm run build`, clean `plugins/codex/`, `tests/unit/store-leases-gc.test.ts`
+      (21 passed, 0 failed, 0 skipped), and store+supervisor suites (59 passed, 0
+      failed, 0 skipped).'
