@@ -161904,6 +161904,7 @@ phases:
     - docs/guides/USAGE.md
     depends_on:
     - larva_0_9_pre_cutover_closure.black_box_blind_verification
+    - larva_0_9_pre_cutover_closure.fix_pi_activity_signal_and_rebuild
     agent: gate-reviewer
   - id: larva_0_9_pre_cutover_closure.fix_mcp_pi_script_and_supervisor_seams
     name: Fix MCP fake-Pi CLI parsing, supervisor text-slice source_version, and deep-descendant
@@ -162058,3 +162059,66 @@ phases:
       fixture in `tests/integration/pi-extension-surface.test.ts`. Committed and fast-forwarded
       onto `v0.9` at `57fa0ece`. Verified `npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts`
       (31 passed, 0 failed, 0 skipped).
+  - id: larva_0_9_pre_cutover_closure.fix_pi_activity_signal_and_rebuild
+    name: Forward AbortSignal in Pi larva_subagent_activity and rebuild bundles
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [BLIND-MATRIX-5-ACTIVITY] src/surfaces/pi-tools.ts:registerPiTools — forward
+      the execute AbortSignal in `larva_subagent_activity` to `inspectSubagentActivity(supervisor.home,
+      { ...input, signal })` so aborted activity inspections fail/cancel rather than
+      succeeding.
+
+      - [REGRESSION-TEST] tests/integration/pi-extension-surface.test.ts — add a hermetic
+      regression test verifying `larva_subagent_activity` honors `AbortSignal` through
+      the Pi extension tool surface.
+
+      - [BUILD-SYNC] Regenerate `dist/**` and `plugins/codex/dist/**` via `npm run
+      build` so built bundles include the fix and tracked `plugins/codex/` artifacts
+      stay clean after commit.
+
+
+      Implementation Notes (Non-Binding):
+
+      - `src/activity/inspector.ts:parse` already permits `signal` (`ActivityReadQuery`)
+      and enforces `signal?.throwIfAborted()`; check sibling signal-forwarding tools
+      in `src/surfaces/pi-tools.ts` for consistent error-envelope handling.
+
+      - Preserve zero `@earendil-works/pi-tui` references in `.mjs` bundles and hermetic
+      temp `LARVA_HOME` isolation.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/surfaces/pi-tools.ts", "tests/integration/pi-extension-surface.test.ts",
+      "dist/**", "plugins/codex/dist/**"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Owner: `software-engineer`; repo policy: `modifies_repo`; never touch `~/.larva`
+      or `~/.pi/agent/settings.json`.
+
+
+      Admit:
+
+      - `npm run typecheck && npm run build && node --test tests/integration/pi-extension-surface.test.ts`
+      exits 0 with 0 failures, and `test -z "$(git status --porcelain --untracked-files=all
+      plugins/codex/)"` passes after committing.
+
+
+      Recovery:
+
+      - Preserve diagnostics and revert broken partial edits in the step worktree;
+      never edit `plan.yaml` or touch completed/claimed steps.'
+    verification: npm run typecheck && npm run build && node --test tests/integration/pi-extension-surface.test.ts
+      && test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"
+    refs:
+    - src/surfaces/pi-tools.ts
+    - src/activity/inspector.ts
+    - tests/integration/pi-extension-surface.test.ts
+    agent: software-engineer
