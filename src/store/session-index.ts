@@ -1,8 +1,8 @@
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { isLarvaError, LarvaError } from "../core/errors.ts";
-import { getLarvaHomePaths, isLexicallyContained } from "../core/paths.ts";
+import { getLarvaHomePaths, isCanonicalSessionPathSyntax } from "../core/paths.ts";
 import type { DiskLockState, DiskSessionSummary } from "../core/types.ts";
 import { canonicalPath, isErrno, requireStateDirectory } from "./bounded-read.ts";
 
@@ -43,11 +43,10 @@ function sessionReadError(error: unknown): LarvaError {
 }
 
 export async function resolveCanonicalSessionPath(home: string, taskId: string): Promise<string> {
-  if (taskId.includes("\0") || !isAbsolute(taskId) || resolve(taskId) !== taskId || !taskId.endsWith(".jsonl")) throw invalid();
+  if (!isCanonicalSessionPathSyntax(taskId)) throw invalid();
   try {
     const root = getLarvaHomePaths(await canonicalPath(home)).sessions;
-    if (!isLexicallyContained(root, taskId) || dirname(taskId) !== root
-        || Buffer.byteLength(basename(taskId)) > MAX_SESSION_NAME_BYTES) throw invalid();
+    if (dirname(taskId) !== root || Buffer.byteLength(basename(taskId)) > MAX_SESSION_NAME_BYTES) throw invalid();
     await requireStateDirectory(root).catch(error => { throw sessionReadError(error); });
     const info = await lstat(taskId).catch(error => { throw sessionReadError(error); });
     if (!info.isFile() || await realpath(taskId) !== taskId) throw invalid();
@@ -97,7 +96,14 @@ export async function readDiskSession(home: string, taskId: string, leases: Lock
   return { task_id, cwd, cwd_exists, lock_state };
 }
 
-export async function scanDiskSessions(home: string, leases: LockReader): Promise<DiskSessionSummary[]> {
+/** Page after the last returned task_id in the current mtime order. A missing cursor ends the scan. */
+export async function scanDiskSessions(
+  home: string, leases: LockReader, { limit, cursor }: { limit?: number; cursor?: string } = {},
+): Promise<DiskSessionSummary[]> {
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+    throw new LarvaError("LARVA_BAD_INPUT", "Session scan limit must be a non-negative integer.");
+  }
+  if (limit === 0) return [];
   let root: string, names: string[];
   try {
     root = getLarvaHomePaths(await canonicalPath(home)).sessions;
@@ -107,11 +113,26 @@ export async function scanDiskSessions(home: string, leases: LockReader): Promis
     if (isErrno(error, "ENOENT")) return [];
     throw sessionReadError(error);
   }
+  // Order the filesystem metadata first; only open transcripts needed to fill this page.
+  const candidates: { path: string; mtime: bigint }[] = [];
+  for (const name of names) {
+    if (Buffer.byteLength(name) > MAX_SESSION_NAME_BYTES) continue;
+    const path = join(root, name);
+    if (!isCanonicalSessionPathSyntax(path)) continue;
+    const info = await lstat(path, { bigint: true }).catch(() => undefined);
+    if (info?.isFile()) candidates.push({ path, mtime: info.mtimeNs });
+  }
+  candidates.sort((a, b) => {
+    if (a.mtime !== b.mtime) return a.mtime > b.mtime ? -1 : 1;
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  });
+  const start = cursor === undefined ? 0 : candidates.findIndex(item => item.path === cursor) + 1;
+  if (cursor !== undefined && start === 0) return [];
   const sessions: DiskSessionSummary[] = [];
-  for (const name of names.sort()) {
-    if (!name.endsWith(".jsonl")) continue;
+  for (let i = start; i < candidates.length; i++) {
     try {
-      sessions.push(await readDiskSession(home, join(root, name), leases));
+      sessions.push(await readDiskSession(home, candidates[i].path, leases));
+      if (sessions.length === limit) break;
     } catch (error) {
       // Exact lookup reports the error; a bad/disappearing sibling must not hide
       // the rest of the index.

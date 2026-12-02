@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { chmod, open, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { getLarvaHomePaths } from "../core/paths.ts";
-import type { OutputSnapshot, RunTextSliceQuery, RunTextSliceResult } from "../core/types.ts";
+import type { ArtifactRef, OutputSnapshot, RunTextSliceQuery, RunTextSliceResult } from "../core/types.ts";
 import { canonicalPath, requireStateDirectory } from "./bounded-read.ts";
 
 const inlineCodePoints = 36_000;
@@ -41,8 +41,10 @@ export function readRunTextSlice(text: string, query: SliceRange): RunTextSliceR
   return slice.result();
 }
 
-/** Read only enough UTF-8 from a contained output file to satisfy the requested slice. */
-export async function readArtifactSlice(home: string, path: string, query: SliceRange): Promise<RunTextSliceResult> {
+/** Read a bounded slice; when given a published reference, verify the whole file on every page. */
+export async function readArtifactSlice(
+  home: string, path: string, query: SliceRange, expected?: Pick<ArtifactRef, "bytes" | "sha256">,
+): Promise<RunTextSliceResult> {
   const slice = sliceCollector(query);
   if (!slice) return { state: "unavailable" };
   try {
@@ -54,15 +56,22 @@ export async function readArtifactSlice(home: string, path: string, query: Slice
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
       const before = await file.stat({ bigint: true });
-      if (!before.isFile()) return { state: "unavailable" };
+      if (!before.isFile() || (expected && (expected.sha256 === undefined
+          || !Number.isSafeInteger(expected.bytes) || before.size !== BigInt(expected.bytes)))) return { state: "unavailable" };
+      const hash = expected && createHash("sha256");
+      let complete = false;
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       const buffer = Buffer.alloc(16_384);
       for (let remaining = before.size; remaining > 0n;) {
         const { bytesRead } = await file.read(buffer, 0, remaining < buffer.length ? Number(remaining) : buffer.length, null);
         if (bytesRead === 0) return { state: "unavailable" };
         remaining -= BigInt(bytesRead);
-        if (slice.add(decoder.decode(buffer.subarray(0, bytesRead), { stream: remaining > 0n }))) break;
+        const chunk = buffer.subarray(0, bytesRead);
+        hash?.update(chunk);
+        if (!complete) complete = slice.add(decoder.decode(chunk, { stream: remaining > 0n }));
+        if (complete && !hash) break;
       }
+      if (hash && hash.digest("hex") !== expected?.sha256) return { state: "unavailable" };
       const after = await file.stat({ bigint: true });
       if (before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs) return slice.result();
     } finally {
@@ -76,6 +85,10 @@ export async function readArtifactSlice(home: string, path: string, query: Slice
 
 /** Persist complete output before publishing its reference. Delivery does not set run status. */
 export async function writeOutputSnapshot(home: string, text: string): Promise<OutputSnapshot> {
+  if (!text.isWellFormed()) return {
+    output_state: "delivery_failed",
+    output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Output is not well-formed UTF-16." },
+  };
   let points = 0;
   let previewEnd = 0;
   for (const char of text) {

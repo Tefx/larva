@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { LarvaError } from "../../src/core/errors.ts";
-import { getLarvaHomePaths, resolveLarvaHome } from "../../src/core/paths.ts";
+import { getLarvaHomePaths, modelMapProfilePath, resolveLarvaHome } from "../../src/core/paths.ts";
 import { readArtifactSlice, readRunTextSlice, writeOutputSnapshot } from "../../src/store/artifacts.ts";
+import { loadDiskModelMap } from "../../src/store/model-map.ts";
 import { PersonaStore } from "../../src/store/persona-store.ts";
+import { captureProcessIdentity } from "../../src/store/process-identity.ts";
+import { resolveCanonicalSessionPath, scanDiskSessions } from "../../src/store/session-index.ts";
 
 function json(id: string, prompt = "Private instructions", description = `Persona ${id}`): string {
   return JSON.stringify({ id, description, model: "example/model", prompt });
@@ -235,15 +238,25 @@ test("output threshold counts Unicode code points and artifacts have private mod
 test("artifact and inline pages count code points across UTF-8 read boundaries", () => fixture(async (home) => {
   const full = `\ufeff${"a".repeat(16_379)}😀é\n${"b".repeat(20_000)}\nend`;
   const output = await writeOutputSnapshot(home, full);
-  const path = output.full_output_artifact?.path;
-  assert.ok(path);
+  const ref = output.full_output_artifact;
+  assert.ok(ref);
+  const { path } = ref;
   const query = { offset: 16_379, length: 4 };
   const expected = { state: "ok", text: "a😀é\n", offset: 16_379, length: 4, continuation_offset: 16_383 };
   assert.deepEqual(readRunTextSlice(full, query), expected);
   assert.deepEqual(await readArtifactSlice(home, path, query), expected);
+  assert.deepEqual(await readArtifactSlice(home, path, query, ref), expected);
+  assert.deepEqual(await readArtifactSlice(home, path, { length: 1 }, { ...ref, bytes: ref.bytes + 1 }), { state: "unavailable" });
+  assert.deepEqual(await readArtifactSlice(home, path, { length: 1 }, { bytes: ref.bytes }), { state: "unavailable" });
   const tail = { offset: 36_384, length: 3 };
-  assert.deepEqual(await readArtifactSlice(home, path, tail), { state: "ok", text: "end", offset: 36_384, length: 3 });
+  assert.deepEqual(await readArtifactSlice(home, path, tail, ref), { state: "ok", text: "end", offset: 36_384, length: 3 });
   assert.deepEqual(await readArtifactSlice(home, path, { length: 4_001 }), { state: "unavailable" });
+  // Mutate a byte beyond the first page's read buffer without changing the file size.
+  await writeFile(path, `${full.slice(0, -1)}x`);
+  assert.equal((await stat(path)).size, ref.bytes);
+  assert.deepEqual(await readArtifactSlice(home, path, query), expected);
+  assert.deepEqual(await readArtifactSlice(home, path, query, ref), { state: "unavailable" });
+  assert.deepEqual(await readArtifactSlice(home, path, tail, ref), { state: "unavailable" });
   const alias = join(dirname(path), "alias.txt");
   await symlink(path, alias);
   assert.deepEqual(await readArtifactSlice(home, alias, query), { state: "unavailable" });
@@ -270,17 +283,32 @@ test("managed directories do not redirect persona mutations or artifact I/O thro
   assert.equal(await readFile(join(outside, "alpha.json"), "utf8"), json("alpha"));
 }));
 
-test("independent writers recover a dead short lock and serialize long-name format replacement", () => fixture(async (home, store, personas) => {
-  const id = "a".repeat(250);
+test("independent writers reclaim a recycled-PID lock, sweep orphan stages, and preserve live stages", () => fixture(async (home, store, personas) => {
+  const id = "a".repeat(128);
   const lock = join(personas, ".write.lock");
   const exec = promisify(execFile);
   const node = (script: string, args: string[]) => exec(process.execPath, ["--input-type=module", "--eval", script, ...args], { timeout: 10_000 });
+  // A current numeric PID carrying a departed process's start token is not a live owner.
+  const identity = await captureProcessIdentity();
+  assert.ok(identity);
+  const recycled = { ...identity, id: randomUUID(), start_token: `${identity.start_token}-departed` };
+  await mkdir(lock);
+  await writeFile(join(lock, "owner.json"), JSON.stringify(recycled));
+
+  const stage = `.write.${identity.pid}.${recycled.id}.tmp`;
+  const liveStage = `.write.${identity.pid}.${randomUUID()}.tmp`;
+  const retired = `.write.${identity.pid}.${randomUUID()}.retired`;
+  for (const name of [stage, liveStage, retired]) await mkdir(join(personas, name));
+  await writeFile(join(personas, stage, "owner.json"), JSON.stringify(recycled));
+  await writeFile(join(personas, liveStage, "owner.json"), JSON.stringify({ ...identity, id: randomUUID() }));
+  await writeFile(join(personas, `.${randomUUID()}.tmp`), "unpublished persona");
   await node(`
-    import { mkdir, writeFile } from "node:fs/promises";
-    const path = process.argv[1];
-    await mkdir(path);
-    await writeFile(path + "/owner.json", JSON.stringify({ id: "exited-writer", pid: process.pid }));
-  `, [lock]);
+    import { writeFile } from "node:fs/promises";
+    const directory = process.argv[1];
+    const filename = ".guard.tmp." + process.pid + "." + "0".repeat(32);
+    await writeFile(directory + "/" + filename, JSON.stringify({ pid: process.pid }));
+    await writeFile(directory + "/" + filename + ".tmp." + process.pid + "." + "1".repeat(32), "unfinished guard");
+  `, [personas]);
   await writeFile(join(personas, `${id}.md`), markdown());
   await writeFile(join(personas, `${id}.json`), json(id));
   const script = `
@@ -288,13 +316,39 @@ test("independent writers recover a dead short lock and serialize long-name form
     const [home, stdinText] = process.argv.slice(1);
     await new PersonaStore(home).put("-", { stdinText });
   `;
-  await Promise.all([node(script, [home, json(id, "json replacement")]), node(script, [home, markdown("md replacement", id)])]);
-  const [name, ...rest] = await readdir(personas);
-  assert.deepEqual(rest, []);
+  const runs = await Promise.allSettled([node(script, [home, json(id, "json replacement")]), node(script, [home, markdown("md replacement", id)])]);
+  for (const run of runs) if (run.status === "rejected") throw run.reason;
+  const names = (await readdir(personas)).sort();
+  assert.equal(names.length, 2);
+  assert.equal(names[0], liveStage);
+  const name = names[1];
+  assert.ok(name === `${id}.md` || name === `${id}.json`);
   assert.equal((await store.get(id)).prompt, name.endsWith(".md") ? "md replacement" : "json replacement");
 }));
 
-test("case aliases cannot be read as canonical persona filenames", () => fixture(async (_, store, personas) => {
+test("concurrent reads survive atomic put migration in both directions", () => fixture(async (home, store) => {
+  await store.put("-", { stdinText: json("alpha", "json version") });
+  const reader = new PersonaStore(home);
+  for (let i = 0; i < 32; i++) {
+    const text = i % 2 === 0 ? markdown("md version", "alpha") : json("alpha", "json version");
+    let settled = false;
+    const write = store.put("-", { stdinText: text }).finally(() => { settled = true; });
+    const read = (async () => {
+      do {
+        try {
+          assert.match((await reader.get("alpha")).prompt, /^(json|md) version$/);
+        } catch (error) {
+          // Rename-before-unlink intentionally exposes a brief dual-format conflict.
+          if (!(error instanceof LarvaError && error.code === "LARVA_PERSONA_CONFLICT")) throw error;
+        }
+      } while (!settled);
+    })();
+    for (const run of await Promise.allSettled([write, read])) if (run.status === "rejected") throw run.reason;
+    assert.equal((await reader.get("alpha")).prompt, i % 2 === 0 ? "md version" : "json version");
+  }
+}));
+
+test("case aliases cannot be read, overwritten, or unlinked as canonical persona filenames", () => fixture(async (_, store, personas) => {
   await writeFile(join(personas, "ALPHA.json"), json("alpha"));
   const alias = join(personas, "alpha.json");
   const foldsCase = await stat(alias).then(() => true, () => false);
@@ -306,6 +360,66 @@ test("case aliases cannot be read as canonical persona filenames", () => fixture
     : { code: "LARVA_PERSONA_INVALID", message: /Cannot read persona input/ });
   assert.deepEqual(await store.list(), []);
   assert.equal(store.diagnostics[0]?.message, "Invalid persona filename stem.");
+  await assert.rejects(store.rm(["alpha"]), { code: "LARVA_PERSONA_NOT_FOUND" });
+  if (foldsCase) {
+    await assert.rejects(store.put("-", { stdinText: json("alpha", "replacement") }), assertPartial([], [], "alpha"));
+  } else {
+    await store.put("-", { stdinText: json("alpha", "replacement") });
+    assert.equal((await store.get("alpha")).prompt, "replacement");
+    await store.rm(["alpha"]);
+  }
+  await store.put("-", { stdinText: markdown("md version", "alpha") });
+  assert.equal((await store.get("alpha")).prompt, "md version");
+  assert.deepEqual((await store.list()).map(item => item.id), ["alpha"]);
+  await store.rm(["alpha"]);
+  assert.deepEqual(await readdir(personas), ["ALPHA.json"]);
+  assert.equal(await readFile(join(personas, "ALPHA.json"), "utf8"), json("alpha"));
+}));
+
+test("disk model maps require the exact selected directory entry", () => fixture(async (home) => {
+  const selected = modelMapProfilePath(home, "team");
+  const alias = join(home, "model-map.TEAM.json");
+  await writeFile(alias, "{}");
+  await assert.rejects(loadDiskModelMap(home, selected), { code: "LARVA_MODEL_MAP_INVALID" });
+  await unlink(alias);
+  await writeFile(selected, "{}");
+  assert.deepEqual(await loadDiskModelMap(home, selected), {});
+}));
+
+test("session index pages newest first and stops after enough valid transcripts", () => fixture(async (home) => {
+  const { sessions } = getLarvaHomePaths(await realpath(home));
+  await mkdir(sessions, { recursive: true });
+  const newest = join(sessions, "z-newest.jsonl"), next = join(sessions, "a-next.jsonl");
+  const tied = join(sessions, "b-tied.jsonl"), old = join(sessions, "m-old.jsonl");
+  const invalid = join(sessions, "invalid.jsonl");
+  const header = JSON.stringify({ type: "session", version: 3, cwd: home });
+  for (const [path, time] of [[old, 100], [tied, 200], [next, 200], [newest, 300], [invalid, 400]] as const) {
+    await writeFile(path, path === invalid ? "malformed" : header);
+    await utimes(path, time, time);
+  }
+  await assert.rejects(resolveCanonicalSessionPath(home, join(sessions, "bad\uD800.jsonl")), { code: "LARVA_SESSION_INVALID" });
+  const observed: string[] = [];
+  const leases = { async diskLockState(path: string) { observed.push(path); return "unlocked" as const; } };
+  assert.deepEqual((await scanDiskSessions(home, leases, { limit: 1 })).map(row => row.task_id), [newest]);
+  assert.deepEqual(observed.splice(0), [newest]);
+  assert.deepEqual((await scanDiskSessions(home, leases, { limit: 2, cursor: newest })).map(row => row.task_id), [next, tied]);
+  assert.deepEqual(observed.splice(0), [next, tied]);
+  assert.deepEqual((await scanDiskSessions(home, leases, { cursor: tied })).map(row => row.task_id), [old]);
+  assert.deepEqual(observed.splice(0), [old]);
+  assert.deepEqual(await scanDiskSessions(home, leases, { cursor: old }), []);
+  assert.deepEqual(await scanDiskSessions(home, leases, { cursor: join(sessions, "missing.jsonl") }), []);
+  assert.deepEqual(await scanDiskSessions(home, leases, { limit: 0 }), []);
+  assert.deepEqual(observed, []);
+}));
+
+test("output delivery rejects lone surrogates without publishing replay data", () => fixture(async (home) => {
+  for (const text of ["\uD800", `${"a".repeat(36_001)}\uDC00`]) {
+    assert.deepEqual(await writeOutputSnapshot(home, text), {
+      output_state: "delivery_failed",
+      output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Output is not well-formed UTF-16." },
+    });
+  }
+  await assert.rejects(stat(getLarvaHomePaths(home).artifacts), { code: "ENOENT" });
 }));
 
 test("failed output delivery contains no replay and does not mask run success", () => fixture(async (home) => {

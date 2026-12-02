@@ -9,7 +9,8 @@ import { parsePersonaInput, toPersonaSummary } from "../core/persona.ts";
 import { isRecord, isValidPersonaId } from "../core/predicates.ts";
 import type { PersonaInputFormat, PersonaSpec, PersonaSummary, PersonasToolInput } from "../core/types.ts";
 import { entryExists, isErrno, readBoundedRegularBytes, requireRealDirectory } from "./bounded-read.ts";
-import { isPid, pidExited, readMetadata, writeMetadata } from "./capsule.ts";
+import { isPid, readMetadata, writeMetadata } from "./capsule.ts";
+import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } from "./process-identity.ts";
 import { withReclaimClaim } from "./session-lease.ts";
 
 const MAX_PERSONA_BYTES = 1_048_576;
@@ -39,27 +40,63 @@ async function personaNames(directory: string): Promise<Set<string>> {
   }
 }
 
-async function lockOwner(path: string) {
+type LockOwner = { id: string; pid: number; start_token?: ProcessIdentity["start_token"] };
+
+function startToken(value: Record<string, unknown>) {
+  return typeof value.start_token === "string" && value.start_token !== "" ? value.start_token : undefined;
+}
+
+async function lockOwner(path: string): Promise<LockOwner> {
   await requireRealDirectory(path);
   const value = await readMetadata(join(path, "owner.json"));
-  if (!isRecord(value) || !isPid(value.pid) || typeof value.id !== "string" || !value.id) {
+  if (!isRecord(value) || !isPid(value.pid) || typeof value.id !== "string" || !value.id
+      || (Object.hasOwn(value, "start_token") && startToken(value) === undefined)) {
     throw new Error("Invalid persona write lock owner.");
   }
-  return { pid: value.pid, id: value.id };
+  // Older records omit start_token and can only be reclaimed on PID exit.
+  return { pid: value.pid, id: value.id, start_token: startToken(value) };
+}
+
+const uuidPattern = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const stagedPersona = new RegExp(`^\\.${uuidPattern}\\.tmp$`);
+const writeDebris = new RegExp(`^\\.write\\.([1-9][0-9]*)\\.${uuidPattern}\\.(tmp|retired)$`);
+// writeMetadata also stages the guard itself before publishing its private source.
+const reclaimStage = /^\.guard\.tmp\.([1-9][0-9]*)\.[0-9a-f]{32}(?:\.tmp\.\1\.[0-9a-f]{32})?$/;
+
+/** File stages are exclusive to this lock; other writers can still stage their own lock or claim. */
+async function sweepPersonaStages(directory: string): Promise<void> {
+  for (const name of await readdir(directory)) {
+    const path = join(directory, name);
+    const write = writeDebris.exec(name);
+    if (stagedPersona.test(name) || write?.[2] === "retired") {
+      await rm(path, { recursive: write !== null, force: true }).catch(() => {});
+      continue;
+    }
+    const staged = write ?? reclaimStage.exec(name);
+    if (!staged) continue;
+    const pid = Number(staged[1]);
+    const owner = await (write ? lockOwner(path) : readMetadata(path)).catch(() => undefined);
+    const token = isRecord(owner) && owner.pid === pid ? startToken(owner) : undefined;
+    if (await probeProcessIdentity(pid, token) === "exited") {
+      await rm(path, { recursive: write !== null, force: true }).catch(() => {});
+    }
+  }
 }
 
 async function withPersonaLock<T>(directory: string, operation: () => Promise<T>): Promise<T> {
   const path = join(directory, ".write.lock");
   const id = randomUUID();
+  const identity = await captureProcessIdentity();
+  if (!identity) throw new Error("Cannot identify the persona write lock owner.");
   const stage = join(directory, `.write.${process.pid}.${id}.tmp`);
-  const retired = join(directory, `.write.${process.pid}.${id}.retired`);
   async function detach() {
+    const retired = join(directory, `.write.${process.pid}.${randomUUID()}.retired`);
     await rename(path, retired);
     await rm(retired, { recursive: true, force: true }).catch(() => {});
   }
   await mkdir(stage, { mode: 0o700 });
   try {
-    await writeMetadata(join(stage, "owner.json"), { id, pid: process.pid });
+    await writeMetadata(join(stage, "owner.json"), { id, ...identity });
     const deadline = performance.now() + 5_000;
     for (;;) {
       try {
@@ -69,19 +106,24 @@ async function withPersonaLock<T>(directory: string, operation: () => Promise<T>
         if (!isErrno(error, "EEXIST") && !isErrno(error, "ENOTEMPTY")) throw error;
       }
       const observed = await lockOwner(path).catch(error => { if (!isMissing(error)) throw error; });
-      if (observed && pidExited(observed.pid) && await withReclaimClaim(path, observed.id, async () => {
+      if (observed && await probeProcessIdentity(observed.pid, observed.start_token) === "exited"
+          && await withReclaimClaim(path, observed.id, async () => {
         const current = await lockOwner(path).catch(error => { if (!isMissing(error)) throw error; });
-        if (current?.id !== observed.id || !pidExited(current.pid)) return false;
+        if (current?.id !== observed.id || await probeProcessIdentity(current.pid, current.start_token) !== "exited") return false;
         await detach();
         return true;
       })) continue;
       if (performance.now() >= deadline) throw new Error("Timed out waiting for the persona write lock.");
       await delay(20);
     }
-    const result = await operation().catch(async error => {
+    let result: T;
+    try {
+      await sweepPersonaStages(directory);
+      result = await operation();
+    } catch (error) {
       await detach().catch(() => {});
       throw error;
-    });
+    }
     await detach();
     return result;
   } finally {
@@ -131,7 +173,8 @@ async function readPersonaFile(path: string, installed = false) {
       maxBytes: MAX_PERSONA_BYTES,
       flags: installed ? constants.O_NOFOLLOW : 0,
     });
-  } catch {
+  } catch (error) {
+    if (installed && isMissing(error)) throw error;
     throw unreadable(path);
   }
 }
@@ -241,19 +284,19 @@ export class PersonaStore {
     return (await loadInput(target, { stdinText })).map(input => input.spec);
   }
 
-  async #installed(id: string, names: ReadonlySet<string>): Promise<Candidate[]> {
-    const found: Candidate[] = [];
-    for (const format of formats) {
+  #installed(id: string, names: ReadonlySet<string>): Candidate[] {
+    return formats.flatMap(format => {
       const name = `${id}.${format}`;
-      const path = join(this.#directory, name);
-      if (names.has(name)) found.push({ path, id, format });
-      else if (await entryExists(path).catch(error => { if (!isErrno(error, "ENAMETOOLONG")) throw unreadable(path); })) {
-        // An entry that appeared after a concurrent rename is not a case alias.
-        if ((await personaNames(this.#directory)).has(name)) found.push({ path, id, format });
-        else if (await entryExists(path)) throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${name} exactly.`);
-      }
+      return names.has(name) ? [{ path: join(this.#directory, name), id, format }] : [];
+    });
+  }
+
+  async #rejectCaseAlias(name: string, names: ReadonlySet<string>): Promise<void> {
+    if (names.has(name)) return;
+    const path = join(this.#directory, name);
+    if (await entryExists(path).catch(() => { throw unreadable(path); })) {
+      throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${name} exactly.`);
     }
-    return found;
   }
 
   async get(id: string): Promise<PersonaSpec> {
@@ -263,25 +306,42 @@ export class PersonaStore {
 
   async #get(id: string, names: ReadonlySet<string>): Promise<PersonaSpec> {
     try {
-      const found = await this.#installed(id, names);
-      if (found.length === 0) throw notFound(id);
-      if (found.length > 1) throw conflict(id);
-      const [{ path, format }] = found;
-      const { bytes, metadata } = await readPersonaFile(path, true);
-      // Stat alone cannot detect same-size edits with restored timestamps. Hash the bytes
-      // from the same descriptor as the metadata before reusing a parsed Persona.
-      const hash = createHash("sha256").update(bytes).digest("hex");
-      const fingerprint = `${format}:${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${hash}`;
-      const cached = this.#cache.get(id);
-      if (cached?.fingerprint === fingerprint) return structuredClone(cached.spec);
-      const spec = parseFile(bytes, path);
-      this.#cache.delete(id);
-      if (this.#cache.size === maxCachedPersonas) {
-        const oldest = this.#cache.keys().next();
-        if (!oldest.done) this.#cache.delete(oldest.value);
+      for (let retries = 0; ; retries++) {
+        const found = this.#installed(id, names);
+        if (found.length === 0) {
+          // Only diagnose spelling when the same snapshot actually shows a case alias.
+          for (const name of names) {
+            const lower = name.toLowerCase();
+            if (formats.some(format => lower === `${id}.${format}`)) await this.#rejectCaseAlias(lower, names);
+          }
+          throw notFound(id);
+        }
+        if (found.length > 1) throw conflict(id);
+        const [{ path, format }] = found;
+        const read = await readPersonaFile(path, true).catch(error => { if (!isMissing(error)) throw error; });
+        if (!read) {
+          // Put publishes the replacement before unlinking the old format. Re-read
+          // the directory rather than mixing pathname probes from two generations.
+          if (retries === 3) throw notFound(id);
+          names = await personaNames(this.#directory);
+          continue;
+        }
+        const { bytes, metadata } = read;
+        // Stat alone cannot detect same-size edits with restored timestamps. Hash the bytes
+        // from the same descriptor as the metadata before reusing a parsed Persona.
+        const hash = createHash("sha256").update(bytes).digest("hex");
+        const fingerprint = `${format}:${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${hash}`;
+        const cached = this.#cache.get(id);
+        if (cached?.fingerprint === fingerprint) return structuredClone(cached.spec);
+        const spec = parseFile(bytes, path);
+        this.#cache.delete(id);
+        if (this.#cache.size === maxCachedPersonas) {
+          const oldest = this.#cache.keys().next();
+          if (!oldest.done) this.#cache.delete(oldest.value);
+        }
+        this.#cache.set(id, { fingerprint, spec });
+        return structuredClone(spec);
       }
-      this.#cache.set(id, { fingerprint, spec });
-      return structuredClone(spec);
     } catch (error) {
       this.#cache.delete(id);
       throw error;
@@ -350,9 +410,10 @@ export class PersonaStore {
       await requireRealDirectory(this.#directory, true);
       return await withPersonaLock(this.#directory, async () => {
         const names = await personaNames(this.#directory);
-        for (const { spec } of inputs) {
+        for (const { spec, format } of inputs) {
           failed_id = spec.id;
-          await this.#installed(spec.id, names); // Check spelling, without validating the old contents.
+          // A case-folded destination would overwrite an unrelated entry at rename.
+          await this.#rejectCaseAlias(`${spec.id}.${format}`, names);
         }
         for (const input of inputs) {
           failed_id = input.spec.id;
@@ -403,7 +464,7 @@ export class PersonaStore {
         const names = await personaNames(this.#directory);
         const removal: Candidate[] = [];
         for (const id of requested) {
-          const files = await this.#installed(id, names);
+          const files = this.#installed(id, names);
           if (files.length === 0) throw notFound(id);
           removal.push(...files);
         }
