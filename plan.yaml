@@ -161446,7 +161446,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.activity_inspector_build_and_ci_gates
     name: Close activity inspector invariants, inline activity-wire, single-source
       SKILL.md build, and CI gates
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161540,6 +161540,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:42:32.233799Z'
+    done_at: '2026-12-02T05:54:23.920988+00:00'
+    evidence: Inlined `ACTIVITY_WIRE_MAX_BYTES` and byte-length helpers into `src/activity/inspector.ts`,
+      deleted `src/core/activity-wire.ts`, enforced `isCanonicalSessionPathSyntax`,
+      preserved sub-ms ISO precision, added `AbortSignal` support, preserved UTF-16
+      surrogate pairs at continuation boundaries, guaranteed `detail() <= 8192 B`,
+      embedded `SKILL.md` in `scripts/build.mjs` / `src/ui/codex-mentions.ts`, and
+      updated `.github/workflows/ci.yml` + `.github/workflows/publish.yml` for headless
+      Chrome (`0` skipped) and `git status --porcelain --untracked-files=all plugins/codex/`.
+      Committed and fast-forwarded onto `v0.9` at `1418a676`. Verified `npm run typecheck
+      && node --test tests/unit/activity-inspector.test.ts tests/unit/foundation-schema.test.ts`
+      (33 passed, 0 failed, 0 skipped) and `npm run build -- --dist-only`.
   - id: larva_0_9_pre_cutover_closure.ui_pi_tui_and_codex_workbench_fidelity
     name: Close Pi TUI ANSI/console fidelity and Codex panel workbench state invariants
     status: claimed
