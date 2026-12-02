@@ -160613,3 +160613,1157 @@ phases:
       -> pass (0 drift)
 
       - npm pack --dry-run -> 7 files; 0 pi-tui in .mjs; 0 YAML in child-rpc-preload.mjs.'
+- id: larva_0_9_pre_cutover_closure
+  name: Larva 0.9.0 Pre-Cutover Unanchored Audit Closure & Simplification
+  status: pending
+  gate: Terminal FULL acceptance gate (larva_0_9_pre_cutover_closure.phase_full_acceptance_gate)
+    emits gate.report.v2 PASS over 02715f9b..HEAD with clean npm run typecheck + npm
+    run build, exact 7-file npm pack --dry-run, zero @earendil-works/pi-tui references
+    in .mjs bundles, zero git status drift under plugins/codex/, full LARVA_TEST_CHROME
+    npm test (0 failures, 0 skipped), black-box blind verification PASS, and live
+    openai/gpt-6.2-sol + google-vertex/gemini-3.1-pro-preview + pi-nunc@0.3.5 smoke
+    PASS.
+  context: 'Pinned-commit pre-cutover audit closure & Pi_down simplification phase
+    anchored to commit 02715f9b96c294788b16a103590deec2d22438e7 and design/larva-0.9-architecture.md
+    (contracts/persona_spec.schema.json, docs/reference/INTERFACES.md).
+
+
+    DAG topology (13 steps, zero overlapping mutable production files across concurrent
+    steps):
+
+    - Wave 1A (Bucket 2 Pi_down substrate): core_predicates_paths_errors_redact_types
+    || store_process_identity_and_bounded_read, then core_persona_config_and_model_map_cleanup.
+
+    - Wave 1B (Store substrate closure): store_capsule_lease_and_gc_identity || store_persona_apfs_artifacts_and_index.
+
+    - Wave 2 (5 parallel consumer closures, <= 6 prod files each): pi_extension_projection_session_and_reload
+    || runtime_supervisor_rpc_and_preload_closure || mcp_server_cli_doctor_and_schemas
+    || activity_inspector_build_and_ci_gates || ui_pi_tui_and_codex_workbench_fidelity.
+
+    - Wave 3 (single-writer build/seam E2E -> source-isolated blind test -> FULL gate):
+    bundle_sync_and_real_seam_e2e -> black_box_blind_verification -> phase_full_acceptance_gate.
+
+
+    Rules: Keep src/core/** pure (zero I/O), zero runtime npm deps, zero @earendil-works/pi-tui
+    in non-TUI layers or .mjs bundles, hermetic temp LARVA_HOME fixtures, and fast
+    targeted typecheck+tests in Waves 1-2 reserving full build/pack/Chrome/cloud smoke
+    for Wave 3.'
+  depends_on:
+  - larva_0_9_live_coordination_and_reload
+  steps:
+  - id: larva_0_9_pre_cutover_closure.core_predicates_paths_errors_redact_types
+    name: Consolidate core predicates, paths, redaction, legacy errors, and seam types
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [CORE-PRED] `src/core/predicates.ts`: consolidate prototype-safe `isPlainObject`,
+      `isThinkingLevel`, `clipCodePoints`, and length-bounded `isValidPersonaId` (`<=
+      128`).
+
+      - [CORE-PATH] `src/core/paths.ts`: add `isCanonicalSessionPathSyntax(value,
+      maxBytes = 4096)`.
+
+      - [CORE-REDACT] `src/core/redact.ts`: expand `isCredentialKey` and `redactCredentials`
+      to redact `*_AUTH_TOKEN` and `*_BEARER_TOKEN*` credentials (including `ANTHROPIC_AUTH_TOKEN`
+      and `AWS_BEARER_TOKEN_BEDROCK`).
+
+      - [CORE-ERR] `src/core/errors.ts`: add `normalizeLegacyLarvaError(err)` for
+      trusted pre-brand (`08141db6`) `SessionContext` boundary errors carrying valid
+      `ALL_LARVA_ERROR_CODES` + `message` so supported reloads preserve domain rejections
+      instead of collapsing to `LARVA_INTERNAL_ERROR`.
+
+      - [CORE-TYPES] `src/core/types.ts`: tighten `SubagentPanelToolInput` (optional
+      `cursor`, `include_fleet_epochs`, `slice.source_version`), update `SubagentPanelOutput`
+      (add optional `row_errors`, `next_cursor`, `active_epochs`; remove dead `terminal_outputs`),
+      and add optional `map?: ModelMapDoc` on `commitProfile` and optional `signal?:
+      AbortSignal` on `ActivityQuery` seam types.
+
+      - [CORE-TESTS] `tests/unit/foundation-schema.test.ts`: cover all new predicates,
+      path syntax bounds, credential patterns, legacy error normalization, and panel/query
+      types.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep `src/core/**` strictly pure (zero I/O, zero `@earendil-works/pi-tui`,
+      zero runtime deps).
+
+      - Keep new fields on `SubagentPanelOutput` (`row_errors`, `next_cursor`, `active_epochs`)
+      optional so downstream Wave 2 consumers (`src/surfaces/mcp-tools.ts`) continue
+      to typecheck in Wave 1A.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/core/predicates.ts", "src/core/paths.ts", "src/core/redact.ts",
+      "src/core/errors.ts", "src/core/types.ts", "tests/unit/foundation-schema.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Target: isolated git worktree; rollback by discarding/resetting branch.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/foundation-schema.test.ts` exits
+      0 with 0 failures.
+
+
+      Recovery:
+
+      - Revert incomplete edits in the worktree and report concrete blockers if an
+      existing contract conflicts.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/foundation-schema.test.ts`
+
+      - Results: <pass/fail counts and key assertions>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/core/predicates.ts
+    - src/core/paths.ts
+    - src/core/redact.ts
+    - src/core/errors.ts
+    - src/core/types.ts
+    - tests/unit/foundation-schema.test.ts
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
+    name: Implement store process identity and authoritative bounded-read helpers
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [STORE-PID] `src/store/process-identity.ts`: implement zero-dependency `ProcessIdentity
+      = { pid: number; start_token: string }`, `captureProcessIdentity(pid?)`, and
+      `probeProcessIdentity(pid, expectedToken?) -> "alive_same" | "exited" | "indeterminate"`.
+      Use Linux `/proc/stat` `btime` + `/proc/<pid>/stat` field-22 `starttime` after
+      final `)` and macOS UTC `/bin/ps -p <pid> -o stat=,lstart=`. Return `"exited"`
+      on `ESRCH` or mismatched `start_token`, and conservative `"indeterminate"` on
+      tokenless live PIDs or unprovable probes.
+
+      - [STORE-READ] `src/store/bounded-read.ts`: establish the single authoritative
+      `readTextIfPresent` and `verifyStateRootIfPresent(home)` (rejecting symlinked
+      `LARVA_HOME/state` while permitting genuinely absent `state/` and symlink-aliased
+      `LARVA_HOME`).
+
+      - [STORE-PID-TEST] `tests/unit/process-identity.test.ts`: add hermetic unit
+      tests covering live current-process identity capture/probe, exited PID detection,
+      mismatched `start_token` PID-reuse proof, tokenless live PID `"indeterminate"`,
+      `/proc/<pid>/stat` comm names containing `)` and spaces, and `verifyStateRootIfPresent`
+      symlink/absent/aliased-home cases.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep zero runtime npm deps and zero `@earendil-works/pi-tui` references.
+
+      - Ensure macOS `ps` runs with `TZ=UTC` and `LC_ALL=C` so `lstart` tokens are
+      locale- and timezone-invariant.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/store/process-identity.ts", "src/store/bounded-read.ts",
+      "tests/unit/process-identity.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Target: isolated git worktree with temp `LARVA_HOME` fixtures only.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/process-identity.test.ts` exits
+      0 with 0 failures.
+
+
+      Recovery:
+
+      - Tear down any spawned probe child processes in `finally` blocks; reset worktree
+      if blocked.'
+    verification: npm run typecheck && node --test tests/unit/process-identity.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/process-identity.test.ts`
+
+      - Results: <pass/fail counts and platform probe notes>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/store/bounded-read.ts
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
+    name: Clean up core persona, config, digest, frontmatter, and model-map exports
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [CORE-DEBLOAT] `src/core/persona.ts`, `src/core/digest.ts`, `src/core/yaml-frontmatter.ts`:
+      delete dead test-only production exports `serializePersonaMarkdown`, `serializePersonaJson`,
+      `serializeYamlFrontmatter`, `computePersonaDigest` re-export, and the `isValidPersonaId`
+      forwarding re-export in `src/core/persona.ts`.
+
+      - [CORE-UNIFY] `src/core/persona.ts`, `src/core/config.ts`, `src/core/model-map.ts`:
+      redirect plain-object and thinking-level checks to shared `isPlainObject` /
+      `isThinkingLevel` in `src/core/predicates.ts`, and bound unknown-key echoes
+      in `src/core/persona.ts:closedObject` (`<= 128` chars) so child startup `stderr`
+      envelopes fit `<= 4096 B`.
+
+      - [CORE-SCHEMA-TEST] `tests/unit/core-persona.test.ts`, `tests/unit/core-routing-policy.test.ts`:
+      validate real `parsePersonaFile` / `parsePersonaInput` canonical output (including
+      supplementary astral characters) with Ajv against `contracts/persona_spec.schema.json`,
+      re-admit its computed `spec_digest`, and verify bounded unknown-key error echoes.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep `src/core/**` pure (zero I/O). Check whether `computePersonaDigest` in
+      `src/core/digest.ts` is still needed internally by `persona.ts` (keep internal
+      helper if used by `persona.ts`, remove dead public re-export from `persona.ts`).
+
+      - Caller-import closure: `src/store/persona-store.ts` and `src/runtime/persona-lease.ts`
+      currently import `isValidPersonaId` from `../core/persona.ts`; updating those
+      two one-line imports to `../core/predicates.ts` is uncontested in Wave 1A and
+      keeps `npm run typecheck` green.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/core/persona.ts", "src/core/digest.ts", "src/core/yaml-frontmatter.ts",
+      "src/core/config.ts", "src/core/model-map.ts", "tests/unit/core-persona.test.ts",
+      "tests/unit/core-routing-policy.test.ts"]
+
+      - Caller-import closure authorization: may grep and update broken `isValidPersonaId`
+      import paths in uncontested downstream files (`src/store/persona-store.ts`,
+      `src/runtime/persona-lease.ts`) strictly to `../core/predicates.ts` when deleting
+      the forwarding re-export.
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/core-persona.test.ts tests/unit/core-routing-policy.test.ts`
+      exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Restore removed exports only if an unforeseen production caller exists, and
+      report the caller.'
+    verification: npm run typecheck && node --test tests/unit/core-persona.test.ts
+      tests/unit/core-routing-policy.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/core-persona.test.ts
+      tests/unit/core-routing-policy.test.ts`
+
+      - Deleted exports & caller import updates: <list>
+
+      - Results: <pass/fail counts>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    - src/core/persona.ts
+    - src/core/digest.ts
+    - src/core/yaml-frontmatter.ts
+    - src/core/config.ts
+    - src/core/model-map.ts
+    - tests/unit/core-persona.test.ts
+    - tests/unit/core-routing-policy.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.core_predicates_paths_errors_redact_types
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
+    name: Bind ProcessIdentity and spawn_token across capsule, session-lease, and
+      GC stores
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [STORE-CAPSULE-PID] `src/store/capsule.ts`: bind `ProcessIdentity` (`{ pid,
+      start_token }`) and `probeProcessIdentity` across `owner.json`, `child_self.json`,
+      `descendants/*.json`, and `inspectDescendantPids` (returning verified `identities`,
+      compatibility `pids`, and `complete`). Mint per-capsule 128-bit `spawn_token`
+      in `createCapsule` persisted in `owner.json` and returned on `CreatedCapsule`
+      for `LARVA_PI_CAPSULE_TOKEN`.
+
+      - [STORE-CAPSULE-GC] `src/store/capsule.ts`: treat dead-owner `state === "reserving"`
+      capsules with absent `child_self.json` and empty `descendants/` as `all_exited:
+      true` while keeping `spawning`/`unreconciled` without child exit proof fail-closed;
+      exclude case-insensitive `settings.json`, `models.json`, `sessions`, `backups`,
+      `crashes.json`, `*-debug.log`, `*.lock` in `createCapsule`; expose a read-only
+      base `models.json` capsule-admission check for `doctor`.
+
+      - [STORE-LEASE] `src/store/session-lease.ts`: bind `ProcessIdentity` and `probeProcessIdentity`
+      into `lease.json` and `.reclaim.*` hardlink guard slots; make `createSessionLeaseStore(home,
+      io?)` internalize `capsule` primitives by default so callers need no second
+      `LeaseIO` argument.
+
+      - [STORE-GC] `src/store/gc.ts`: bind `ProcessIdentity` checks, sweep dead-owner
+      `personas/.write.*` locks/staging debris, and enforce `verifyStateRootIfPresent`
+      in both live and `--dry-run` `gc`.
+
+      - [STORE-GC-TEST] `tests/unit/store-leases-gc.test.ts`: cover PID-reuse safety,
+      `spawn_token`, `reserving` vs `spawning`/`unreconciled` exit proof, case-insensitive
+      capsule exclusions, base `models.json` admission check, `personas/.write.*`
+      GC sweep, and `verifyStateRootIfPresent` under live and `--dry-run`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Cut-set seam for Wave 1B typecheck: keep `io?: LeaseIO` optional on `createSessionLeaseStore`
+      (defaulting to `capsule`) and include `pids` derived from `identities` on `inspectDescendantPids`
+      until Wave 2 callers switch over.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/store/capsule.ts", "src/store/session-lease.ts",
+      "src/store/gc.ts", "tests/unit/store-leases-gc.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+      - Hermetic temp `LARVA_HOME` fixtures only.
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/store-leases-gc.test.ts` exits
+      0 with 0 failures.
+
+
+      Recovery:
+
+      - Clean up temp fixture directories and report any platform-specific probe discrepancy.'
+    verification: npm run typecheck && node --test tests/unit/store-leases-gc.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/store-leases-gc.test.ts`
+
+      - Results: <pass/fail counts and key security/GC assertions>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/store/capsule.ts
+    - src/store/session-lease.ts
+    - src/store/gc.ts
+    - src/store/bounded-read.ts
+    - tests/unit/store-leases-gc.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
+    - larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
+    name: Harden PersonaStore APFS/locking, model-map casing, artifacts, and session-index
+      paging
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [STORE-PERSONA-LOCK] `src/store/persona-store.ts`: wire `ProcessIdentity`
+      into `.write.lock` reclamation, sweep orphaned `.write.*.tmp` / `.retired` /
+      `.guard.tmp.*` / `.<uuid>.tmp` staging artifacts, and retry transient `ENOENT`
+      in `PersonaStore.get(id)` during concurrent `.json <-> .md` atomic `put` migration
+      so valid personas never fail with `LARVA_PERSONA_INVALID`.
+
+      - [STORE-APFS] `src/store/persona-store.ts`, `src/store/model-map.ts`: enforce
+      exact directory-entry case spelling on case-folding filesystems (macOS APFS)
+      in `PersonaStore` (`get`, `list`, `put`, `rm` so `ALPHA.json` neither collides
+      with nor gets unlinked as `alpha`) and `loadDiskModelMap` (`model-map.TEAM.json`
+      rejected for `team`).
+
+      - [STORE-ARTIFACTS] `src/store/artifacts.ts`: validate `text.isWellFormed()`
+      in `writeOutputSnapshot` (returning `delivery_failed` rather than silent UTF-8
+      `U+FFFD` replacement on lone surrogates) and verify optional expected `{ bytes,
+      sha256 }` identity in `readArtifactSlice` across pages.
+
+      - [STORE-INDEX] `src/store/session-index.ts`: use `isCanonicalSessionPathSyntax`,
+      sort `scanDiskSessions` newest-`mtime`-first, and support bounded `{ limit?,
+      cursor? }` early termination without opening trailing transcripts.
+
+      - [STORE-TEST] `tests/unit/store-personas-artifacts.test.ts`: cover lock identity
+      reclamation, staging debris sweep, `.json <-> .md` concurrent read retry, exact-case
+      APFS guards, lone-surrogate rejection, artifact `{ bytes, sha256 }` mismatch
+      detection, and newest-first bounded cursor paging.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep the `{ bytes, sha256 }` parameter on `readArtifactSlice` optional so
+      Wave 1B typecheck passes before Wave 2 `supervisor.ts` passes it.
+
+      - Ensure `isValidPersonaId` is imported from `../core/predicates.ts`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/store/persona-store.ts", "src/store/model-map.ts",
+      "src/store/artifacts.ts", "src/store/session-index.ts", "tests/unit/store-personas-artifacts.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts`
+      exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Clean temp fixtures in `finally` blocks and report any filesystem-behavior
+      caveats.'
+    verification: npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/store-personas-artifacts.test.ts`
+
+      - Results: <pass/fail counts and key APFS/artifact/cursor assertions>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/store/persona-store.ts
+    - src/store/model-map.ts
+    - src/store/artifacts.ts
+    - src/store/session-index.ts
+    - tests/unit/store-personas-artifacts.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
+    - larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.pi_extension_projection_session_and_reload
+    name: Converge Pi extension projection, borrow lifecycle, reload hydration, and
+      commands/tools
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [PI-PROJ] `src/pi-extension.ts`, `src/runtime/system-prompt.ts`: converge
+      request projection onto `TranscriptContext` (`context_with_system`, optional
+      `messages` in `larva:resolve-system-prompt:v1`): enforce full effective tool
+      policy (`tools.allow`/`deny`, `switch_mode` gating `larva_persona_switch`, `effectiveCanSpawn`
+      gating `SPAWN_TOOLS`, child gating `larva_parent`), deduplicate `SystemMessage.toolsAdded`
+      via `lastAddition`, append `toolsRemoved` deltas, anchor `sections.larva_persona`
+      idempotently. Shrink `before_provider_request` to strict `undefined` fixed-point
+      on projected payloads (preserving `pi-nunc` payload-integrity admission), handle
+      empty-base `{ systemPrompt: "" }` slot injection, decouple `larva-tool-baseline`
+      write errors, fail-closed `ctx.abort()` on post-projection authority narrowing,
+      and veto `cache_warming_decision` (`{ action: "stop" }`) when effective persona/prompt/tools
+      changed.
+
+      - [PI-BORROW] `src/pi-extension.ts`, `src/runtime/session-context.ts`, `src/runtime/persona-lease.ts`:
+      defer borrow origin restoration to terminal `agent_settled` (`agent_before_settle`
+      consumes only `continue_task: true`) keeping queued `steer`/`follow_up` route/tools
+      coherent; preserve native `--tools`/`--no-tools` exclusions; read-only restore
+      legacy `0.8.x` `larva-tool-declarations`; keep `--status` side-effect-free.
+
+      - [PI-RELOAD] `src/pi-extension.ts`, `src/runtime/session-context.ts`: track
+      CLI `--model`/`--thinking` provenance vs transcript replay, attribute exact
+      entries per Larva write, accept Pi `"off"` clamp on default `"medium"` for non-reasoning
+      models, clear `route_uncertain` only on verified idle recovery, validate `larva-active-persona-commit`
+      candidates before selecting newest, surface actionable `restore_failed`/`route_uncertain`
+      TUI text, normalize `08141db6` legacy `SessionContext` errors, settle unclaimed
+      `host[handoverKey]` stashes, refresh disk Persona/`model-map` on `/reload`,
+      handle `0.8.x` `Symbol.for("larva.pi.subagent.shared-state.v1")`, and stop prior-session
+      runs on `/new`/`/resume`/`/fork`.
+
+      - [PI-TOOLS-CMD] `src/surfaces/pi-commands.ts`, `src/surfaces/pi-tools.ts`,
+      `src/pi-extension.ts`: bound child startup `stderr` lines `<= 4096 B`; forward
+      `AbortSignal` on `larva_subagent`; distinguish `signal.aborted` from `dismissed`
+      via structured denial discriminators; share single `PersonaStore` + `bounded-read.ts:readTextIfPresent`
+      + `isCanonicalSessionPathSyntax` + `assertSoloCall` + single `admit` + discriminated
+      fault latch; fix `@pers|ona:` token span replacement and `terminalText` slash
+      descriptions; drive wire integration tests through real Pi 1.7.0 serializers
+      with payload-freeze guards.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Redirect `src/pi-extension.ts` from `doctor.ts:readConfigTextIfPresent` to
+      `bounded-read.ts:readTextIfPresent` so Wave 3 can remove any temporary bridge
+      without overlap with concurrent Step 8.
+
+      - Avoid importing `@earendil-works/pi-tui` inside `src/runtime/**`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "src/runtime/session-context.ts",
+      "src/runtime/persona-lease.ts", "src/runtime/system-prompt.ts", "src/surfaces/pi-commands.ts",
+      "src/surfaces/pi-tools.ts", "tests/unit/session-context.test.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/e2e/pi-rpc.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/session-context.test.ts tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-rpc.test.ts` exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Clean up any spawned RPC child processes in test `finally` blocks; report
+      any Pi 1.7.0 hook discrepancy.'
+    verification: npm run typecheck && node --test tests/unit/session-context.test.ts
+      tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/session-context.test.ts
+      tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts`
+
+      - Results: <pass/fail counts and key TranscriptContext/pi-nunc/reload assertions>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/pi-extension.ts
+    - src/runtime/session-context.ts
+    - src/runtime/persona-lease.ts
+    - src/runtime/system-prompt.ts
+    - src/surfaces/pi-commands.ts
+    - src/surfaces/pi-tools.ts
+    - tests/unit/session-context.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
+    - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.runtime_supervisor_rpc_and_preload_closure
+    name: Close supervisor, child RPC client, settlement barrier, outbox, and preload
+      invariants
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [SUP-PID-PRELOAD] `src/runtime/supervisor.ts`, `src/runtime/child-rpc-client.ts`,
+      `src/child-rpc-preload.ts`: signal only `"alive_same"` descendants in `terminateDescendants`
+      and check `complete`; pass `LARVA_PI_CAPSULE_TOKEN` and explicit `--provider
+      <p> --model <m>` in `child-rpc-client.ts`; verify `LARVA_PI_CAPSULE_TOKEN` in
+      `child-rpc-preload.ts` independently of `process.ppid` (subreaper-safe) and
+      atomically write `{ pid, start_token }` to `child_self.json` with zero `yaml`
+      and zero `@earendil-works/pi-tui` imports.
+
+      - [SUP-ORDER-DEBLOAT] `src/runtime/supervisor.ts`, `src/runtime/child-rpc-client.ts`,
+      `src/runtime/outbox.ts`, `src/runtime/pi-binary.ts`, `src/child-rpc-preload.ts`:
+      classify raw `frame.error` compaction busy before truncation; share `src/core/redact.ts`
+      in `child-rpc-preload.ts` and `supervisor.ts:toolText` so credential-key checks,
+      unclipped `toolCallId`, and `redactCredentials` precede clipping; bound `StartupFailureRecord`
+      fields; drop/summarize `> 1 MiB` unconsumed stream events; accept shared `PersonaStore`
+      in `SubagentSupervisor` options and committed `map` snapshot in `commitProfile(profile,
+      fleet, map?)` propagating to fenced child supervisors; call 1-arg `createSessionLeaseStore(this.home)`;
+      delete dead `resolveModelInRegistry` and `mintRunEpoch`.
+
+      - [SUP-SETTLE-WAIT] `src/runtime/supervisor.ts`, `src/runtime/settlement-barrier.ts`,
+      `src/runtime/outbox.ts`: arbitrate `send` `started` ACK vs `agent_settled`;
+      preserve in-flight `rpc.output()` on `already_terminal` `cancel`; verify `rm(box.root)`
+      and `rm(manifest)` before clearing `cleanup_unconfirmed` without leaving capsule-less
+      manifests; track active legacy publications independently of the 25-row `outbox`
+      during `/reload` drain and forward abnormal `error` settlements past `08141db6`
+      legacy barriers; fix `diskPrompt` (canonical path, bounded line bytes, ignore
+      single-epoch `[Parent directive]` steers, bind `source_version` across pages)
+      and pass expected `{ bytes, sha256 }` to `readArtifactSlice`; set `timed_out:
+      true` in MCP `wait` when `timeout_ms` expires during `output_state === "pending"`
+      enrichment and budget 25-run MCP `wait` replies within `8 MiB`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep `src/runtime/**` free of `@earendil-works/pi-tui`.
+
+      - Update `tests/unit/supervisor.test.ts` and `tests/unit/preload-and-pi-bin.test.ts`
+      when removing dead `mintRunEpoch` and `resolveModelInRegistry`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/runtime/supervisor.ts", "src/runtime/child-rpc-client.ts",
+      "src/runtime/settlement-barrier.ts", "src/runtime/outbox.ts", "src/runtime/pi-binary.ts",
+      "src/child-rpc-preload.ts", "tests/unit/supervisor.test.ts", "tests/unit/preload-and-pi-bin.test.ts",
+      "tests/e2e/pi-subagents.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      tests/e2e/pi-subagents.test.ts` exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Ensure spawned child processes terminate cleanly in `finally` blocks; reset
+      branch if blocked.'
+    verification: npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      tests/e2e/pi-subagents.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/supervisor.test.ts
+      tests/unit/preload-and-pi-bin.test.ts tests/e2e/pi-subagents.test.ts`
+
+      - Results: <pass/fail counts and key preload/redaction/settlement/wait-budget
+      assertions>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/runtime/supervisor.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/outbox.ts
+    - src/runtime/pi-binary.ts
+    - src/child-rpc-preload.ts
+    - tests/unit/supervisor.test.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/e2e/pi-subagents.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
+    - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.mcp_server_cli_doctor_and_schemas
+    name: Harden MCP server framing/backpressure, CLI/doctor diagnostics, and panel
+      tool schemas
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [MCP-FRAMING] `src/mcp-server.ts`: fix `stdioReader` header accumulation across
+      arbitrary chunk boundaries (e.g. 4-byte `Cont` prefix); validate non-null string/safe-integer
+      request IDs and reject duplicate in-flight IDs before emitting `-32602`; handle
+      ordinary `stdout` pipe backpressure via queueing/drain without killing live
+      children; bound `EOF` `stdout` drain with a finite timeout and immediate `SIGTERM`/`SIGINT`
+      escape (`exit 1`); share one `PersonaStore` per `mcp-server` instance.
+
+      - [CLI-DOCTOR] `src/surfaces/doctor.ts`, `src/surfaces/cli-commands.ts`, `src/cli.ts`:
+      redirect `doctor.ts` and `cli-commands.ts` from `doctor.ts:readConfigTextIfPresent`
+      to `bounded-read.ts:readTextIfPresent` (delete `readConfigTextIfPresent` if
+      `src/pi-extension.ts` no longer imports it, otherwise keep a 1-line re-export
+      tagged `[DEFER_TO_CONSOLIDATE]` for Wave 3 deletion); call 1-arg `createSessionLeaseStore(home)`;
+      enforce `verifyStateRootIfPresent` and capsule-compatible base `models.json`
+      validation in `doctor.ts`; emit an explicit legacy-store migration diagnostic
+      when `LARVA_HOME/personas/` has 0 valid personas while `~/.larva/registry/`
+      or `~/.pi/larva/` exists; share source-mode package version fallback across
+      `cli.ts`/`mcp-server.ts`.
+
+      - [MCP-TOOLS-SCHEMAS] `src/surfaces/tool-schemas.ts`, `src/surfaces/mcp-tools.ts`:
+      consolidate `subagentPanelSchema` mutual-exclusion rules in `tool-schemas.ts`;
+      wire `larva_subagent_panel` `cursor`, `include_fleet_epochs`, and `row_errors`
+      (`satisfies SubagentPanelOutput`); pass `AbortSignal` to `inspectSubagentActivity`.
+
+      - [MCP-CLI-TESTS] `tests/unit/cli-and-doctor.test.ts`, `tests/integration/mcp-server-surface.test.ts`:
+      cover split-chunk header framing, request ID validation/dedup, backpressure
+      + bounded EOF drain + signal escape, `verifyStateRootIfPresent` + base `models.json`
+      + legacy-store diagnostics, panel cursor/fleet/row_errors, and `AbortSignal`
+      forwarding.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Because concurrent Step 6 updates `src/pi-extension.ts`''s import of `readConfigTextIfPresent`,
+      do not fail `npm run typecheck` if Step 6 has not merged yet: replace the implementation
+      with `export { readTextIfPresent as readConfigTextIfPresent } from "../store/bounded-read.ts"`
+      tagged `[DEFER_TO_CONSOLIDATE]` if `src/pi-extension.ts` still imports it, or
+      delete it directly if already unreferenced.
+
+      - Keep zero `@earendil-works/pi-tui` references in `src/cli.ts`, `src/mcp-server.ts`,
+      `src/surfaces/{cli-commands,doctor,mcp-tools,tool-schemas}.ts`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/cli.ts", "src/mcp-server.ts", "src/surfaces/cli-commands.ts",
+      "src/surfaces/doctor.ts", "src/surfaces/mcp-tools.ts", "src/surfaces/tool-schemas.ts",
+      "tests/unit/cli-and-doctor.test.ts", "tests/integration/mcp-server-surface.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/cli-and-doctor.test.ts tests/integration/mcp-server-surface.test.ts`
+      exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Ensure all spawned MCP server processes are closed in `finally` blocks.'
+    verification: npm run typecheck && node --test tests/unit/cli-and-doctor.test.ts
+      tests/integration/mcp-server-surface.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/cli-and-doctor.test.ts
+      tests/integration/mcp-server-surface.test.ts`
+
+      - Results: <pass/fail counts and framing/doctor/panel assertions>
+
+      - `[DEFER_TO_CONSOLIDATE]`: <whether temporary readConfigTextIfPresent 1-line
+      alias remains for Wave 3 deletion>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/cli.ts
+    - src/mcp-server.ts
+    - src/surfaces/cli-commands.ts
+    - src/surfaces/doctor.ts
+    - src/surfaces/mcp-tools.ts
+    - src/surfaces/tool-schemas.ts
+    - tests/unit/cli-and-doctor.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
+    - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.activity_inspector_build_and_ci_gates
+    name: Close activity inspector invariants, inline activity-wire, single-source
+      SKILL.md build, and CI gates
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [ACT-INLINE] `src/activity/inspector.ts`, `src/core/activity-wire.ts`: inline
+      `ACTIVITY_WIRE_MAX_BYTES` and byte-length helpers into `src/activity/inspector.ts`,
+      delete `src/core/activity-wire.ts`, and update test imports (`tests/unit/activity-inspector.test.ts`,
+      `tests/unit/foundation-schema.test.ts`).
+
+      - [ACT-FIDELITY] `src/activity/inspector.ts`: use `isCanonicalSessionPathSyntax`;
+      preserve sub-millisecond ISO fractional precision in timestamp comparison and
+      cursor binding; accept optional `signal?: AbortSignal` and abort promptly at
+      scan/rehash chunk boundaries; avoid splitting UTF-16 surrogate pairs at `segment`
+      continuation boundaries; guarantee `detail()` fits `<= 8,192 B` even for long
+      `call_id`/`tool_name` records.
+
+      - [BUILD-SKILL] `scripts/build.mjs`, `src/ui/codex-mentions.ts`: embed `plugins/codex/skills/larva-subagent/SKILL.md`
+      into `CODEX_INITIALIZE_INSTRUCTIONS` at build time in `scripts/build.mjs` and
+      read `SKILL.md` once in source mode so `src/ui/codex-mentions.ts` maintains
+      zero duplicated copy.
+
+      - [CI-GATES] `.github/workflows/ci.yml`, `.github/workflows/publish.yml`: configure
+      headless Chromium (`LARVA_TEST_CHROME`) in `ci.yml` asserting `0` skipped tests
+      across suites, and replace `git diff --exit-code plugins/codex/` with `test
+      -z "$(git status --porcelain --untracked-files=all plugins/codex/)"` in both
+      `ci.yml` and `publish.yml`.
+
+      - [ACT-TESTS] `tests/unit/activity-inspector.test.ts`: cover sub-ms timestamp/cursor
+      ordering, `AbortSignal` cancellation at scan/rehash boundaries, UTF-16 surrogate-pair
+      continuation integrity, and `<= 8,192 B` `detail()` cap with oversized `call_id`/`tool_name`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Do not commit regenerated `dist/**` or `plugins/codex/dist/**` in Wave 2;
+      Wave 3 (`bundle_sync_and_real_seam_e2e`) owns final bundle generation.
+
+      - Keep `src/activity/**` free of `@earendil-works/pi-tui`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/activity/inspector.ts", "src/core/activity-wire.ts",
+      "src/ui/codex-mentions.ts", "scripts/build.mjs", ".github/workflows/ci.yml",
+      ".github/workflows/publish.yml", "tests/unit/activity-inspector.test.ts", "tests/unit/foundation-schema.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/activity-inspector.test.ts` exits
+      0 with 0 failures (also re-run `tests/unit/foundation-schema.test.ts` if its
+      `activity-wire` import was updated).
+
+
+      Recovery:
+
+      - Revert partial workflow or build-script changes if validation fails.'
+    verification: npm run typecheck && node --test tests/unit/activity-inspector.test.ts
+      tests/unit/foundation-schema.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/activity-inspector.test.ts
+      tests/unit/foundation-schema.test.ts`
+
+      - Deleted files: `src/core/activity-wire.ts`
+
+      - Results: <pass/fail counts and workflow/build check details>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/activity/inspector.ts
+    - src/core/activity-wire.ts
+    - src/ui/codex-mentions.ts
+    - plugins/codex/skills/larva-subagent/SKILL.md
+    - scripts/build.mjs
+    - .github/workflows/ci.yml
+    - .github/workflows/publish.yml
+    - tests/unit/activity-inspector.test.ts
+    - tests/unit/foundation-schema.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
+    - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.ui_pi_tui_and_codex_workbench_fidelity
+    name: Close Pi TUI ANSI/console fidelity and Codex panel workbench state invariants
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [UI-PI-TUI] `src/ui/pi-tui-chrome.ts`, `src/ui/pi-message-views.ts`, `src/ui/pi-selector-tui.ts`,
+      `src/ui/pi-subagent-console-tui.ts`: fix CSI final-byte (`0x40..0x7E`)/OSC/DCS
+      stripping so DEC private modes (`\x1b[?25lCompiling`) never consume adjacent
+      text; render `Prompt` and `Output` slices literally without `JSON.parse` numeric/duplicate-key
+      mutation and avoid double serialize/parse on expanded receipts; fall back to
+      sanitized `result.content` in `pi-message-views.ts` when `isError` lacks `details.error`;
+      use `matchesKey` for `1–5` and `[/]`, allow `Esc`/`Ctrl+C` close during `action.kind
+      === "pending"`, wrap live tool preview lines, call 1-arg `createSessionLeaseStore(supervisor.home)`,
+      and keep all `startup_failures`, `inspection_complete`/`upstream_truncated`,
+      `>=6` candidate selection, and compact confirmation target/reason reachable.
+
+      - [UI-CODEX-PANEL] `src/ui/codex-panel-html.ts`, `src/ui/codex-widget-html.ts`:
+      separate exact `larva_subagent_status` widget refresh (preserving requested
+      `scope`/`limit` in inline and fullscreen) from standalone `panel-v4` fleet browsing
+      (`>25` live epochs via `include_fleet_epochs`, newest-first `Disk` paging via
+      `cursor`); delete unreachable `disk+live` and panel `terminal_outputs` branches;
+      decouple cached terminal output from live `cleanup_unconfirmed` polling on pinned
+      cards; retain `not_found` `cancelNotices` across post-cancel refresh; key `textRead`
+      by `(runKey, source)` with `source_version` binding; keep open `activity` recordings
+      independent of the 25-tool preview window with `>=6` candidate selection; preserve
+      `scrollLeft`, nested `<pre>` scroll positions, `"Copied."` feedback, and keyboard
+      focus across 1s background polls.
+
+      - [UI-TESTS] `tests/unit/codex-ui-and-plugin.test.ts`: cover ANSI DEC-private-mode
+      safety, literal slice rendering, console key/pending-close/wrapping, panel widget
+      vs fleet separation, pinned refresh, `textRead` keying, scroll/focus preservation,
+      and prune brittle CSS-property assertions.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep `@earendil-works/pi-tui` strictly inside Pi TUI modules; never import
+      it in `codex-panel-html.ts` or `codex-widget-html.ts`.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["src/ui/pi-tui-chrome.ts", "src/ui/pi-message-views.ts",
+      "src/ui/pi-selector-tui.ts", "src/ui/pi-subagent-console-tui.ts", "src/ui/codex-panel-html.ts",
+      "src/ui/codex-widget-html.ts", "tests/unit/codex-ui-and-plugin.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - `npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts`
+      exits 0 with 0 failures.
+
+
+      Recovery:
+
+      - Keep UI tests headless and hermetic; revert incomplete UI changes on failure.'
+    verification: npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts
+    evidence_template: '## Verification
+
+      - Commands: `npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts`
+
+      - Results: <pass/fail counts and key TUI/Codex panel behavioral assertions>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/ui/pi-tui-chrome.ts
+    - src/ui/pi-message-views.ts
+    - src/ui/pi-selector-tui.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/codex-panel-html.ts
+    - src/ui/codex-widget-html.ts
+    - tests/unit/codex-ui-and-plugin.test.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.store_capsule_lease_and_gc_identity
+    - larva_0_9_pre_cutover_closure.store_persona_apfs_artifacts_and_index
+    agent: frontend-engineer
+  - id: larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
+    name: Consolidate bundles, real browser-to-MCP seam E2E, USAGE docs, full Chrome
+      suite, and pi-nunc smoke
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      [REQUIRES_SKILL: contract-and-simplicity]
+
+
+      Deliver:
+
+      - [CONSOLIDATE-DEFER] `src/surfaces/doctor.ts`: if Wave 2 left a temporary `[DEFER_TO_CONSOLIDATE]`
+      `readConfigTextIfPresent` re-export alias in `src/surfaces/doctor.ts`, delete
+      it now that all callers use `bounded-read.ts:readTextIfPresent`.
+
+      - [E2E-SEAM] `tests/e2e/fixture.ts`, `tests/e2e/codex-mcp.test.ts`: derive version
+      assertions dynamically from root `package.json`; add a real packaged Chromium
+      browser-to-MCP journey exercising multi-page prompt slices across concurrent
+      `resume`, real `activity` continuations, and `Disk` session paging (real `Consumer(Producer(x))`
+      seam).
+
+      - [DOCS-SYNC] `docs/guides/USAGE.md`: synchronize operator/user usage documentation
+      with the finalized Larva 0.9.0 pre-cutover behavior and diagnostics.
+
+      - [BUILD-PACK-SMOKE] `dist/**`, `plugins/codex/dist/**`, `plugins/codex/.codex-plugin/plugin.json`:
+      run `npm run typecheck` and `npm run build` (regenerating `dist/*` and `plugins/codex/dist/*`);
+      verify exact 7-file `npm pack --dry-run`; verify zero `@earendil-works/pi-tui`
+      references in any `.mjs` bundle; verify `test -z "$(git status --porcelain --untracked-files=all
+      plugins/codex/)"` after committing/staging tracked Codex artifacts; run full
+      `npm test` with `LARVA_TEST_CHROME` (`0` failures, `0` skipped tests); and run
+      real `pi-larva` x `pi-nunc@0.3.5` dual-load-order E2E smoke.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Verify no untracked or stale files remain under `plugins/codex/dist/` after
+      `npm run build`.
+
+      - Locate headless Chromium/Chrome binary for `LARVA_TEST_CHROME` in the host
+      environment and ensure headless execution without OS dialogs.
+
+
+      Boundary:
+
+      - scope.allowed_paths: ["dist/**", "plugins/codex/dist/**", "plugins/codex/.codex-plugin/plugin.json",
+      "tests/e2e/codex-mcp.test.ts", "tests/e2e/fixture.ts", "docs/guides/USAGE.md",
+      "src/surfaces/doctor.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Never modify host `~/.larva` or `~/.pi/agent/settings.json`; use hermetic
+      temp directories for E2E and `pi-nunc` smoke.
+
+
+      Admit:
+
+      - `npm run typecheck`, `npm run build`, 7-file `npm pack --dry-run`, zero `@earendil-works/pi-tui`
+      in `.mjs` bundles, clean `plugins/codex/` git status check, full `LARVA_TEST_CHROME=...
+      npm test` (0 failures, 0 skipped), and dual-load-order `pi-larva` x `pi-nunc@0.3.5`
+      E2E smoke all PASS.
+
+
+      Recovery:
+
+      - Clean temp directories and child processes in `finally`; report concrete upstream
+      seam defect if a Wave 2 contract fails integration.'
+    verification: npm run typecheck && npm run build && npm pack --dry-run && LARVA_TEST_CHROME="${LARVA_TEST_CHROME:-$(command
+      -v chromium || command -v google-chrome || echo '/Applications/Google Chrome.app/Contents/MacOS/Google
+      Chrome')}" npm test
+    evidence_template: '## Verification
+
+      - Build & Pack: `npm run typecheck && npm run build`, `npm pack --dry-run` (exact
+      7 files), `.mjs` pi-tui grep (0 matches), `plugins/codex/` status check
+
+      - Full Chrome Suite: `LARVA_TEST_CHROME=... npm test` (<pass> passed, 0 failed,
+      0 skipped)
+
+      - `pi-nunc@0.3.5` Dual-Load-Order Smoke: <commands and observed results>
+
+      - `[DEFER_TO_CONSOLIDATE]` cleanup: <confirmed deleted or already clean>
+
+      - Gaps/Notes: <none or concrete gap>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - docs/guides/USAGE.md
+    - tests/e2e/codex-mcp.test.ts
+    - tests/e2e/fixture.ts
+    - plugins/codex/.codex-plugin/plugin.json
+    - src/surfaces/doctor.ts
+    depends_on:
+    - larva_0_9_pre_cutover_closure.pi_extension_projection_session_and_reload
+    - larva_0_9_pre_cutover_closure.runtime_supervisor_rpc_and_preload_closure
+    - larva_0_9_pre_cutover_closure.mcp_server_cli_doctor_and_schemas
+    - larva_0_9_pre_cutover_closure.activity_inspector_build_and_ci_gates
+    - larva_0_9_pre_cutover_closure.ui_pi_tui_and_codex_workbench_fidelity
+    agent: software-engineer
+  - id: larva_0_9_pre_cutover_closure.black_box_blind_verification
+    name: Run source-isolated black-box adversarial verification against built bundles
+    status: pending
+    description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
+      Deliver:\n- [BLIND-PROBE] Source-isolated black-box verification (Mode A, strictly\
+      \ ZERO reads of `src/**`): inspect ONLY `design/larva-0.9-architecture.md`,\
+      \ `docs/reference/*.md`, `contracts/persona_spec.schema.json`, and built `dist/`\
+      \ + `plugins/codex/dist/` bundles.\n- [BLIND-MATRIX] Execute adversarial black-box\
+      \ probes in disposable temp `LARVA_HOME` directories covering:\n  1. `pi-larva`\
+      \ x `pi-nunc@0.3.5` interop (both load orders, payload-integrity fixed-point,\
+      \ cache-warming veto).\n  2. PID-reuse descendant/lock/capsule GC safety and\
+      \ `LARVA_PI_CAPSULE_TOKEN` isolation.\n  3. Credential redaction order (`*_AUTH_TOKEN`,\
+      \ `*_BEARER_TOKEN*`, unclipped `toolCallId`, oversized outputs).\n  4. MCP stdio\
+      \ split-chunk framing, duplicate/invalid request IDs, stdout backpressure/EOF\
+      \ drain, and 25-run 8 MiB wait budget + `timed_out: true` during pending enrichment.\n\
+      \  5. `larva_subagent_activity` UTF-16 surrogate-pair continuation boundaries,\
+      \ sub-ms cursors, `detail()` <= 8,192 B cap, and `AbortSignal` cancellation.\n\
+      \  6. `0.8.12` upgrade session replay (`larva-tool-declarations`, legacy `SessionContext`\
+      \ errors, legacy store diagnostic).\n  7. Pi TUI ANSI DEC-private-mode safety,\
+      \ literal slice rendering, and Codex panel widget vs fleet/Disk paging behaviors.\n\
+      \nImplementation Notes (Non-Binding):\n- Report concrete pass/fail receipts,\
+      \ minimal repro inputs, and observed outputs without reading `src/**` or modifying\
+      \ any repository files.\n\nBoundary:\n- scope.allowed_paths: []\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"src/**\", \"tests/**\", \"dist/**\", \"plugins/**\", \"\
+      package.json\", \"tsconfig.json\"]\n- Read-only repo policy (`no_repo_change`);\
+      \ disposable temp directories only, never touch `~/.larva` or `~/.pi/agent/settings.json`.\n\
+      \nAdmit:\n- Every probe in the 7-domain adversarial matrix executes against\
+      \ built `dist/` / `plugins/codex/dist/` artifacts with zero `src/**` reads and\
+      \ zero unwaived failures.\n\nRecovery:\n- Tear down all temporary child processes\
+      \ and temp dirs; on any black-box defect, return exact repro and observed vs\
+      \ spec discrepancy for remediation."
+    verification: Execute source-isolated black-box probe suite against built dist/
+      and plugins/codex/dist/ in disposable temp LARVA_HOME directories with zero
+      reads of src/**
+    evidence_template: "## Black-Box Verification Report\n- Inspected artifacts (confirming\
+      \ zero `src/**` reads): <list>\n- Probe Matrix (1..7):\n  1. pi-nunc interop:\
+      \ <PASS/FAIL + observed evidence>\n  2. PID-reuse / capsule / lock safety: <PASS/FAIL\
+      \ + observed evidence>\n  3. Credential redaction order: <PASS/FAIL + observed\
+      \ evidence>\n  4. MCP framing / drain / wait budget: <PASS/FAIL + observed evidence>\n\
+      \  5. Activity surrogate / cursor / detail cap / cancel: <PASS/FAIL + observed\
+      \ evidence>\n  6. 0.8.12 upgrade replay & diagnostics: <PASS/FAIL + observed\
+      \ evidence>\n  7. Pi TUI & Codex UI behaviors: <PASS/FAIL + observed evidence>\n\
+      - Defects / Gaps: <none or concrete repros>"
+    refs:
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    - docs/reference/ARCHITECTURE.md
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    depends_on:
+    - larva_0_9_pre_cutover_closure.bundle_sync_and_real_seam_e2e
+    agent: blind-tester
+  - id: larva_0_9_pre_cutover_closure.phase_full_acceptance_gate
+    name: Terminal FULL acceptance gate over 02715f9b..HEAD with Chrome, pack, and
+      live cloud smoke
+    status: pending
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - [GATE-REPORT] Emit an independent terminal `FULL` acceptance review (`gate.report.v2`)\
+      \ over the entire phase diff `02715f9b..HEAD` against `design/larva-0.9-architecture.md`,\
+      \ `contracts/persona_spec.schema.json`, and `docs/reference/INTERFACES.md`.\n\
+      - [GATE-CHECKS] Independently verify:\n  1. Complete diff `02715f9b..HEAD`:\
+      \ all 10 Wave 1-2 closure tracks and Wave 3 consolidation obligations satisfied,\
+      \ zero `src/core/**` I/O, zero runtime npm deps, zero `@earendil-works/pi-tui`\
+      \ in non-TUI layers or `.mjs` bundles, and zero unresolved `[DEFER_TO_CONSOLIDATE]`\
+      \ bridges.\n  2. Clean build & packaging: `npm run typecheck`, `npm run build`,\
+      \ exact 7-file `npm pack --dry-run`, and `test -z \"$(git status --porcelain\
+      \ --untracked-files=all plugins/codex/)\"`.\n  3. Full test matrix: `LARVA_TEST_CHROME=...\
+      \ npm test` passes with `0` failures and `0` skipped tests, plus black-box verification\
+      \ report from `black_box_blind_verification` is PASS with zero open defects.\n\
+      \  4. Live cloud-provider + interop smoke: live `openai/gpt-6.2-sol` + `google-vertex/gemini-3.1-pro-preview`\
+      \ + `pi-nunc@0.3.5` smoke verification PASS in isolated temp `LARVA_HOME`.\n\
+      \nImplementation Notes (Non-Binding):\n- Inspect diff and receipts directly;\
+      \ do not modify repository files.\n\nBoundary:\n- scope.allowed_paths: []\n\
+      - scope.blocked_paths: [\"plan.yaml\", \"src/**\", \"tests/**\", \"dist/**\"\
+      , \"plugins/**\", \"package.json\", \"tsconfig.json\"]\n- Read-only terminal\
+      \ gate (`no_repo_change`); disposable temp `LARVA_HOME` for live smoke only.\n\
+      \nAdmit:\n- `gate.report.v2` verdict is `PASS` with complete command receipts,\
+      \ observed outputs, and zero blocking findings.\n\nRecovery:\n- Emit `gate.report.v2`\
+      \ `FAIL` with exact file:symbol findings and minimal repros if any acceptance\
+      \ criterion fails."
+    verification: Verify git diff 02715f9b..HEAD, npm run typecheck, npm run build,
+      7-file npm pack --dry-run, clean plugins/codex/ status, LARVA_TEST_CHROME npm
+      test (0 skipped), black_box_blind_verification PASS, and live openai/gpt-6.2-sol
+      + google-vertex/gemini-3.1-pro-preview + pi-nunc@0.3.5 smoke
+    evidence_template: '## Gate Report (gate.report.v2)
+
+      - Verdict: PASS | FAIL
+
+      - Diff range audited: 02715f9b..HEAD
+
+      - Build / Pack / plugins/codex drift check: <command + output>
+
+      - Full Chrome npm test: <passed/failed/skipped>
+
+      - Black-box verification disposition: <reference>
+
+      - Live cloud (`openai/gpt-6.2-sol`, `google-vertex/gemini-3.1-pro-preview`)
+      + `pi-nunc@0.3.5` smoke: <commands + observed results>
+
+      - Blocking findings: <none or itemized list>'
+    refs:
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    - docs/reference/INTERFACES.md
+    - docs/guides/USAGE.md
+    depends_on:
+    - larva_0_9_pre_cutover_closure.black_box_blind_verification
+    agent: gate-reviewer
