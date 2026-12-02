@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,6 @@ import { build } from "esbuild";
 import { LarvaError } from "../../src/core/errors.ts";
 import { discoverPiInstallation } from "../../src/runtime/pi-binary.ts";
 import { childSettlementBarrier, PARENT_UPLINK_STATUS_KEY } from "../../src/runtime/settlement-barrier.ts";
-import { createCapsule } from "../../src/store/capsule.ts";
 
 const preload = fileURLToPath(new URL("../../src/child-rpc-preload.ts", import.meta.url));
 const npmBin = fileURLToPath(new URL("../../node_modules/.bin", import.meta.url));
@@ -29,10 +28,7 @@ function fixture(root: string, capsule = join(root, "larva", "state", "capsules"
   const home = join(root, "larva");
   const agent = join(capsule, "agent");
   mkdirSync(agent, { recursive: true });
-  const owner = join(capsule, "owner.json");
-  if (!existsSync(owner)) writeFileSync(owner, JSON.stringify({ owner_pid: process.pid, state: "spawning", spawn_token: "ab".repeat(16) }));
   const env = {
-    LARVA_PI_CAPSULE_TOKEN: JSON.parse(readFileSync(owner, "utf8")).spawn_token,
     HOME: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: root, XDG_CACHE_HOME: root,
     PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", LARVA_HOME: home, LARVA_PI_CAPSULE_ROOT: capsule, LARVA_PI_LAUNCHED: "1",
   };
@@ -81,12 +77,7 @@ test("standalone preload caps complete and fragmented UTF-8 frames, signaling lo
       { ...protocolError, error: { ...protocolError.error, message: "Child RPC frame is not a UTF-8 JSON object." } },
       protocolError, { type: "last" },
     ]);
-    const file = join(capsule, "child_self.json");
-    const identity = JSON.parse(readFileSync(file, "utf8"));
-    assert.equal(identity.pid, child.pid);
-    assert.match(identity.start_token, /^(darwin|linux):/);
-    assert.equal(statSync(file).mode & 0o777, 0o600);
-    assert.deepEqual(readdirSync(capsule).sort(), ["agent", "child_self.json", "owner.json"]);
+    assert.deepEqual(readdirSync(capsule), ["agent"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -134,63 +125,53 @@ test("orphan guard exits after stdin EOF even if active work keeps the child ali
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("standalone preload publishes its PID and advertises get_state capability in a store-created capsule", async () => {
+test("preload leaves non-RPC invocations untouched and does not write child_self.json", () => {
   const root = temporaryRoot();
   try {
-    const { root: capsule } = await createCapsule({
-      home: join(root, "larva"), pi_agent_dir: join(root, "pi"), extension_sources: [],
-    });
-    const { run, env, args } = fixture(root, capsule);
-    const response = { type: "response", command: "get_state", id: "state", success: true, data: {} };
-    const entry = join(root, "entry.mjs");
-    writeFileSync(entry, `process.stdout.write(${JSON.stringify(JSON.stringify(response) + "\n")});`);
-    const wrapper = `import { spawnSync } from 'node:child_process';
-      const { pid, status, stdout, stderr } = spawnSync(process.execPath, ${JSON.stringify(["--import", preload, entry, ...args])},
-        { encoding: 'utf8', timeout: 5000 });
-      process.stdout.write(JSON.stringify({ pid, status, stdout, stderr }));`;
-    const wrong = JSON.parse(run(wrapper, { ...env, LARVA_PI_CAPSULE_TOKEN: "00".repeat(16) }, []).stdout);
-    assert.equal(wrong.status, 1);
-    assert.equal(wrong.stdout, "");
-    assert.equal(existsSync(join(capsule, "child_self.json")), false);
-    const child = JSON.parse(run(wrapper, env, []).stdout);
-    assert.equal(child.status, 0, child.stderr);
-    const identity = JSON.parse(readFileSync(join(capsule, "child_self.json"), "utf8"));
-    assert.equal(identity.pid, child.pid);
-    assert.match(identity.start_token, /^(darwin|linux):/);
-    assert.deepEqual(JSON.parse(child.stdout), { ...response, data: { larvaChildRpcFrame: cap } });
+    const { run, capsule, env, args } = fixture(root);
+    const nonRpc = run("process.stdout.write('ordinary output');", env, []);
+    assert.equal(nonRpc.status, 0, nonRpc.stderr);
+    assert.equal(nonRpc.stdout, "ordinary output");
+    const unlaunched = run("process.stdout.write('plain rpc');", { ...env, LARVA_PI_LAUNCHED: undefined }, args);
+    assert.equal(unlaunched.status, 0, unlaunched.stderr);
+    assert.equal(unlaunched.stdout, "plain rpc");
+    assert.deepEqual(readdirSync(capsule), ["agent"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("capsule PID publication rejects escaped, occupied, and foreign roots; non-RPC tools are untouched", () => {
+test("preload projects oversized event frames and chunks oversized get_last_assistant_text", () => {
   const root = temporaryRoot();
   try {
-    const { run, home, capsule, env } = fixture(root);
-    const outside = join(root, "outside");
-    mkdirSync(outside);
-    const outsideCapsule = join(outside, `child-${process.pid}-0000000000000000`);
-    mkdirSync(outsideCapsule);
-    const escaped = join(home, "state", "capsules", `child-${process.pid}-0000000000000001`);
-    symlinkSync(outsideCapsule, escaped);
-    const target = join(outside, "protected.json");
-    writeFileSync(target, "untouched");
-    symlinkSync(target, join(capsule, "child_self.json"));
-    const foreign = join(home, "state", "capsules", `child-${process.pid + 1}-0000000000000000`);
-    mkdirSync(foreign);
-    for (const invalid of [outsideCapsule, escaped, capsule, foreign]) {
-      const child = run("process.stdout.write('not reached');", { ...env, LARVA_PI_CAPSULE_ROOT: invalid });
-      assert.equal(child.status, 1, child.stderr);
-      assert.match(child.stderr, /could not record child_self\.json/);
-      assert.equal(child.stdout, "");
-    }
-    assert.equal(readFileSync(target, "utf8"), "untouched");
-    assert.deepEqual(readdirSync(outsideCapsule), []);
-    assert.deepEqual(readdirSync(foreign), []);
-    assert.deepEqual(readdirSync(capsule).sort(), ["agent", "child_self.json", "owner.json"]);
-    const inherited = run("process.stdout.write('ordinary output');", { ...env, LARVA_PI_CAPSULE_ROOT: outsideCapsule }, []);
-    assert.equal(inherited.status, 0, inherited.stderr);
-    assert.equal(inherited.stdout, "ordinary output");
+    const { run } = fixture(root);
+    const huge = "x".repeat(limit + 1024);
+    const child = run(`
+      const send = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+      const huge = ${JSON.stringify(huge)};
+      send({
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        isError: false,
+        durationMs: 12,
+        args: { token: 'secret-token', command: 'echo ok' },
+        result: { content: [{ type: 'text', text: huge }] },
+      });
+      send({ type: 'response', command: 'prompt', id: 'p1', success: true, data: { disposition: 'started' } });
+      send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'ready' }] } });
+      send({ type: 'response', command: 'get_last_assistant_text', id: 'g1', success: true, data: { text: huge } });
+    `);
+    assert.equal(child.status, 0, child.stderr);
+    const frames = child.stdout.trimEnd().split("\n").map(line => JSON.parse(line));
+    const toolEnd = frames.find(f => f.type === "tool_execution_end");
+    assert.deepEqual(toolEnd.args, { token: "[REDACTED]", command: "echo ok" });
+    assert.equal(toolEnd.result.content[0].text.length, 1000);
+    const chunks = frames.filter(f => f.type === "larva_assistant_text_chunk");
+    assert.ok(chunks.length > 1);
+    assert.equal(chunks.map(c => c.text).join(""), huge);
+    const reply = frames.find(f => f.type === "response" && f.id === "g1");
+    assert.deepEqual(reply.data, { chunked: true });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -342,7 +323,7 @@ test("the real Pi RPC writer advertises preload capability with a private agent 
     assert.deepEqual(state.data.larvaChildRpcFrame, cap);
     const order = frames.filter(f => f.method === "setStatus" || f.type === "larva_child_uplink").map(f => f.statusKey ?? f.message);
     assert.deepEqual(order, ["before", "from Pi", "after"]);
-    assert.ok(existsSync(join(capsule, "child_self.json")));
+    assert.deepEqual(readdirSync(capsule), ["agent"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

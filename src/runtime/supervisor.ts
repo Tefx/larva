@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
-import { constants, type BigIntStats } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -18,8 +18,8 @@ import type { LarvaConfig, McpSubagentSendToolInput, McpSubagentSendToolOutput, 
   SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceResult, ToolSnapshot } from "../core/types.ts";
 import { readArtifactSlice, readRunTextSlice, writeOutputSnapshot } from "../store/artifacts.ts";
 import * as capsule from "../store/capsule.ts";
-import { readBoundedRegularText as readRegularText } from "../store/bounded-read.ts";
-import { entryExists, loadDiskModelMap, readBoundedRegularText } from "../store/model-map.ts";
+import { entryExists, readBoundedRegularText, readTextIfPresent } from "../store/bounded-read.ts";
+import { loadDiskModelMap } from "../store/model-map.ts";
 import { PersonaStore } from "../store/persona-store.ts";
 import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } from "../store/process-identity.ts";
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
@@ -27,7 +27,7 @@ import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, type ChildRpcClient } from "./child-rpc-client.ts";
 import { completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
-import { abnormalSettlement, childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
+import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
 
 type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   | { surface: "pi"; cwd: string; activePersona: Pick<PersonaSpec, "can_spawn"> | null; sessionKey: string }
@@ -40,11 +40,6 @@ export type NativeBinding = {
   childSession?: { bridge: FrameBridge; branch(): readonly unknown[]; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
   steer(message: { customType: "larva-subagent-alert" | "larva-subagent-result" | "larva-subagent-uplink"; details: Record<string, unknown> }): void | Promise<void>;
-};
-export type LegacySupervisor = Pick<SubagentSupervisor, "beginReload" | "rebind" | "subscribe" | "captureFleet" |
-  "shutdown" | "status" | "cancel" | "wait" | "pinned" | "readRunTextSlice" | "commitProfile"> & {
-  liveCounts(): { running: number; cancelling: number; awaiting_input?: number };
-  hasPendingPublications?(): boolean;
 };
 type Options = {
   home?: string; env?: NodeJS.ProcessEnv; piAgentDir?: string; extension?: string; preload?: string;
@@ -133,11 +128,9 @@ async function diskPrompt(home: string, query: RunTextSliceQuery) {
   const path = await resolveCanonicalSessionPath(home, query.task_id);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    const version = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
-      createHash("sha256").update(`${path}\0${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`).digest("hex");
     const before = await file.stat({ bigint: true });
     if (!before.isFile() || before.size === 0n) return;
-    const source_version = version(before);
+    const source_version = `${before.mtimeNs}:${before.size}`;
     if ((query.source_version !== undefined || (query.offset ?? 0) > 0) && query.source_version !== source_version) return;
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const buffer = Buffer.alloc(64 * 1024), line = Buffer.alloc(Math.min(8 * 1024 * 1024, Number(before.size)));
@@ -150,13 +143,11 @@ async function diskPrompt(home: string, query: RunTextSliceQuery) {
         && typeof entry.cwd === "string" && isAbsolute(entry.cwd) && !entry.cwd.includes("\0");
       if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message) || entry.message.role !== "user") return true;
       const { content } = entry.message;
-      const text = typeof content === "string" ? content : Array.isArray(content) ? content.flatMap(part => isRecord(part) && part.type === "text"
+      prompt = typeof content === "string" ? content : Array.isArray(content) ? content.flatMap(part => isRecord(part) && part.type === "text"
         && typeof part.text === "string" ? [part.text] : []).join("") : undefined;
-      if (prompt !== undefined) return text?.startsWith(directivePrefix) === true; // Other user prompts imply ambiguous epochs.
-      prompt = text;
       return prompt !== undefined;
     };
-    for (let remaining = before.size; remaining > 0n;) {
+    for (let remaining = before.size; remaining > 0n && prompt === undefined;) {
       const { bytesRead } = await file.read(buffer, 0, remaining < buffer.length ? Number(remaining) : buffer.length, null);
       if (!bytesRead) return;
       remaining -= BigInt(bytesRead);
@@ -167,11 +158,11 @@ async function diskPrompt(home: string, query: RunTextSliceQuery) {
         used += chunk.copy(line, used, start, end);
         if (lf < 0) break;
         if (!consume()) return;
+        if (prompt !== undefined) break;
         start = lf + 1;
       }
     }
     if ((used && !consume()) || prompt === undefined) return;
-    if (await resolveCanonicalSessionPath(home, path) !== path || version(await lstat(path, { bigint: true })) !== source_version) return;
     const page = readRunTextSlice(prompt, query);
     return page.state === "ok" ? { ...page, source_version } : undefined;
   } finally { await file.close(); }
@@ -276,20 +267,6 @@ function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
   }
 }
 
-async function retainedPrompt(source: LegacySupervisor, { task_id, run_epoch }: RunSnapshot) {
-  let offset = 0, source_version: string | undefined;
-  const parts: string[] = [];
-  for (;;) {
-    const page = await source.readRunTextSlice({ task_id, run_epoch, source: "prompt", offset, source_version });
-    if (page.state !== "ok") return undefined;
-    if (offset && source_version !== page.source_version) return undefined;
-    source_version = page.source_version;
-    parts.push(page.text);
-    if (page.continuation_offset === undefined) return parts.join("");
-    offset = page.continuation_offset;
-  }
-}
-
 // Transfer the fleet itself, never a chain of supervisor delegates. Old drivers
 // retain their owners only while their asynchronous work or cleanup is live.
 const reloadFleet = Symbol.for("pi-larva.reload-fleet.v1");
@@ -309,10 +286,8 @@ class Fleet {
   profile: string;
   // Undefined defers to disk or the inherited profile; null pins literal routing.
   map?: ModelMapDoc | null;
-  publications = new Set<string>();
   generation = 0;
   telemetryTimer?: NodeJS.Timeout;
-  legacy?: { source: LegacySupervisor; unsubscribe?: () => void; pending: Set<string> };
   barrier = childSettlementBarrier();
   constructor(profile: string) { this.profile = profile; }
 }
@@ -327,7 +302,6 @@ export class SubagentSupervisor {
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
-    fleet.publications ??= new Set();
     this.#fleet = fleet;
   }
   readonly #opts: Options;
@@ -345,124 +319,15 @@ export class SubagentSupervisor {
     this.#fleet = new Fleet(this.#env.LARVA_PI_MODEL_MAP_PROFILE ?? "default");
   }
 
-  drainReloadSource(source: LegacySupervisor) { this.#fleet.legacy = { source, pending: new Set() }; }
-
-  hasPendingPublications(): boolean {
-    const { publications, legacy } = this.#fleet;
-    return publications.size > 0 || !!(legacy?.source.hasPendingPublications?.() || legacy?.pending?.size);
-  }
-
   beginReload() {
     const fleet = this.#fleet;
     fleet.reloading = true; fleet.binding = undefined;
     this.barrier.unbind();
-    fleet.legacy?.unsubscribe?.();
-    fleet.legacy?.source.beginReload();
   }
 
-  #bindLegacy(legacy: NonNullable<Fleet["legacy"]>, binding: NativeBinding) {
-    const fleet = this.#fleet, { source } = legacy;
-    legacy.pending ??= new Set(); // A transferred fleet can predate publication tracking.
-    // The legacy driver notifies observers before its publication continuation
-    // enqueues the terminal callback. Let that continuation finish first.
-    let check: NodeJS.Immediate | undefined;
-    let delivering = 0;
-    const current = () => fleet.legacy === legacy && fleet.binding === binding;
-    const busy = () => delivering > 0 || source.captureFleet().length > 0
-      || (source.hasPendingPublications?.() ?? legacy.pending.size > 0);
-    const schedule = () => {
-      if (!current() || check || busy()) return;
-      check = setImmediate(async () => {
-        check = undefined;
-        if (!current()) return;
-        const { runs, startup_failures } = await source.status({ scope: "recent", limit: 25 });
-        if (!current() || busy() || runs.some(run => run.output_state === "pending")) return;
-        // Keep bounded terminal history, not a chain of legacy supervisors.
-        const prompts = new Map<string, string | undefined>();
-        for (const run of runs) {
-          prompts.set(run.run_epoch, await retainedPrompt(source, run));
-          if (!current()) return; // The next binding now owns the drain.
-        }
-        if (busy()) return;
-        const retained = new RunOutbox();
-        const runsByAge = [...runs.reverse(), ...fleet.outbox.recent().reverse()]
-          .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
-        for (const run of runsByAge) retained.retain(run, prompts.get(run.run_epoch) ?? fleet.outbox.prompt(run.run_epoch));
-        fleet.outbox = retained;
-        fleet.failures = [...startup_failures, ...fleet.failures].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 25);
-        legacy.unsubscribe?.();
-        fleet.legacy = undefined;
-        source.beginReload();
-        await source.shutdown();
-        this.#notify();
-      });
-    };
-    const observeLegacy = () => {
-      if (!source.hasPendingPublications) {
-        // An opaque 08141db6 driver exposes no publication counter. Remember
-        // pending epochs before they leave its replay ring. A callback or a
-        // positively observed publication discharges that obligation.
-        void source.status({ scope: "recent", limit: 25 }).then(({ runs }) => {
-          if (!current()) return;
-          for (const run of runs) {
-            if (!isTerminal(run.status)) continue;
-            if (run.output_state === "pending") legacy.pending.add(run.run_epoch);
-            else if (run.output_state !== "evicted") legacy.pending.delete(run.run_epoch);
-          }
-          schedule();
-        }, () => {});
-      } else schedule();
-    };
-    const off = source.subscribe(() => { observeLegacy(); this.#notify(); });
-    legacy.unsubscribe = () => { off(); clearImmediate(check); };
-    const session = binding.childSession;
-    const previous: NativeBinding = { ...binding, steer: async message => {
-      delivering++;
-      const id = message.customType === "larva-subagent-result" && message.details.callback_id;
-      if (session && typeof id === "string") this.barrier.register("larva-subagent-result", id);
-      try {
-        await binding.steer(message);
-        if (session && typeof id === "string") this.barrier.delivery(id, "delivered");
-      } catch (error) {
-        if (session && typeof id === "string") this.barrier.delivery(id, "failed");
-        throw error;
-      } finally {
-        if (typeof id === "string") legacy.pending.delete(id);
-        delivering--; schedule();
-      }
-    } };
-    if (!session) source.rebind(previous);
-    else {
-      // New uplinks must reach the candidate before the legacy settlement
-      // filter. A parked legacy settlement can still be released by its driver.
-      type Transform = Parameters<FrameBridge["configure"]>[0];
-      let older: Transform = frame => [frame];
-      source.rebind({ ...previous, childSession: { ...session, bridge: {
-        configure: transform => { older = transform; }, emit: frames => session.bridge.emit(frames),
-      } } });
-      this.barrier.bind({
-        configure: transform => {
-          session.bridge.configure(frame => {
-            const frames = transform(frame).flatMap(record => {
-              if (!(abnormalSettlement in record)) return older(record);
-              // The old filter only recognizes aborts as abnormal. Clear its
-              // parked state without misreporting an assistant error as abort.
-              older({ ...record, aborted: true });
-              return [record];
-            });
-            if (!fleet.legacy && frames.some(record => record.type === "agent_settled")) older = next => [next];
-            return frames;
-          });
-        },
-        emit: frames => session.bridge.emit(frames.flatMap(older)),
-      }, () => session.branch(), () => session.activePersona(), session);
-    }
-    observeLegacy();
-  }
   rebind(binding: NativeBinding) {
     const fleet = this.#fleet;
     if (fleet.sessionKey !== undefined && fleet.sessionKey !== binding.sessionKey) {
-      fleet.legacy?.pending?.clear(); // Old-session callbacks are no longer deliverable.
       fleet.profile = "default"; fleet.map = undefined; ++fleet.generation; ++fleet.sessionEpoch;
       this.barrier.retire();
       for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
@@ -473,8 +338,7 @@ export class SubagentSupervisor {
     fleet.sessionKey = binding.sessionKey;
     fleet.binding = binding; fleet.reloading = false;
     const session = binding.childSession;
-    if (fleet.legacy) this.#bindLegacy(fleet.legacy, binding);
-    else if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
+    if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
     this.#deliver();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
@@ -521,7 +385,7 @@ export class SubagentSupervisor {
     if (generation === 0 && parent && capsule.capsuleParentPid(home, parent)) {
       const path = join(parent, launchProfileFile);
       try {
-        const saved: unknown = JSON.parse(await readRegularText(path, { maxBytes: launchProfileBytes, flags: constants.O_NOFOLLOW }));
+        const saved: unknown = JSON.parse(await readBoundedRegularText(path, { maxBytes: launchProfileBytes, flags: constants.O_NOFOLLOW }));
         if (!isRecord(saved) || (saved.profile !== "default" && !isValidProfileName(saved.profile))) throw new Error();
         return { profile: saved.profile, map: saved.map === undefined ? undefined : parseModelMapDoc(saved.map) };
       } catch (error) {
@@ -574,7 +438,7 @@ export class SubagentSupervisor {
       const home = await canonicalPath(this.home);
       const root = getLarvaHomePaths(home).sessions;
       const chain = await lineage(this.#env, root, ctx.selfTaskId ?? this.#env.LARVA_PI_TASK_ID);
-      const config = await loadLarvaConfig(this.home, async p => await entryExists(p) ? readBoundedRegularText(p) : undefined);
+      const config = await loadLarvaConfig(this.home, readTextIfPresent);
       if (config.subagent.max_depth !== undefined && chain.depth + 1 > config.subagent.max_depth) throw new LarvaError("LARVA_SPAWN_NOT_ALLOWED", "Configured maximum depth exceeded.");
       const descendant = this.#env.LARVA_PI_LAUNCHED === "1" || chain.depth > 0;
       if (ctx.surface === "pi" && !descendant && !ctx.activePersona) throw new LarvaError("LARVA_NO_ACTIVE_PERSONA", "No active persona.");
@@ -586,11 +450,10 @@ export class SubagentSupervisor {
       const spec = await this.#personas.get(input.persona_id);
       checkAdmission();
       const id = taskId ?? join(root, `${randomUUID()}.jsonl`);
-      const legacyRuns = fleet.legacy?.source.captureFleet() ?? [];
-      if (chain.ancestors.includes(id) || fleet.active.has(id) || legacyRuns.some(run => run.task_id === id)) {
+      if (chain.ancestors.includes(id) || fleet.active.has(id)) {
         throw new LarvaError("LARVA_SESSION_BUSY", "Session is already owned.");
       }
-      if (fleet.closing || fleet.active.size + legacyRuns.length >= (config.subagent.max_active_runs ?? Infinity)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Supervisor cannot admit another child.");
+      if (fleet.closing || fleet.active.size >= (config.subagent.max_active_runs ?? Infinity)) throw new LarvaError("LARVA_CHILD_START_FAILED", "Supervisor cannot admit another child.");
       const started_at = now();
       const run: Run = { s: { task_id: id, run_epoch: epoch, cwd, started_at, updated_at: started_at, persona_id: spec.id,
         phase: "starting", status: "running", output_state: "pending", thinking: spec.thinking,
@@ -668,13 +531,6 @@ export class SubagentSupervisor {
     const run = this.#fleet.active.get(task_id);
     if (!run) {
       const known = this.#fleet.outbox.lookup(task_id);
-      if (!known && this.#fleet.legacy) {
-        const s = (await this.status({ task_id })).runs[0];
-        if (s && !isTerminal(s.status)) {
-          throw new LarvaError("LARVA_TOOL_DENIED", "Legacy pre-reload runs do not support larva_subagent_send.");
-        }
-        throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
-      }
       if (!await this.#admitExactHandle(task_id) && !known) throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Unknown child session.");
       throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     }
@@ -794,7 +650,7 @@ export class SubagentSupervisor {
         extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
         preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)), extensionSources: box.extension_sources,
         env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile }, home, basePiAgentDir,
-        capsule: box.root, capsuleToken: box.spawn_token, agentDir: box.agent_dir, cwd: s.cwd,
+        capsule: box.root, agentDir: box.agent_dir, cwd: s.cwd,
         taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking }, progress, telemetry);
       if (rpc.pid === undefined) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
       const child = await captureProcessIdentity(rpc.pid);
@@ -898,28 +754,25 @@ export class SubagentSupervisor {
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
     run.s.pending_input = null;
-    this.#fleet.publications.add(run.s.run_epoch);
     this.#fleet.outbox.retain(run.s, run.prompt); this.#notify();
   }
   async #publish(run: Run, text: string | undefined) {
     const fleet = this.#fleet, epoch = run.s.run_epoch;
+    let output: OutputSnapshot;
     try {
-      let output: OutputSnapshot;
-      try {
-        if (text === undefined) throw new Error();
-        output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text);
-      } catch { output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } }; }
-      fleet.outbox.publish(run.s, output); this.#notify();
-      if (run.parent !== undefined) {
-        await run.cleaned.promise;
-        if (fleet.closing || run.parent === undefined || run.sessionEpoch !== fleet.sessionEpoch) {
-          this.barrier.delivery(epoch, "stale"); return;
-        }
-        fleet.callbacks.set(epoch, { key: run.parent, message: { customType: "larva-subagent-result",
-          details: terminalOutput(run.s, output) } });
-        this.#deliver();
+      if (text === undefined) throw new Error();
+      output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text);
+    } catch { output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } }; }
+    fleet.outbox.publish(run.s, output); this.#notify();
+    if (run.parent !== undefined) {
+      await run.cleaned.promise;
+      if (fleet.closing || run.parent === undefined || run.sessionEpoch !== fleet.sessionEpoch) {
+        this.barrier.delivery(epoch, "stale"); return;
       }
-    } finally { fleet.publications.delete(epoch); this.#notify(); }
+      fleet.callbacks.set(epoch, { key: run.parent, message: { customType: "larva-subagent-result",
+        details: terminalOutput(run.s, output) } });
+      this.#deliver();
+    }
   }
   #abort(run: Run, reason: string) {
     if (run.abort) return;
@@ -943,9 +796,8 @@ export class SubagentSupervisor {
   async pinned(taskId: string, epoch: string): Promise<RunSnapshot | { task_id: string; run_epoch: string; output_state: "evicted" }> {
     await this.#admitExactHandle(taskId);
     const s = this.#fleet.active.get(taskId)?.s;
-    const local = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId, epoch);
-    const row = local ?? await this.#fleet.legacy?.source.pinned(taskId, epoch);
-    return row && "status" in row ? structuredClone(row) : row ?? { task_id: taskId, run_epoch: epoch, output_state: "evicted" };
+    const row = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId, epoch);
+    return row ? structuredClone(row) : { task_id: taskId, run_epoch: epoch, output_state: "evicted" };
   }
   readRunTextSlice = async (query: RunTextSliceQuery): Promise<RunTextSliceResult & { source_version?: string }> => {
     const unavailable = { state: "unavailable" } as const;
@@ -955,26 +807,14 @@ export class SubagentSupervisor {
       const exists = await this.#admitExactHandle(task_id);
       const active = this.#fleet.active.get(task_id);
       const local = active && (run_epoch === undefined || active.s.run_epoch === run_epoch) ? active : undefined;
-      let snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
-      const legacy = this.#fleet.legacy?.source;
-      if (!snapshot && legacy) {
-        if (source === "output") {
-          // Page retained output through the current version checks even if its driver predates them.
-          const row = run_epoch === undefined ? (await legacy.status({ task_id })).runs[0] : await legacy.pinned(task_id, run_epoch);
-          if (row && "status" in row) snapshot = row;
-        } else if (source === "prompt" && run_epoch !== undefined) {
-          const page = await legacy.readRunTextSlice(query);
-          if (page.state === "ok") return page;
-        }
-      }
+      const snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
       if (source === "prompt") {
         if (snapshot) {
           const text = local?.prompt ?? this.#fleet.outbox.prompt(snapshot.run_epoch);
           return text === undefined ? unavailable : versionedMemorySlice(text, snapshot.run_epoch, query);
         }
         if (run_epoch === undefined && exists && await this.#leases.diskLockState(task_id) === "unlocked") {
-          const page = await diskPrompt(this.home, query);
-          if (page && await this.#leases.diskLockState(task_id) === "unlocked") return page;
+          return await diskPrompt(this.home, query) ?? unavailable;
         }
       }
       if (source === "output") {
@@ -1024,49 +864,15 @@ export class SubagentSupervisor {
     keys(input, ["task_ids", "return_when", "timeout_ms"]); this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 10000 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 86400000) bad("Invalid wait condition or timeout.");
-    const local = input.task_ids.map(id => this.#lookup(id));
-    const legacyIds = input.task_ids.filter((_, index) => !local[index]);
-    const legacy = this.#fleet.legacy?.source;
-    if (legacyIds.length && !legacy) return bad("No observed run for requested task_id.");
-    const waitLegacy = legacy && (async (query: SubagentWaitToolInput, stop?: AbortSignal, update?: (rows: RunSnapshot[]) => void) => {
-      try {
-        const result = surface === "pi" ? await legacy.wait(query, "pi", stop, update && (rows => update(structuredClone(rows))))
-          : await legacy.wait(query, "mcp", stop);
-        return { ...result, runs: structuredClone(result.runs) };
-      }
-      catch (error) {
-        // The baseline predates cross-epoch LarvaError branding. These are
-        // the wait errors issued by the known, same-process legacy driver.
-        if (isRecord(error) && error.code === "LARVA_BAD_INPUT") bad("No observed run for requested task_id.");
-        if (stop?.aborted) throw cancelled("Subagent wait was aborted.");
-        throw error;
-      }
-    });
-    const legacyRows = new Map<string, RunSnapshot>();
-    const updateLegacy = (rows: RunSnapshot[]) => { for (const row of rows) legacyRows.set(row.task_id, row); };
-    const mixed = waitLegacy && legacyIds.length ? waitLegacy : undefined;
-    if (mixed) updateLegacy((await mixed({ task_ids: legacyIds, timeout_ms: 0 }, signal)).runs);
-    const bound = () => input.task_ids.map((id, index) => local[index] ?? legacyRows.get(id)!);
+    const bound = input.task_ids.map(id => this.#lookup(id) ?? bad("No observed run for requested task_id."));
     const matches = (s: RunSnapshot) => waitStatusMatches(s.status, mode);
     let captured: RunSnapshot[] | undefined;
-    const deadline = start + timeout;
-    const controller = mixed && new AbortController();
-    const stop = controller ? signal ? AbortSignal.any([signal, controller.signal]) : controller.signal : signal;
-    const observe = this.#observe(() => {
-      const runs = bound(), done = (s: RunSnapshot) => matches(s) && (surface === "pi" || s.output_state !== "pending");
-      if (!runs.some(s => s.status === "awaiting_input") && !(mode === "all" ? runs.every(done) : runs.some(done))) return false;
-      captured = structuredClone(runs); return true;
-    }, deadline, stop, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound())) : undefined);
-    try {
-      const remaining = Math.floor(deadline - performance.now());
-      if (mixed && !captured && remaining > 0) {
-        const refreshed = (rows: RunSnapshot[]) => { updateLegacy(rows); this.#notify(); };
-        const watcher = mixed({ task_ids: legacyIds, return_when: mode, timeout_ms: remaining }, stop, refreshed)
-          .then(({ runs }) => { refreshed(runs); return observe; });
-        await Promise.race([observe, watcher]);
-      } else await observe;
-    } finally { controller?.abort(); }
-    const runs = captured ?? structuredClone(bound());
+    await this.#observe(() => {
+      const done = (s: RunSnapshot) => matches(s) && (surface === "pi" || s.output_state !== "pending");
+      if (!bound.some(s => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done))) return false;
+      captured = structuredClone(bound); return true;
+    }, start + timeout, signal, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : undefined);
+    const runs = captured ?? structuredClone(bound);
     const ready = mode === "all" ? runs.every(matches) : runs.some(matches);
     const paused = runs.some(s => s.status === "awaiting_input");
     const result = { runs, ready, timed_out: !captured, ...(paused && { awaiting_input: true }) };
@@ -1091,13 +897,7 @@ export class SubagentSupervisor {
     const results = await Promise.all(input.task_ids.map(async task_id => {
       const run = this.#fleet.active.get(task_id), s = this.#lookup(task_id);
       const epoch = guards.get(task_id);
-      if (!s) {
-        const legacy = this.#fleet.legacy?.source;
-        if (!legacy) return { task_id, outcome: "not_found" as const };
-        const { results } = await legacy.cancel({ task_ids: [task_id], reason: input.reason,
-          ...(epoch !== undefined && { expected_run_epochs: [{ task_id, run_epoch: epoch }] }) });
-        return results[0];
-      }
+      if (!s) return { task_id, outcome: "not_found" as const };
       if (!run || (epoch !== undefined && epoch !== s.run_epoch)) return { task_id, outcome: "already_terminal" as const };
       const terminal = isTerminal(s.status);
       if (!terminal) this.#abort(run, input.reason.trim());
@@ -1112,16 +912,6 @@ export class SubagentSupervisor {
       const exists = await this.#admitExactHandle(input.task_id);
       const s = this.#lookup(input.task_id);
       if (s) return { runs: [structuredClone(s)], startup_failures: [] };
-      if (this.#fleet.legacy) {
-        try {
-          const result = await this.#fleet.legacy.source.status(input);
-          return { ...result, runs: structuredClone(result.runs) };
-        }
-        catch (error) {
-          if (!isRecord(error) || error.code !== "LARVA_SESSION_NOT_FOUND") throw error;
-          throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
-        }
-      }
       if (!exists) throw new LarvaError("LARVA_SESSION_NOT_FOUND", "Session transcript is missing.");
       return { runs: [], startup_failures: [], disk_sessions: [await readDiskSession(this.home, input.task_id, this.#leases)] };
     }
@@ -1131,17 +921,12 @@ export class SubagentSupervisor {
     const { active: owned, activity, outbox, failures } = this.#fleet;
     const active = [...owned.values()].map(r => r.s);
     const runs = scope === "active" ? active : [...new Set([...active, ...outbox.recent()])];
-    const legacy = this.#fleet.legacy?.source;
-    const previous = legacy && await legacy.status(input);
-    const sorted = previous ? [...runs, ...previous.runs].sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      : runs.sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0));
-    const startup = previous ? [...failures, ...previous.startup_failures].sort((a, b) => b.updated_at.localeCompare(a.updated_at)) : failures;
-    return { runs: structuredClone(sorted.slice(0, limit)), startup_failures: structuredClone(startup.slice(0, limit)) };
+    runs.sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0));
+    return { runs: structuredClone(runs.slice(0, limit)), startup_failures: structuredClone(failures.slice(0, limit)) };
   }
 
   liveCounts() {
-    const legacy = this.#fleet.legacy?.source.liveCounts();
-    const counts = { running: legacy?.running ?? 0, awaiting_input: legacy?.awaiting_input ?? 0, cancelling: legacy?.cancelling ?? 0 };
+    const counts = { running: 0, awaiting_input: 0, cancelling: 0 };
     for (const { s } of this.#fleet.active.values()) {
       if (s.status === "running" || s.status === "accepted") counts.running++;
       else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
@@ -1151,8 +936,7 @@ export class SubagentSupervisor {
 
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
   captureFleet(): RunEpochGuard[] {
-    return [...[...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch })),
-      ...(this.#fleet.legacy?.source.captureFleet() ?? [])];
+    return [...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch }));
   }
   /** Omit the map to use disk routing; explicitly pass undefined to pin its absence. */
   async commitProfile(profile: string, fleet = this.captureFleet(), ...committedMap: [map?: ModelMapDoc]): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
@@ -1161,11 +945,7 @@ export class SubagentSupervisor {
     this.#fleet.map = map ? structuredClone(map) : committedMap.length ? null : undefined;
     this.#fleet.profile = profile;
     ++this.#fleet.generation;
-    const legacy = this.#fleet.legacy?.source;
-    const priorEpochs = new Set(legacy?.captureFleet().map(run => run.run_epoch));
-    const previous = legacy?.commitProfile(profile, fleet.filter(run => priorEpochs.has(run.run_epoch)), ...committedMap);
-    const outcomes = Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
-      if (previous && priorEpochs.has(run_epoch)) return (await previous).find(run => run.run_epoch === run_epoch)!;
+    return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
       const run = this.#fleet.active.get(task_id);
       let state: FleetOutcome;
       if (!run || run.s.run_epoch !== run_epoch || isTerminal(run.s.status)) state = "ended_during_switch";
@@ -1176,8 +956,6 @@ export class SubagentSupervisor {
       }
       return { task_id, run_epoch, state };
     }));
-    const [, results] = await Promise.all([previous, outcomes]);
-    return results;
   }
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown(): Promise<{ settled: boolean }> {
@@ -1191,9 +969,6 @@ export class SubagentSupervisor {
       // Join it before requesting one forced reconciliation; do not race lease retirement.
       return confirmed || (wasClosingNormally && (await run.reconcile?.() ?? false));
     });
-    const legacy = this.#fleet.legacy;
-    legacy?.unsubscribe?.();
-    const settled = (await Promise.all([...cleanup, legacy?.source.shutdown().then(result => result.settled) ?? true])).every(Boolean);
-    return { settled };
+    return { settled: (await Promise.all(cleanup)).every(Boolean) };
   }
 }

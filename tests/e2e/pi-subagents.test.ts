@@ -72,7 +72,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   for (const { capsule_root, child_pid, child_start_token } of [workerLease, leafLease]) {
     assert.equal(capsule_root, await realpath(capsule_root));
     assert.equal(typeof child_start_token, "string");
-    assert.deepEqual(JSON.parse(await readFile(join(capsule_root, "child_self.json"), "utf8")), { pid: child_pid, start_token: child_start_token });
+    await assert.rejects(access(join(capsule_root, "child_self.json")), { code: "ENOENT" });
     assert.equal(await probeProcessIdentity(child_pid, child_start_token), "alive_same");
     assert.equal(await readFile(join(capsule_root, "agent", "models.json"), "utf8"), catalog);
   }

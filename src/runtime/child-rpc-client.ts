@@ -44,17 +44,17 @@ export function fitsPrompt(message: string): boolean {
 export type ChildLaunch = {
   piScript: string; extension: string; preload: string; extensionSources: readonly string[];
   env: NodeJS.ProcessEnv; home: string; basePiAgentDir: string; capsule: string; agentDir: string; cwd: string; taskId: string;
-  capsuleToken: string; depth: number; ancestors: readonly string[]; persona: string; route: ResolvedModelRoute; thinking: ThinkingLevel;
+  depth: number; ancestors: readonly string[]; persona: string; route: ResolvedModelRoute; thinking: ThinkingLevel;
 };
 
 /** Synchronous spawn: caller must already have published lease state 'spawning'. */
 export function launchChild(options: ChildLaunch, progress: () => void, telemetry: (frame: Frame) => void): ChildRpcClient {
-  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, capsuleToken, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
+  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
   const child = spawn(process.execPath, [piScript, "--mode", "rpc", "--no-extensions", "-e", extension,
     ...extensionSources.flatMap(source => ["-e", source]), "--larva-persona", persona, "--larva-mode", "manual",
     "--provider", route.provider, "--model", route.model_id, "--thinking", thinking, "--session-dir", dirname(taskId), "--session", taskId], {
     cwd, stdio: "pipe", env: { ...env, NODE_OPTIONS: [`--import=${pathToFileURL(preload).href}`, env.NODE_OPTIONS].filter(Boolean).join(" "),
-      LARVA_HOME: home, LARVA_PI_LAUNCHED: "1", LARVA_PI_INITIAL_PERSONA_ID: persona, LARVA_PI_CAPSULE_ROOT: capsule, LARVA_PI_CAPSULE_TOKEN: capsuleToken,
+      LARVA_HOME: home, LARVA_PI_LAUNCHED: "1", LARVA_PI_INITIAL_PERSONA_ID: persona, LARVA_PI_CAPSULE_ROOT: capsule,
       [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir, PI_CODING_AGENT_DIR: agentDir,
       LARVA_PI_SUBAGENT_DEPTH: String(depth), LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors) },
   });

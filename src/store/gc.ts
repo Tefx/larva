@@ -23,7 +23,7 @@ type GcOptions = Partial<GcConfig> & {
     reclaim(taskId: string, leaseId: string): Promise<boolean>;
     acquire(taskId: string, state: "gc_unlinking"): Promise<{ release(): Promise<void> }>;
   };
-  capsules: Pick<typeof import("./capsule.ts"), "capsuleParentPid" | "inspectCapsule" | "linkedCapsuleRoots">;
+  capsules: Pick<typeof import("./capsule.ts"), "capsuleParentPid" | "inspectCapsule">;
 };
 
 type Candidate = { path: string; session: boolean; stat: Stats };
@@ -130,26 +130,21 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
     deleted_sessions: 0, deleted_artifacts: 0, deleted_capsules: 0, freed_bytes: 0, remaining_bytes: 0,
     protected_bytes: 0, budget_met: true, unreconciled_capsules: [],
   };
-  // Snapshot capsule proof before sweeping leases, but don't remove any
-  // evidence until the scan has reconciled and rechecked its lease references.
+  // Snapshot capsule proof before sweeping leases, then retain any capsule
+  // still referenced by a session lease before reaping proven dead roots.
   const capsuleNames = await names(paths.capsules);
-  const graph = new Map<string, { incoming: number; links: Set<string> }>();
+  const provenDead: string[] = [];
   const retained = new Set<string>();
   const unreconciled = new Set<string>();
   for (const name of capsuleNames) {
     const root = join(paths.capsules, name);
-    const ppid = capsules.capsuleParentPid(canonicalHome, root);
-    if (ppid === undefined || !(await entry(root))?.isDirectory()) continue;
-    graph.set(root, { incoming: 0, links: new Set() });
+    if (capsules.capsuleParentPid(canonicalHome, root) === undefined) continue;
     const proof = await capsules.inspectCapsule(canonicalHome, root);
-    if (!proof || proof.owner_status === "indeterminate" || (proof.owner_status === "exited" && !proof.all_exited)) {
-      unreconciled.add(root);
-    }
-    if (!proof?.all_exited || unreconciled.has(root)) retained.add(root);
+    if (proof?.all_exited) provenDead.push(root);
+    else if (proof?.owner_status !== "alive_same") unreconciled.add(root);
   }
 
   const sessionNames = await names(paths.sessions);
-  let unknownReferences = false;
   for (const name of sessionNames) {
     if (!name.endsWith(".jsonl.lock")) continue;
     const path = join(paths.sessions, name.slice(0, -".lock".length));
@@ -158,48 +153,17 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
       await leases.reclaim(path, inspection.record.lease_id);
       inspection = await leases.inspect(path);
     }
-    if (inspection.disposition === "invalid") unknownReferences = true;
     if (!("record" in inspection) || inspection.record.capsule_root === null) continue;
     const root = inspection.record.capsule_root;
     if (!(dry_run && inspection.disposition === "stale")) retained.add(root);
     if (inspection.disposition === "uncertain") unreconciled.add(root);
   }
 
-  // Sample links after exit checks, so an intent published by a just-exited
-  // owner is visible before any of its evidence becomes eligible for removal.
-  for (const [root, node] of graph) {
-    try {
-      node.links = await capsules.linkedCapsuleRoots(canonicalHome, root);
-    } catch {
-      if (await entry(root)) {
-        unreconciled.add(root);
-        unknownReferences = true; // The unreadable record could refer to any capsule.
-      }
-    }
-    for (const link of node.links) {
-      const child = graph.get(link);
-      if (child) child.incoming++;
-    }
-  }
-  if (unknownReferences) {
-    for (const root of graph.keys()) if (!retained.has(root)) unreconciled.add(root);
-  }
   report.unreconciled_capsules = [...unreconciled].sort();
-
-  // A single topological pass propagates retention and removes ancestors first.
-  // Cycles (and everything dependent on them) never reach zero incoming edges.
-  const ready = [...graph.keys()].filter(root => graph.get(root)!.incoming === 0);
-  for (const root of ready) {
-    if (!unknownReferences && !retained.has(root)) {
-      if (!dry_run) await rm(root, { recursive: true, force: true });
-      report.deleted_capsules++;
-    }
-    for (const link of graph.get(root)!.links) {
-      const child = graph.get(link);
-      if (!child) continue;
-      if (retained.has(root)) retained.add(link);
-      if (--child.incoming === 0) ready.push(link);
-    }
+  for (const root of provenDead) {
+    if (retained.has(root)) continue;
+    if (!dry_run) await rm(root, { recursive: true, force: true });
+    report.deleted_capsules++;
   }
 
   if (!dry_run) {

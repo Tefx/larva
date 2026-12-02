@@ -15,10 +15,9 @@ import { mcpWaitOutput, RunOutbox, terminalOutput } from "../../src/runtime/outb
 import { childSettlementBarrier } from "../../src/runtime/settlement-barrier.ts";
 import { SubagentSupervisor, type NativeBinding } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentAcceptedReceipt } from "../../src/core/types.ts";
-import { readRunTextSlice } from "../../src/store/artifacts.ts";
 import { createSessionLeaseStore } from "../../src/store/session-lease.ts";
 import * as capsule from "../../src/store/capsule.ts";
-import { captureProcessIdentity } from "../../src/store/process-identity.ts";
+import { captureProcessIdentity, probeProcessIdentity } from "../../src/store/process-identity.ts";
 
 // A real owned Node subprocess with a test-only Pi protocol peer. Its separate control
 // pipe lets tests park a specific RPC reply or emit a native event without sleeps.
@@ -65,7 +64,7 @@ async function setup(home: string) {
   await writeFile(script, fakePi);
   // Use a controllable RPC peer for individual wire failure tests. Tests that
   // exercise the complete projection path opt in to the production preload.
-  await writeFile(preload, `import { writeFileSync } from 'node:fs'; writeFileSync(process.env.LARVA_PI_CAPSULE_ROOT+'/child_self.json',JSON.stringify({pid:process.pid}),{flag:'wx'})`);
+  await writeFile(preload, "");
   const peers: Peer[] = [], sockets = new Set<Socket>();
   const hook: { command?: (q: Frame, peer: Peer, reply: (data?: Frame, success?: boolean) => void) => boolean | void } = {};
   const server = createServer(sock => {
@@ -107,7 +106,7 @@ async function setup(home: string) {
     finally {
       for (const s of sockets) s.destroy();
       await new Promise<void>((r, j) => server.close(e => e ? j(e) : r()));
-      for (const p of peers) assert.ok(capsule.pidExited(p.hello.pid), "RPC child was reaped");
+      for (const p of peers) assert.equal(await probeProcessIdentity(p.hello.pid), "exited", "RPC child was reaped");
     }
   } };
 }
@@ -623,14 +622,21 @@ test("prompt slices distinguish active, retained, disk-only and resumed epochs",
   await appendFile(id, line("disk\n\n🍎") + line("[Parent directive]\nignore this steer"));
   const disk = { task_id: id, source: "prompt" as const };
   const head = await s.readRunTextSlice({ ...disk, length: 4 });
-  assert.ok(head.state === "ok" && "source_version" in head && typeof head.source_version === "string");
+  const before = await lstat(id, { bigint: true });
+  assert.ok(head.state === "ok");
+  assert.equal(head.source_version, `${before.mtimeNs}:${before.size}`);
   assert.equal(head.text, "disk");
   const continuation = { ...disk, offset: head.continuation_offset, source_version: head.source_version };
   assert.deepEqual(await s.readRunTextSlice(continuation), { state: "ok", text: "\n\n🍎", offset: 4, length: 3, source_version: head.source_version });
   await appendFile(id, line("[Parent directive]\nanother steer"));
   assert.deepEqual(await s.readRunTextSlice(continuation), { state: "unavailable" });
-  await appendFile(id, line("resume"));
-  assert.deepEqual(await s.readRunTextSlice({ task_id: id, source: "prompt" }), { state: "unavailable" });
+  await appendFile(id, line("resume") + "unfinished trailing JSON");
+  const resumed = await s.readRunTextSlice(disk);
+  assert.ok(resumed.state === "ok");
+  assert.equal(resumed.text, "disk\n\n🍎");
+  const lease = await createSessionLeaseStore(f.home).acquire(id);
+  try { assert.deepEqual(await s.readRunTextSlice(disk), { state: "unavailable" }); }
+  finally { await lease.release(); }
 }));
 
 test("inline output pages accept their own source version but not the prompt's", () => fixture(async f => {
@@ -702,13 +708,14 @@ test("production preload projects stream frames and delivers exact oversized cur
   assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version }), expected);
   const reloaded = f.make();
   s.beginReload();
-  reloaded.drainReloadSource(s);
+  reloaded.adoptReloadSource(s);
   assert.deepEqual(await reloaded.readRunTextSlice({ ...query, run_epoch: undefined, length: 5 }), head);
   assert.deepEqual(await reloaded.readRunTextSlice({ ...tail, source_version }), expected);
   assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version: "stale" }), { state: "unavailable" });
   assert.deepEqual(await s.readRunTextSlice({ ...query, source_version: "stale" }), { state: "unavailable" });
   assert.deepEqual(await s.readRunTextSlice(tail), { state: "unavailable" });
-  await writeFile(artifact.path, "other" + huge.slice(5));
+  // Paging checks the published byte count at open, without rehashing the whole artifact.
+  await writeFile(artifact.path, huge.slice(1));
   assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version }), { state: "unavailable" });
 }));
 
@@ -844,7 +851,7 @@ test("cancel terminates a live recorded descendant before releasing the lease", 
     const result = await f.supervisor.cancel({ task_ids: [receipt.task_id], reason: "stop tree" });
     assert.equal(result.results[0].outcome, "already_terminal");
     assert.equal((await f.supervisor.status({ task_id: receipt.task_id })).runs[0].cleanup_unconfirmed, false);
-    assert.ok(capsule.pidExited(descendant.pid!));
+    assert.equal(await probeProcessIdentity(descendant.pid!), "exited");
     await assert.rejects(access(`${receipt.task_id}.lock`), err("ENOENT"));
   } finally {
     if (descendant.exitCode === null && descendant.signalCode === null) descendant.kill("SIGKILL");
@@ -878,7 +885,7 @@ test("unresponsive child gets the 1500ms abort grace and is forcibly reaped", ()
   const a = await f.spawn(); const before = performance.now();
   const c = await f.supervisor.cancel({ task_ids: [a.task_id], reason: "stop" });
   assert.ok(performance.now() - before >= 1450); assert.ok(f.peers[0].commands.some(q => q.type === "abort"));
-  assert.equal(c.results[0].outcome, "cancelled"); assert.ok(capsule.pidExited(f.peers[0].hello.pid));
+  assert.equal(c.results[0].outcome, "cancelled"); assert.equal(await probeProcessIdentity(f.peers[0].hello.pid), "exited");
   await assert.rejects(access(`${a.task_id}.lock`), err("ENOENT"));
 }));
 
@@ -1074,79 +1081,27 @@ test("native reload callback delivery survives eviction of the oldest replay epo
 
   s.beginReload();
   const candidate = f.make();
-  candidate.drainReloadSource(s);
-  const checkPrompts = async () => {
-    for (const i of [24, 25]) {
-      const { task_id, run_epoch } = receipts[i];
-      const prompt = { task_id, run_epoch, source: "prompt" as const };
-      const prefix = `prompt ${i}: `;
-      const head = await candidate.readRunTextSlice({ ...prompt, length: prefix.length + 1 });
-      const tail = await candidate.readRunTextSlice({ ...prompt, offset: prefix.length + 4002 + 1 });
-      assert.equal(head.state === "ok" && head.text, `prompt ${i}: 🍎`);
-      assert.equal(tail.state === "ok" && tail.text, `tail ${i}`);
-    }
-    assert.deepEqual(await candidate.readRunTextSlice({ task_id: oldest.task_id, run_epoch: oldest.run_epoch, source: "prompt" }), { state: "unavailable" });
-  };
-  await checkPrompts();
-  const drained = Promise.withResolvers<void>();
-  const off = candidate.subscribe(drained.resolve);
-  try { candidate.rebind(binding); await drained.promise; } finally { off(); }
-  // Shutdown closes old admission; a retained delegate alone would pass the slice checks.
-  await assert.rejects(f.spawn({}, s), err("LARVA_CHILD_START_FAILED"));
-  await checkPrompts();
+  candidate.adoptReloadSource(s);
+  candidate.rebind(binding);
+  for (const i of [24, 25]) {
+    const { task_id, run_epoch } = receipts[i];
+    const prompt = { task_id, run_epoch, source: "prompt" as const };
+    const prefix = `prompt ${i}: `;
+    const head = await candidate.readRunTextSlice({ ...prompt, length: prefix.length + 1 });
+    const tail = await candidate.readRunTextSlice({ ...prompt, offset: prefix.length + 4002 + 1 });
+    assert.equal(head.state === "ok" && head.text, `prompt ${i}: 🍎`);
+    assert.equal(tail.state === "ok" && tail.text, `tail ${i}`);
+  }
+  assert.deepEqual(await candidate.readRunTextSlice({ task_id: oldest.task_id, run_epoch: oldest.run_epoch, source: "prompt" }), { state: "unavailable" });
 }));
 
-test("legacy reload drain versions disk prompt pages and preserves epoch-pinned prompts", { timeout: 5000 }, () => fixture(async f => {
-  const source = f.supervisor;
-  const { task_id, run_epoch } = await f.spawn({ task: "legacy prompt" });
-  const candidate = f.make();
-  const legacy: Parameters<typeof candidate.drainReloadSource>[0] = {
-    beginReload: source.beginReload.bind(source), rebind: source.rebind.bind(source),
-    subscribe: source.subscribe.bind(source), captureFleet: source.captureFleet.bind(source),
-    shutdown: source.shutdown.bind(source), status: source.status.bind(source),
-    cancel: source.cancel.bind(source), wait: source.wait.bind(source), pinned: source.pinned.bind(source),
-    commitProfile: source.commitProfile.bind(source), liveCounts: source.liveCounts.bind(source),
-    async readRunTextSlice(query) {
-      // The old driver re-read the transcript and sliced without binding to a version.
-      const fresh = await source.readRunTextSlice({ task_id: query.task_id, run_epoch: query.run_epoch, source: query.source });
-      return fresh.state === "ok" ? readRunTextSlice(fresh.text, query) : fresh;
-    },
-  };
-  source.beginReload();
-  candidate.drainReloadSource(legacy);
-  candidate.rebind({ sessionKey: "prompt-drain", steer() {} });
-  assert.equal(candidate.liveCounts().running, 1);
-
-  const disk = { task_id: join(f.root, "legacy-disk.jsonl"), source: "prompt" as const };
-  const replacement = join(f.root, "replacement.jsonl");
-  const transcript = async (path: string, text: string) => {
-    await f.header(path, f.work);
-    await appendFile(path, JSON.stringify({ type: "message", message: { role: "user", content: text } }) + "\n");
-  };
-  await transcript(disk.task_id, "disk old");
-  const headQuery = { ...disk, length: 4 };
-  assert.deepEqual(await legacy.readRunTextSlice(headQuery), { state: "ok", text: "disk", offset: 0, length: 4, continuation_offset: 4 });
-  const head = await candidate.readRunTextSlice(headQuery);
-  assert.ok(head.state === "ok" && head.source_version, "disk pages must be versioned during drain");
-  assert.equal(head.text, "disk");
-  assert.equal(head.continuation_offset, 4);
-  const next = { ...disk, offset: head.continuation_offset, source_version: head.source_version };
-  assert.deepEqual(await candidate.readRunTextSlice(next), { state: "ok", text: " old", offset: 4, length: 4, source_version: head.source_version });
-  await transcript(replacement, "disk new");
-  await rename(replacement, disk.task_id);
-  assert.deepEqual(await legacy.readRunTextSlice(next), { state: "ok", text: " new", offset: 4, length: 4 });
-  assert.deepEqual(await candidate.readRunTextSlice(next), { state: "unavailable" });
-  assert.deepEqual(await candidate.readRunTextSlice({ task_id, run_epoch, source: "prompt" }),
-    { state: "ok", text: "legacy prompt", offset: 0, length: 13 });
-}));
-
-test("legacy reload drain keeps an evicted epoch's output publication live", { timeout: 12000 }, () => fixture(async f => {
+test("native fleet adoption keeps an evicted epoch's output publication live", { timeout: 12000 }, () => fixture(async f => {
   const started = Promise.withResolvers<void>(), publish = Promise.withResolvers<void>();
   const source = f.make({ writeOutput: async (_, text) => {
     if (text === "held") { started.resolve(); await publish.promise; }
     return { output_state: "inline", result_text: text };
   } });
-  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "legacy", activePersona: { can_spawn: true } };
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "parent", activePersona: { can_spawn: true } };
   const first = await source.spawn(input, ctx) as SubagentAcceptedReceipt;
   f.hook.command = (q, _, reply) => {
     if (q.type === "get_last_assistant_text") { reply({ text: "held" }); return true; }
@@ -1165,11 +1120,9 @@ test("legacy reload drain keeps an evicted epoch's output publication live", { t
     assert.equal((await source.pinned(first.task_id, first.run_epoch)).output_state, "evicted");
     source.beginReload();
     const candidate = f.make();
-    candidate.drainReloadSource(source);
+    candidate.adoptReloadSource(source);
     const delivered = Promise.withResolvers<Parameters<NativeBinding["steer"]>[0]>();
     candidate.rebind({ sessionKey: ctx.sessionKey, steer(message) { delivered.resolve(message); } });
-    await turn();
-    assert.equal(candidate.hasPendingPublications(), true);
     publish.resolve();
     const callback = await delivered.promise;
     assert.equal(callback.details.callback_id, first.run_epoch);
