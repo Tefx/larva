@@ -15,6 +15,7 @@ import { mcpWaitOutput, RunOutbox, terminalOutput } from "../../src/runtime/outb
 import { childSettlementBarrier } from "../../src/runtime/settlement-barrier.ts";
 import { SubagentSupervisor, type NativeBinding } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentAcceptedReceipt } from "../../src/core/types.ts";
+import { readRunTextSlice } from "../../src/store/artifacts.ts";
 import { createSessionLeaseStore } from "../../src/store/session-lease.ts";
 import * as capsule from "../../src/store/capsule.ts";
 import { captureProcessIdentity } from "../../src/store/process-identity.ts";
@@ -1093,6 +1094,50 @@ test("native reload callback delivery survives eviction of the oldest replay epo
   // Shutdown closes old admission; a retained delegate alone would pass the slice checks.
   await assert.rejects(f.spawn({}, s), err("LARVA_CHILD_START_FAILED"));
   await checkPrompts();
+}));
+
+test("legacy reload drain versions disk prompt pages and preserves epoch-pinned prompts", { timeout: 5000 }, () => fixture(async f => {
+  const source = f.supervisor;
+  const { task_id, run_epoch } = await f.spawn({ task: "legacy prompt" });
+  const candidate = f.make();
+  const legacy: Parameters<typeof candidate.drainReloadSource>[0] = {
+    beginReload: source.beginReload.bind(source), rebind: source.rebind.bind(source),
+    subscribe: source.subscribe.bind(source), captureFleet: source.captureFleet.bind(source),
+    shutdown: source.shutdown.bind(source), status: source.status.bind(source),
+    cancel: source.cancel.bind(source), wait: source.wait.bind(source), pinned: source.pinned.bind(source),
+    commitProfile: source.commitProfile.bind(source), liveCounts: source.liveCounts.bind(source),
+    async readRunTextSlice(query) {
+      // The old driver re-read the transcript and sliced without binding to a version.
+      const fresh = await source.readRunTextSlice({ task_id: query.task_id, run_epoch: query.run_epoch, source: query.source });
+      return fresh.state === "ok" ? readRunTextSlice(fresh.text, query) : fresh;
+    },
+  };
+  source.beginReload();
+  candidate.drainReloadSource(legacy);
+  candidate.rebind({ sessionKey: "prompt-drain", steer() {} });
+  assert.equal(candidate.liveCounts().running, 1);
+
+  const disk = { task_id: join(f.root, "legacy-disk.jsonl"), source: "prompt" as const };
+  const replacement = join(f.root, "replacement.jsonl");
+  const transcript = async (path: string, text: string) => {
+    await f.header(path, f.work);
+    await appendFile(path, JSON.stringify({ type: "message", message: { role: "user", content: text } }) + "\n");
+  };
+  await transcript(disk.task_id, "disk old");
+  const headQuery = { ...disk, length: 4 };
+  assert.deepEqual(await legacy.readRunTextSlice(headQuery), { state: "ok", text: "disk", offset: 0, length: 4, continuation_offset: 4 });
+  const head = await candidate.readRunTextSlice(headQuery);
+  assert.ok(head.state === "ok" && head.source_version, "disk pages must be versioned during drain");
+  assert.equal(head.text, "disk");
+  assert.equal(head.continuation_offset, 4);
+  const next = { ...disk, offset: head.continuation_offset, source_version: head.source_version };
+  assert.deepEqual(await candidate.readRunTextSlice(next), { state: "ok", text: " old", offset: 4, length: 4, source_version: head.source_version });
+  await transcript(replacement, "disk new");
+  await rename(replacement, disk.task_id);
+  assert.deepEqual(await legacy.readRunTextSlice(next), { state: "ok", text: " new", offset: 4, length: 4 });
+  assert.deepEqual(await candidate.readRunTextSlice(next), { state: "unavailable" });
+  assert.deepEqual(await candidate.readRunTextSlice({ task_id, run_epoch, source: "prompt" }),
+    { state: "ok", text: "legacy prompt", offset: 0, length: 13 });
 }));
 
 test("legacy reload drain keeps an evicted epoch's output publication live", { timeout: 12000 }, () => fixture(async f => {

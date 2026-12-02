@@ -962,7 +962,7 @@ export class SubagentSupervisor {
           // Page retained output through the current version checks even if its driver predates them.
           const row = run_epoch === undefined ? (await legacy.status({ task_id })).runs[0] : await legacy.pinned(task_id, run_epoch);
           if (row && "status" in row) snapshot = row;
-        } else if (source === "prompt") {
+        } else if (source === "prompt" && run_epoch !== undefined) {
           const page = await legacy.readRunTextSlice(query);
           if (page.state === "ok") return page;
         }

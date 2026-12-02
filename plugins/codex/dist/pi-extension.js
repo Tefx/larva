@@ -12419,7 +12419,7 @@ var SubagentSupervisor = class {
         if (source === "output") {
           const row = run_epoch === void 0 ? (await legacy.status({ task_id })).runs[0] : await legacy.pinned(task_id, run_epoch);
           if (row && "status" in row) snapshot = row;
-        } else if (source === "prompt") {
+        } else if (source === "prompt" && run_epoch !== void 0) {
           const page = await legacy.readRunTextSlice(query);
           if (page.state === "ok") return page;
         }
