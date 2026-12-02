@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -10,6 +10,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { compile } from "@earendil-works/pi-schema";
+import { inspectSubagentActivity, mcpActivityResult } from "../../src/activity/inspector.ts";
+import { LarvaError, toErrorEnvelope } from "../../src/core/errors.ts";
+import { isRecord } from "../../src/core/predicates.ts";
+import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
+import { PersonaStore } from "../../src/store/persona-store.ts";
+import { createMcpTools } from "../../src/surfaces/mcp-tools.ts";
 import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
 
 const exec = promisify(execFile);
@@ -151,12 +157,15 @@ function connect(f: Fixture, main: string, args: string[]) {
         const bytes = encode({ jsonrpc: "2.0", ...frame }, framing);
         const split = bytes.indexOf(0xc3) + 1;
         assert.ok(split > 1);
-        // Split both the first header line and a multibyte JSON field.
-        child.stdin.write(bytes.subarray(0, 8));
-        await delay(10);
-        child.stdin.write(bytes.subarray(8, split));
-        await delay(10);
-        child.stdin.write(bytes.subarray(split));
+        // Split at "Cont", between CR and LF, and within a UTF-8 character.
+        const boundaries = [4, ...(framing === "length" ? [bytes.indexOf(13) + 1] : []), split];
+        let start = 0;
+        for (const end of boundaries) {
+          child.stdin.write(bytes.subarray(start, end));
+          start = end;
+          await delay(10);
+        }
+        child.stdin.write(bytes.subarray(start));
       } else send(frame, framing);
       const response = await reply.promise;
       assert.equal(response.framing, framing);
@@ -180,6 +189,7 @@ const init = { protocolVersion: "2025-11-25", capabilities: { roots: {} }, clien
 test("standalone MCP serves both framings, closed tool schemas, byte-exact instructions, and Codex resources", () => fixture(async f => {
   await withServer(f, server, async c => {
     const skill = await readFile(join(repo, "plugins/codex/skills/larva-subagent/SKILL.md"));
+    await c.request("ping"); // Do not let child startup coalesce the initial split writes.
     const { result: initialized } = await c.request("initialize", init, "length", { splitUnicode: true });
     assert.deepEqual(Buffer.from(initialized.instructions), skill);
     assert.equal(initialized.serverInfo.version, version);
@@ -313,6 +323,71 @@ test("MCP EOF drains accepted replies and rejects incomplete frames", () => fixt
       assert.equal((await c.exit).code, 1);
     });
   }
+  await withServer(f, server, async c => {
+    await c.request("ping");
+    c.child.stdin.write("Cont");
+    await delay(10);
+    // No LF or EOF: exceeding the header budget alone must close the server.
+    c.child.stdin.write(`ent-Length: ${" ".repeat(8192)}`);
+    assert.deepEqual(await once(c.child, "exit", { signal: AbortSignal.timeout(3000) }), [1, null]);
+  });
+}));
+
+test("MCP drains a queued reply on EOF or fails a blocked drain by deadline or signal", () => fixture(async f => {
+  await writeFile(join(f.home, "personas", "large.json"), JSON.stringify({
+    id: "large", description: "x".repeat(1_000_000), prompt: "Private", model: "local/one",
+  }));
+  for (const how of ["resume", "timeout", "SIGTERM", "SIGINT"] as const) {
+    await withServer(f, server, async c => {
+      await c.request("ping");
+      c.child.stdout.pause();
+      const readable = once(c.child.stdout, "readable", { signal: AbortSignal.timeout(3000) });
+      const request = encode({ jsonrpc: "2.0", id: "large", method: "resources/read", params: { uri: "larva://personas/large" } }, "length");
+      if (how === "timeout") c.child.stdin.write(request);
+      else c.child.stdin.end(request);
+      try {
+        await readable;
+        c.child.stdout.pause();
+        if (how === "timeout") c.child.stdin.end();
+        assert.equal(c.replies.some(({ message }) => message.id === "large"), false);
+        if (how === "resume") {
+          c.child.stdout.resume();
+          assert.deepEqual(await c.exit, { code: 0, signal: null, stderr: "" });
+          assert.ok(c.replies.find(({ message }) => message.id === "large")?.message.result.contents[0].text.length > 1_000_000);
+        } else {
+          const started = performance.now();
+          if (how !== "timeout") c.child.kill(how);
+          assert.deepEqual(await once(c.child, "exit", { signal: AbortSignal.timeout(4000) }), [1, null]);
+          assert.ok(performance.now() - started < (how === "timeout" ? 4000 : 1500), `blocked drain did not escape via ${how}`);
+        }
+      } finally { c.child.stdout.resume(); }
+    });
+  }
+}));
+
+test("MCP queues individually admissible replies under backpressure without reaping a live child", () => fixture(async f => {
+  const description = "x".repeat(950_000);
+  for (let i = 0; i < 5; ++i) {
+    const id = `slow-reader-${i}`;
+    await writeFile(join(f.home, "personas", `${id}.json`), JSON.stringify({ id, description, prompt: "Private", model: "local/one" }));
+  }
+  await withServer(f, server, async c => {
+    const { structuredContent: { task_id, status } } = await c.call("larva_subagent", { ...input, cwd: f.work });
+    assert.equal(status, "accepted");
+    c.child.stdout.pause();
+    const calls = Promise.all([c.call("larva_personas", { query: "slow-reader-" }), c.call("larva_personas", { query: "slow-reader-" })]);
+    // Preserve the rejection while the client intentionally leaves stdout unread.
+    void calls.catch(() => {});
+    try { await delay(350); }
+    finally { c.child.stdout.resume(); }
+    const replies = await calls;
+    assert.ok(replies.every(r => !r.isError && r.structuredContent.personas.length === 5));
+    assert.ok(replies.reduce((size, r) => size + Buffer.byteLength(JSON.stringify(r)), 0) > 8 * 1024 * 1024);
+    assert.equal((await c.call("larva_subagent_status", { task_id })).structuredContent.runs[0].status, "running");
+    c.child.stdin.end();
+    assert.equal((await c.exit).code, 0);
+    await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+  });
 }));
 
 test("MCP paginates resources and cancels only the specified request", () => fixture(async f => {
@@ -339,6 +414,15 @@ test("MCP paginates resources and cancels only the specified request", () => fix
     const exited = assert.rejects(pending, /MCP exited \(0\/null\)/);
     await c.request("ping");
     assert.equal(c.rootsRequests.length, 1, "the request must reach the roots bridge before cancellation");
+    const before = c.replies.length;
+    for (const invalid of [null, 1.5, Number.MAX_SAFE_INTEGER + 1, true]) c.send({ id: invalid, method: "ping" }, "length");
+    c.send({ id, method: "ping", params: [] }, "length");
+    assert.deepEqual((await c.request("ping", {}, "length", { id: String(id) })).result, {});
+    assert.deepEqual(c.replies.slice(before, -1).map(({ framing, message }) => [framing, message.id, message.error]), [
+      ...Array.from({ length: 4 }, () => ["length", null, { code: -32600, message: "Invalid Request" }]),
+      ["length", null, { code: -32600, message: "Request ID is already in use" }],
+    ]);
+    assert.deepEqual((await c.request("ping", {}, "length", { id: Number.MIN_SAFE_INTEGER })).result, {});
     c.send({ method: "notifications/cancelled", params: { requestId: id } }, "length");
     assert.deepEqual((await c.request("ping")).result, {});
     assert.equal(c.replies.some(({ message }) => message.id === id), false);
@@ -451,6 +535,44 @@ test("MCP admits IDs by encoded byte length and correlates reply overflow in bot
   }
 }));
 
+test("MCP accepts cancellation of an activity request without disrupting other calls", () => fixture(async f => {
+  await withServer(f, server, async c => {
+    const { structuredContent: { task_id, status } } = await c.call("larva_subagent", { ...input, cwd: f.work });
+    assert.equal(status, "accepted");
+    const row = JSON.stringify({ type: "custom", data: "x".repeat(32_000) }) + "\n";
+    await appendFile(task_id, row.repeat(256));
+    const id = c.nextRequestId;
+    const pending = c.call("larva_subagent_activity", { task_id });
+    const disconnected = assert.rejects(pending, /MCP exited \(0\/null\)/);
+    await c.request("ping"); // Dispatch activity before sending its cancellation.
+    c.send({ method: "notifications/cancelled", params: { requestId: id } }, "line");
+    assert.equal((await c.call("larva_subagent_activity", { task_id })).structuredContent.status, "success");
+    assert.equal(c.replies.some(({ message }) => message.id === id), false);
+    c.child.stdin.end();
+    await disconnected;
+    assert.equal((await c.exit).code, 0);
+
+    // Observe the real inspector's cancellation outcome without the transport's
+    // reply suppression. Once the inspector step lands, dropping the signal in
+    // the MCP handler diverges from this direct read with the same signal.
+    const supervisor = new SubagentSupervisor({ env: f.env });
+    const tools = createMcpTools(supervisor, new PersonaStore(f.home), 8 * 1024 * 1024);
+    const controller = new AbortController(), { signal } = controller;
+    const reason = new LarvaError("LARVA_CHILD_CANCELLED", "Activity cancelled by test caller.");
+    const direct = inspectSubagentActivity(f.home, Object.defineProperty({ task_id }, "signal", { value: signal }));
+    const wrapped = tools.call("larva_subagent_activity", { task_id }, undefined, signal);
+    controller.abort(reason);
+    const expected = await direct.then(mcpActivityResult, error => {
+      assert.equal(error, reason);
+      return { isError: true, structuredContent: toErrorEnvelope(reason) };
+    });
+    const observed = await wrapped;
+    assert.ok(isRecord(observed));
+    assert.equal(observed.isError, expected.isError);
+    assert.deepEqual(observed.structuredContent, expected.structuredContent);
+  });
+}));
+
 test("MCP bounds the activity envelope and marks partial inspection and cancelled completion as errors", () => fixture(async f => {
   await withServer(f, server, async c => {
     const cancelled = await c.call("larva_subagent", { ...input, task: "abort-task", cwd: f.work, wait_for_completion: true });
@@ -555,6 +677,51 @@ test("MCP roots bridge uses the initiating framing and requires one usable works
     c.child.stdin.end();
     assert.equal((await c.exit).code, 0);
     await disconnected;
+  });
+}));
+
+test("MCP panel pages disk sessions and includes the full active fleet separately from limited rows", () => fixture(async f => {
+  await withServer(f, server, async c => {
+    const spawn = () => c.call("larva_subagent", { ...input, cwd: f.work });
+    const first = (await spawn()).structuredContent;
+    const second = (await spawn()).structuredContent;
+    const guards = [first, second].map(({ task_id, run_epoch }) => ({ task_id, run_epoch }));
+    assert.ok(guards.every(({ task_id, run_epoch }) => task_id && run_epoch));
+    const panel = (args: object) => c.call("larva_subagent_panel", args);
+    const active = (await panel({ scope: "active", limit: 1, include_fleet_epochs: true })).structuredContent;
+    assert.deepEqual(active.runs.map(({ task_id }: { task_id: string }) => task_id), [second.task_id]);
+    assert.deepEqual(active.active_epochs, guards);
+    assert.equal((await panel({ scope: "active", include_fleet_epochs: false })).structuredContent.active_epochs, undefined);
+
+    const disk = { scope: "disk", limit: 1 };
+    const entries = await panel(disk);
+    assert.equal(entries.isError, false);
+    const { next_cursor, disk_sessions } = entries.structuredContent;
+    assert.equal(disk_sessions.length, 1);
+    assert.equal(next_cursor, disk_sessions[0].task_id);
+    assert.equal(next_cursor, second.task_id);
+    const next = await panel({ ...disk, cursor: next_cursor });
+    assert.deepEqual(next.structuredContent.disk_sessions.map(({ task_id }: { task_id: string }) => task_id), [first.task_id]);
+    assert.equal(next.structuredContent.next_cursor, undefined);
+
+    const invalid = { task_id: "relative.jsonl", run_epoch: first.run_epoch };
+    const pinned = await panel({ run_epochs: [guards[0], invalid] });
+    assert.equal(pinned.isError, false);
+    assert.deepEqual(pinned.structuredContent.runs.map(({ task_id }: { task_id: string }) => task_id), [first.task_id]);
+    const [rowError] = pinned.structuredContent.row_errors;
+    assert.deepEqual([rowError.task_id, rowError.run_epoch, rowError.ok, rowError.error.code],
+      [invalid.task_id, invalid.run_epoch, false, "LARVA_BAD_INPUT"]);
+    const { result: { tools } } = await c.request("tools/list");
+    const schema = tools.find((tool: { name: string }) => tool.name === "larva_subagent_panel").inputSchema;
+    const validator = compile(schema);
+    for (const projection of [{ run_epochs: guards }, { slice: { ...guards[0], source: "prompt" } }]) {
+      for (const field of [{ cursor: next_cursor }, { include_fleet_epochs: false }]) {
+        const args = { ...projection, ...field };
+        assert.equal(validator.check(args), false);
+        assert.equal((await panel(args)).structuredContent.error.code, "LARVA_BAD_INPUT");
+      }
+    }
+    assert.equal((await panel({ scope: "recent", cursor: next_cursor })).structuredContent.error.code, "LARVA_BAD_INPUT");
   });
 }));
 

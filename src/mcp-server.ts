@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { toErrorEnvelope } from "./core/errors.ts";
+import { resolveLarvaHome } from "./core/paths.ts";
 import { isRecord } from "./core/predicates.ts";
 import { SubagentSupervisor } from "./runtime/supervisor.ts";
 import { PersonaStore } from "./store/persona-store.ts";
+import { packageVersion } from "./surfaces/cli-commands.ts";
 import { createMcpTools } from "./surfaces/mcp-tools.ts";
 import { CODEX_INITIALIZE_INSTRUCTIONS, CODEX_PERSONA_URI_TEMPLATE, parsePersonaResourceUri, personaResourceUri } from "./ui/codex-mentions.ts";
 import { CODEX_PANEL_DISPLAY_MODES, CODEX_PANEL_URI, renderCodexPanelHtml } from "./ui/codex-panel-html.ts";
@@ -19,12 +21,13 @@ const maxIdBytes = 1024;
 const maxHeaderBytes = 8192;
 const maxConcurrentRequests = 128;
 const rootsTimeoutMs = 5000;
+const outputDrainTimeoutMs = 2000;
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const isId = (value: unknown): value is string | number | null =>
-  value === null || (typeof value === "string" && Buffer.byteLength(JSON.stringify(value)) <= maxIdBytes)
-  || (typeof value === "number" && Number.isFinite(value));
 type Framing = "line" | "length";
-type Id = string | number | null;
+type Id = string | number;
+const isId = (value: unknown): value is Id =>
+  (typeof value === "string" && value.length <= maxIdBytes && Buffer.byteLength(JSON.stringify(value)) <= maxIdBytes)
+  || (typeof value === "number" && Number.isSafeInteger(value));
 type Roots = { roots: { uri: string }[] };
 
 function encodeFrame(message: object, framing: Framing) {
@@ -74,10 +77,14 @@ function stdioReader(message: (body: Buffer, framing: Framing) => void) {
       const newline = chunk.indexOf(10, at);
       const end = newline < 0 ? chunk.length : newline;
       if (!append(chunk.subarray(at, end), length === undefined ? maxMessageBytes : maxHeaderBytes - headerBytes)) return false;
+      // Classify the accumulated line, not the latest chunk: a short prefix
+      // such as "Cont" does not yet select either framing.
+      const line = buffer.subarray(0, used);
+      const isLengthHeader = /^content-length:/i.test(line.toString("latin1", 0, 15));
+      if (isLengthHeader && used >= maxHeaderBytes) return false; // Reserve a byte for LF.
       if (newline < 0) break;
       at = newline + 1;
-      const line = buffer.subarray(0, used);
-      if (length === undefined && !/^content-length:/i.test(line.toString("latin1", 0, 15))) {
+      if (length === undefined && !isLengthHeader) {
         if (used === 0 || (used === 1 && line[0] === 13)) used = 0;
         else emit("line");
         continue;
@@ -100,13 +107,6 @@ function stdioReader(message: (body: Buffer, framing: Framing) => void) {
   return { feed, complete: () => used === 0 && length === undefined };
 }
 
-async function packageVersion(): Promise<string> {
-  if (typeof __LARVA_VERSION__ === "string") return __LARVA_VERSION__;
-  const manifest: unknown = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-  if (!isRecord(manifest) || typeof manifest.version !== "string") throw new Error("Package version is unavailable.");
-  return manifest.version;
-}
-
 const appMime = "text/html;profile=mcp-app";
 const apps = [
   { uri: CODEX_PANEL_URI, name: "Larva Subagents Panel", modes: CODEX_PANEL_DISPLAY_MODES, render: renderCodexPanelHtml },
@@ -127,14 +127,17 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
   }
   // Bundles use the supervisor's sibling JS entrypoints. Direct Node execution
   // uses the equivalent source siblings, not paths relative to src/runtime/.
-  const supervisor = new SubagentSupervisor({
-    env: { ...env, PATH: path.join(delimiter) },
+  const larvaHome = resolveLarvaHome(env);
+  const personas = new PersonaStore(larvaHome);
+  // The parallel supervisor step consumes this shared store via its options.
+  const options = {
+    home: larvaHome, personas, env: { ...env, PATH: path.join(delimiter) },
     ...(import.meta.url.endsWith(".ts") && {
       extension: fileURLToPath(new URL("./pi-extension.ts", import.meta.url)),
       preload: fileURLToPath(new URL("./child-rpc-preload.ts", import.meta.url)),
     }),
-  });
-  const personas = new PersonaStore(supervisor.home);
+  } satisfies NonNullable<ConstructorParameters<typeof SubagentSupervisor>[0]> & { personas: PersonaStore };
+  const supervisor = new SubagentSupervisor(options);
   const tools = createMcpTools(supervisor, personas, maxMessageBytes);
   let rootsSupported = false, closed = false, eof = false, failed = false, running = 0;
   let version: Promise<string> | undefined;
@@ -142,39 +145,44 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
   const pendingRoots = new Map<string, (value: unknown) => void>();
   const requests = new Map<Id, { controller: AbortController; work: Promise<void>; detachOnEof: boolean }>();
   let shutdown: Promise<void> | undefined;
-  const brokenOutput = Promise.withResolvers<void>();
+  const abandonOutput = Promise.withResolvers<void>();
 
   function stop(mode: "eof" | "signal" | "fault" | "output") {
-    if (mode === "fault" || mode === "output") failed = true;
-    if (mode === "output") brokenOutput.resolve();
+    if (mode === "fault" || mode === "output" || (mode === "signal" && stdout.writableLength > 0)) failed = true;
+    if (mode !== "eof") abandonOutput.resolve();
     if (mode !== "eof") closed = true;
-    stdin.pause();
     const pending = Array.from(requests.values());
     for (const request of pending) if (closed || request.detachOnEof) request.controller.abort();
     shutdown ??= (async () => {
       const [{ settled }] = await Promise.all([supervisor.shutdown(), ...pending.map(({ work }) => work)]);
-      if (!stdout.destroyed && stdout.writableLength) {
-        // Wait for a write callback behind all queued replies, not for process.exit().
-        await Promise.race([brokenOutput.promise, new Promise<void>(resolve => stdout.write("", () => resolve()))]);
+      if (!closed && stdout.writableLength > 0) {
+        // A callback behind the last queued reply also covers small writes
+        // below the high-water mark (which do not emit a drain event).
+        const flushed = Promise.withResolvers<void>();
+        const deadline = setTimeout(() => stop("output"), outputDrainTimeoutMs);
+        try {
+          stdout.write("", error => {
+            if (error) stop("output");
+            flushed.resolve();
+          });
+          await Promise.race([flushed.promise, abandonOutput.promise]);
+        } finally { clearTimeout(deadline); }
       }
       closed = true;
       stopped.resolve(settled && !failed ? 0 : 1);
     })().catch(stopped.reject);
   }
-  function send(message: { id: Id } & Record<string, unknown>, framing: Framing) {
+  function send(message: { id: Id | null } & Record<string, unknown>, framing: Framing) {
     if (closed) return;
     let output = encodeFrame(message, framing);
     if (output.bytes > maxMessageBytes) {
       const error = { code: -32603, message: "Response exceeds the transport limit." };
       output = encodeFrame({ id: message.id, error }, framing);
     }
-    if (stdout.writableLength > 0 && stdout.writableLength + output.bytes > maxMessageBytes) {
-      stop("fault");
-      return;
-    }
+    // Writable owns the reply queue; onReadable throttles further admission.
     stdout.write(output.frame);
   }
-  function rpcError(id: Id, code: number, message: string, framing: Framing, data?: unknown) {
+  function rpcError(id: Id | null, code: number, message: string, framing: Framing, data?: unknown) {
     send({ id, error: { code, message, data } }, framing);
   }
   function listRoots(framing: Framing, signal: AbortSignal): Promise<Roots> {
@@ -288,6 +296,7 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
       }
       return;
     }
+    if (id !== undefined && requests.has(id)) return rpcError(null, -32600, "Request ID is already in use", framing);
     if (typeof method !== "string") return rpcError(id ?? null, -32600, "Invalid Request", framing);
     if (id === undefined) {
       if (method === "notifications/cancelled" && isRecord(params) && isId(params.requestId)) {
@@ -296,7 +305,6 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
       return;
     }
     if (params !== undefined && !isRecord(params)) return rpcError(id, -32602, "Expected named parameters", framing);
-    if (requests.has(id)) return rpcError(null, -32600, "Request ID is already in use", framing);
     if (running >= maxConcurrentRequests) return rpcError(id, -32000, "Too many concurrent requests", framing);
     const controller = new AbortController(), { signal } = controller;
     const detachOnEof = method === "tools/call" && (params?.name === "larva_subagent" || params?.name === "larva_subagent_send" || params?.name === "larva_subagent_wait");
@@ -318,7 +326,15 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
     });
     requests.set(id, { controller, work, detachOnEof });
   });
-  const feed = (chunk: Buffer) => { if (!reader.feed(chunk)) stop("fault"); };
+  const onReadable = () => {
+    // Leave stdin in readable mode: pausing a flowing stdio socket would
+    // stop OS reads and hide a peer's EOF while stdout is blocked.
+    while (!closed && !eof && !stdout.writableNeedDrain) {
+      const chunk: Buffer | null = stdin.read();
+      if (chunk === null) break;
+      if (!reader.feed(chunk)) stop("fault");
+    }
+  };
   const onEnd = () => { eof = true; stop(reader.complete() ? "eof" : "fault"); };
   const onFault = () => stop("fault");
   const onClose = () => { if (!eof) onFault(); };
@@ -326,14 +342,14 @@ export async function runMcpServer(env: NodeJS.ProcessEnv = process.env): Promis
   const onSignal = () => stop("signal");
   const signals = ["SIGTERM", "SIGINT"] as const;
   for (const signal of signals) process.on(signal, onSignal);
-  stdout.on("error", onOutputError);
-  stdin.on("end", onEnd).on("close", onClose).on("error", onFault).on("data", feed);
+  stdout.on("error", onOutputError).on("close", onOutputError).on("drain", onReadable);
+  stdin.on("end", onEnd).on("close", onClose).on("error", onFault).on("readable", onReadable);
   if (stdin.readableEnded) onEnd();
   else if (stdin.destroyed) onClose();
   try { return await stopped.promise; }
   finally {
-    stdin.off("data", feed).off("end", onEnd).off("close", onClose).off("error", onFault);
-    stdout.off("error", onOutputError);
+    stdin.off("readable", onReadable).off("end", onEnd).off("close", onClose).off("error", onFault);
+    stdout.off("error", onOutputError).off("close", onOutputError).off("drain", onReadable);
     for (const signal of signals) process.off(signal, onSignal);
   }
 }

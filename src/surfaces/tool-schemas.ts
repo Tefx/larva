@@ -146,17 +146,26 @@ export const searchMentionsSchema = object({
 }, "query");
 
 const statusSchema = commonToolSchemas.larva_subagent_status;
+const panelQueryKeys = [...Object.keys(statusSchema.properties), "cursor", "include_fleet_epochs"];
 export const subagentPanelSchema = {
   ...statusSchema,
   properties: {
     ...statusSchema.properties,
+    cursor: described(text, "Continue a disk session listing after this cursor."),
+    include_fleet_epochs: described(boolean, "Include all live run epochs independently of the status limit."),
     run_epochs: described({ ...epochs, minItems: 1 }, "Pin refreshes to the exact run instances."),
     slice: described(object({
       task_id: taskId,
       run_epoch: runEpoch,
       source: described(choice("prompt", "output"), "Read the initial prompt or completion output."),
+      source_version: described(text, "Opaque source version returned by the previous slice."),
       offset: described(integer(0), "Zero-based code-point offset."),
       length: described(integer(1, maxSliceLength), "Maximum code points to return."),
     }, "task_id", "source"), "Read a bounded page from a run's prompt or output."),
   },
+  not: { anyOf: [
+    ...statusSchema.not.anyOf,
+    { required: ["slice", "run_epochs"] },
+    ...panelQueryKeys.flatMap(key => [{ required: ["slice", key] }, { required: ["run_epochs", key] }]),
+  ] },
 } satisfies Schema;

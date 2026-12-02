@@ -1,4 +1,5 @@
 import { lstat, readdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadLarvaConfig } from "../core/config.ts";
 import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
@@ -6,17 +7,15 @@ import { isValidProfileName, resolveModelRoute } from "../core/model-map.ts";
 import { getLarvaHomePaths, modelMapProfilePath, resolveBasePiAgentDir, resolveLarvaHome } from "../core/paths.ts";
 import type { DoctorReport, ModelMapDoc, PersonaSpec } from "../core/types.ts";
 import { discoverPiInstallation, loadModelRegistry } from "../runtime/pi-binary.ts";
-import { isErrno } from "../store/capsule.ts";
-import { entryExists, loadDiskModelMap, readBoundedRegularText } from "../store/model-map.ts";
+import { entryExists, isErrno, readTextIfPresent, verifyStateRootIfPresent } from "../store/bounded-read.ts";
+import { verifyBaseModelsForCapsule } from "../store/capsule.ts";
+import { loadDiskModelMap } from "../store/model-map.ts";
 import { PersonaStore } from "../store/persona-store.ts";
 
 type DoctorOptions = { env?: NodeJS.ProcessEnv; profile?: string };
 type Diagnostic = DoctorReport["diagnostics"][number];
 
-export async function readConfigTextIfPresent(path: string): Promise<string | undefined> {
-  if (await entryExists(path)) return readBoundedRegularText(path);
-  return undefined;
-}
+export { readTextIfPresent as readConfigTextIfPresent } from "../store/bounded-read.ts"; // [DEFER_TO_CONSOLIDATE]
 
 export async function runDoctor({ env = process.env, profile }: DoctorOptions = {}): Promise<DoctorReport> {
   const report: DoctorReport = {
@@ -36,7 +35,7 @@ export async function runDoctor({ env = process.env, profile }: DoctorOptions = 
 
   const paths = getLarvaHomePaths(home);
   try {
-    await loadLarvaConfig(home, readConfigTextIfPresent);
+    await loadLarvaConfig(home, readTextIfPresent);
   } catch (error) {
     diagnose(error, { path: paths.config });
   }
@@ -64,20 +63,39 @@ export async function runDoctor({ env = process.env, profile }: DoctorOptions = 
     diagnose(error, { path: paths.personas });
   }
 
-  for (const path of [paths.sessions, paths.capsules, paths.artifacts]) {
-    try {
-      const info = await lstat(path);
-      const mode = info.mode & 0o7777;
-      if (!info.isDirectory()) {
-        diagnose(new LarvaError("LARVA_CONFIG_INVALID", "Expected a real state directory."), { path });
-      } else if (mode !== 0o700) {
-        diagnose(new LarvaError("LARVA_CONFIG_INVALID", `Insecure directory permissions: expected 0700, found ${mode.toString(8).padStart(4, "0")}.`), { path });
-      }
-    } catch (error) {
-      if (!isErrno(error, "ENOENT")) {
-        diagnose(new LarvaError("LARVA_CONFIG_INVALID", "Cannot inspect state directory permissions."), { path });
+  if (personas.length === 0) {
+    const userHome = env.HOME || homedir();
+    for (const path of [join(userHome, ".larva", "registry"), join(userHome, ".pi", "larva")]) {
+      try {
+        if (await entryExists(path)) {
+          diagnose(new LarvaError("LARVA_CONFIG_INVALID",
+            `Legacy Larva store detected. Migrate your personas to ${paths.personas} using larva persona put.`), { path });
+        }
+      } catch {
+        diagnose(new LarvaError("LARVA_CONFIG_INVALID", "Cannot inspect the legacy Larva store."), { path });
       }
     }
+  }
+
+  try {
+    await verifyStateRootIfPresent(home);
+    for (const path of [paths.sessions, paths.capsules, paths.artifacts]) {
+      try {
+        const info = await lstat(path);
+        const mode = info.mode & 0o7777;
+        if (!info.isDirectory()) {
+          diagnose(new LarvaError("LARVA_CONFIG_INVALID", "Expected a real state directory."), { path });
+        } else if (mode !== 0o700) {
+          diagnose(new LarvaError("LARVA_CONFIG_INVALID", `Insecure directory permissions: expected 0700, found ${mode.toString(8).padStart(4, "0")}.`), { path });
+        }
+      } catch (error) {
+        if (!isErrno(error, "ENOENT")) {
+          diagnose(new LarvaError("LARVA_CONFIG_INVALID", "Cannot inspect state directory permissions."), { path });
+        }
+      }
+    }
+  } catch (error) {
+    diagnose(new LarvaError("LARVA_CONFIG_INVALID", error instanceof Error ? error.message : "Cannot inspect the state root."), { path: paths.state });
   }
 
   const defaultPath = paths.model_map;
@@ -110,11 +128,16 @@ export async function runDoctor({ env = process.env, profile }: DoctorOptions = 
     }
   }
 
+  const baseAgent = resolveBasePiAgentDir(env);
+  const baseModels = await verifyBaseModelsForCapsule(baseAgent).then(() => true, error => {
+    diagnose(error, { path: join(baseAgent, "models.json") });
+    return false;
+  });
   try {
     const pi = await discoverPiInstallation(env);
     report.pi = { path: pi.path, ...(pi.version === undefined ? {} : { version: pi.version }) };
-    if (selected !== undefined && personas.length) {
-      const findModel = await loadModelRegistry(pi, resolveBasePiAgentDir(env));
+    if (baseModels && selected !== undefined && personas.length) {
+      const findModel = await loadModelRegistry(pi, baseAgent);
       for (const persona of personas) {
         try {
           const route = resolveModelRoute(persona.model, selected.map);

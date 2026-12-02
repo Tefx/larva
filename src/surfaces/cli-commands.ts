@@ -4,11 +4,12 @@ import { loadLarvaConfig } from "../core/config.ts";
 import { LarvaError, exitCodeForError, isLarvaError, toErrorEnvelope, toSuccessEnvelope, type CliErrorEnvelope } from "../core/errors.ts";
 import { resolveLarvaHome } from "../core/paths.ts";
 import type { DoctorReport, GcConfig, PersonaSpec, PersonaSummary } from "../core/types.ts";
+import { readTextIfPresent } from "../store/bounded-read.ts";
 import * as capsules from "../store/capsule.ts";
 import { runGc } from "../store/gc.ts";
 import { PersonaStore } from "../store/persona-store.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
-import { readConfigTextIfPresent, runDoctor } from "./doctor.ts";
+import { runDoctor } from "./doctor.ts";
 
 type CliDeps = {
   runMcp: () => void | number | Promise<void | number>;
@@ -153,10 +154,10 @@ async function gcCommand(args: string[], env: NodeJS.ProcessEnv, emit: Emit): Pr
   if (values["max-age"] !== undefined) overrides.max_age_days = decimalInteger(values["max-age"], "max-age");
   if (values["max-bytes"] !== undefined) overrides.max_bytes = decimalInteger(values["max-bytes"], "max-bytes");
   const home = resolveLarvaHome(env);
-  const { gc } = await loadLarvaConfig(home, readConfigTextIfPresent);
+  const { gc } = await loadLarvaConfig(home, readTextIfPresent);
   const dryRun = values["dry-run"];
   const report = await runGc({ ...gc, ...overrides, dry_run: dryRun,
-    leases: createSessionLeaseStore(home, capsules), capsules,
+    leases: createSessionLeaseStore(home), capsules,
   });
   emit(report, result => [
     `${dryRun ? "Dry run: would delete" : "Cleanup applied: deleted"} ${result.deleted_sessions} session(s), ${result.deleted_artifacts} artifact(s), and ${result.deleted_capsules} capsule(s).`,
@@ -177,7 +178,7 @@ function doctorSummary(report: DoctorReport): string {
   ].join("\n");
 }
 
-async function packageVersion(): Promise<string> {
+export async function packageVersion(): Promise<string> {
   if (typeof __LARVA_VERSION__ === "string") return __LARVA_VERSION__;
   // Direct source execution has no build define. Do not bundle the manifest.
   const manifest: unknown = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));

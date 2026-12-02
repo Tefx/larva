@@ -368,6 +368,61 @@ test("doctor distinguishes a missing persona directory from a dangling link and 
   });
 });
 
+test("doctor rejects an invalid state root without following it and checks base models without personas", async () => {
+  await fixture(async ({ home, root, env }) => {
+    const state = join(home, "state"), outside = join(root, "outside");
+    const base = join(root, "base"), models = join(base, "models.json");
+    const supplied = { ...env, LARVA_PI_BASE_AGENT_DIR: "~/base" };
+    await mkdir(join(outside, "sessions"), { recursive: true }); // Invalid mode if doctor followed the link.
+    await mkdir(base);
+    await symlink(outside, state);
+    await symlink(join(base, "missing.json"), models);
+    for (const kind of ["link", "file"] as const) {
+      if (kind === "file") {
+        await rm(state);
+        await writeFile(state, "not a state directory");
+      }
+      const details = (await failure(["doctor"], supplied, 1, "LARVA_CONFIG_INVALID")).details as DoctorReport;
+      assert.equal(details.personas_checked, 0);
+      assert.deepEqual(details.diagnostics.map(({ code, path }) => [code, path]),
+        [["LARVA_CONFIG_INVALID", state], ["LARVA_CONFIG_INVALID", models]]);
+      assert.match(details.diagnostics[1].message, /readable regular file of at most 1 MiB/);
+    }
+    await rm(state);
+    await rm(models);
+    await writeFile(models, " ".repeat(1_048_577));
+    const oversized = await runDoctor({ env: supplied });
+    assert.deepEqual(oversized.diagnostics.map(({ path }) => path), [models]);
+    await registry(base);
+    assert.equal((await success<DoctorReport>(["doctor"], supplied)).ok, true);
+    assert.deepEqual(await readdir(home), []);
+  });
+});
+
+test("doctor reports legacy migration only when there are zero valid personas", async () => {
+  await fixture(async ({ root, home, agent, env }) => {
+    const legacy = [join(root, ".larva", "registry"), join(root, ".pi", "larva")];
+    for (const path of legacy) await mkdir(path, { recursive: true });
+    const personas = join(home, "personas");
+    const definition = join(personas, "alice.json");
+    await mkdir(personas);
+    await writeFile(definition, "{");
+    const report = await runDoctor({ env });
+    assert.equal(report.ok, false);
+    assert.equal(report.personas_checked, 0);
+    assert.deepEqual(report.diagnostics.slice(1).map(({ path, code }) => [path, code]),
+      legacy.map(path => [path, "LARVA_CONFIG_INVALID"]));
+    for (const { message } of report.diagnostics.slice(1)) {
+      assert.match(message, /Legacy Larva store.*Migrate.*larva persona put/);
+      assert.ok(message.includes(personas));
+    }
+    await writeJson(definition, persona("alice"));
+    await registry(agent);
+    assert.equal((await success<DoctorReport>(["doctor"], env)).personas_checked, 1);
+    for (const path of legacy) assert.ok((await lstat(path)).isDirectory());
+  });
+});
+
 test("doctor rejects invalid home and named profile and reports an unavailable Pi installation", async () => {
   await fixture(async ({ home, env }) => {
     const invalidHome = { ...env, LARVA_HOME: "relative" };
