@@ -162693,7 +162693,7 @@ phases:
     claimed_at: '2026-12-02T18:02:02.010628Z'
   - id: larva_0_9_native_substrate_debloat.ui_and_panel_surface_debloat
     name: Codex panel, Pi TUI chrome, and MCP panel schema de-bloat (P8/P9/P11)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162783,6 +162783,14 @@ phases:
     agent: frontend-engineer
     claimed_by: frontend-engineer
     claimed_at: '2026-12-02T18:02:02.011300Z'
+    done_at: '2026-12-02T18:12:55.796479+00:00'
+    evidence: Completed P8/P9/P11 UI and panel surface de-bloat (`src/surfaces/mcp-tools.ts`,
+      `src/surfaces/tool-schemas.ts`, `src/ui/codex-panel-html.ts`, `src/ui/pi-message-views.ts`,
+      `src/ui/pi-subagent-console-tui.ts`, `src/ui/pi-tui-chrome.ts`) and updated
+      `tests/integration/mcp-server-surface.test.ts` + `tests/unit/codex-ui-and-plugin.test.ts`.
+      Fast-forwarded onto `v0.9` at `30799802`. Verified `node scripts/build.mjs --dist-only
+      && npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts tests/integration/mcp-server-surface.test.ts`
+      (46 passed, 0 failed, 0 skipped, including headless Chrome) and `git diff --check`.
   - id: larva_0_9_native_substrate_debloat.supervisor_capsule_preload_and_rpc_debloat
     name: Supervisor, capsule, preload, RPC, and model-map de-bloat (P1/P4/P6/P10/P11)
     status: pending
