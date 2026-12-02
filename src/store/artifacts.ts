@@ -41,7 +41,7 @@ export function readRunTextSlice(text: string, query: SliceRange): RunTextSliceR
   return slice.result();
 }
 
-/** Read a bounded slice; when given a published reference, verify the whole file on every page. */
+/** Read only through the requested page and its lookahead, checking the published size at open. */
 export async function readArtifactSlice(
   home: string, path: string, query: SliceRange, expected?: Pick<ArtifactRef, "bytes" | "sha256">,
 ): Promise<RunTextSliceResult> {
@@ -56,24 +56,18 @@ export async function readArtifactSlice(
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
       const before = await file.stat({ bigint: true });
-      if (!before.isFile() || (expected && (expected.sha256 === undefined
-          || !Number.isSafeInteger(expected.bytes) || before.size !== BigInt(expected.bytes)))) return { state: "unavailable" };
-      const hash = expected && createHash("sha256");
-      let complete = false;
+      if (!(before.isFile() && (!expected || (Number.isSafeInteger(expected.bytes) && before.size === BigInt(expected.bytes))))) {
+        return { state: "unavailable" };
+      }
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       const buffer = Buffer.alloc(16_384);
       for (let remaining = before.size; remaining > 0n;) {
         const { bytesRead } = await file.read(buffer, 0, remaining < buffer.length ? Number(remaining) : buffer.length, null);
         if (bytesRead === 0) return { state: "unavailable" };
         remaining -= BigInt(bytesRead);
-        const chunk = buffer.subarray(0, bytesRead);
-        hash?.update(chunk);
-        if (!complete) complete = slice.add(decoder.decode(chunk, { stream: remaining > 0n }));
-        if (complete && !hash) break;
+        if (slice.add(decoder.decode(buffer.subarray(0, bytesRead), { stream: remaining > 0n }))) break;
       }
-      if (hash && hash.digest("hex") !== expected?.sha256) return { state: "unavailable" };
-      const after = await file.stat({ bigint: true });
-      if (before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs) return slice.result();
+      return slice.result();
     } finally {
       await file.close();
     }

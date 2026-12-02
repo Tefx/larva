@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -322,10 +322,16 @@ test("GC and lease contenders preserve a crashed ancestor until the full linked 
     assert.equal((await capsules.inspectCapsule(paths.home, local.root, ancestor.pid, "live"))?.all_exited, true);
     assert.equal((await leases.inspect(task)).disposition, "stale");
     await localLease.release();
-    const absent = join(grandchild.root, "descendants", "missing-intent.json");
-    await capsules.writeMetadata(absent, { capsule_root: join(paths.capsules, `child-${leaf.pid}-f00`) });
-    assert.equal((await leases.inspect(task)).disposition, "uncertain");
-    await rm(absent);
+    // An intent-only link still needs its capsule, even when that capsule is
+    // independently proven dead. Reaping it first would strand the ancestor lease.
+    assert.equal((await capsules.inspectCapsule(paths.home, grandchild.root))?.all_exited, true);
+    const moved = join(paths.home, "temporarily-detached-capsule");
+    await rename(grandchild.root, moved);
+    try {
+      assert.equal((await leases.inspect(task)).disposition, "uncertain");
+    } finally {
+      await rename(moved, grandchild.root);
+    }
     const after = await runGc({ ...gc, dry_run: true });
     assert.equal(after.deleted_sessions, 1);
     assert.deepEqual(await fileNames(paths.capsules), allCapsules);

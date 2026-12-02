@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { mkdir, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, mkdir, open, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isLarvaError, LarvaError, type ErrorInfo } from "../core/errors.ts";
@@ -179,6 +179,10 @@ async function readPersonaFile(path: string, installed = false) {
   }
 }
 
+function fingerprint(format: PersonaInputFormat, { dev, ino, size, mtimeNs, ctimeNs }: BigIntStats): string {
+  return `${format}:${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+}
+
 function parseFile(bytes: Buffer, path: string): PersonaSpec {
   let text: string;
   try {
@@ -215,8 +219,6 @@ async function loadInput(target: string, { prune, stdinText }: PersonaPutOptions
         if (batch[i - 1].id === batch[i].id && isValidPersonaId(batch[i].id)) throw conflict(batch[i].id);
       }
       files = batch.map(file => file.path);
-    } else if (!(await readdir(dirname(target))).includes(basename(target))) {
-      throw new LarvaError("LARVA_PERSONA_INVALID", `Persona filename must match ${basename(target)} exactly.`);
     }
   } catch (error) {
     if (isLarvaError(error)) throw error;
@@ -318,29 +320,32 @@ export class PersonaStore {
         }
         if (found.length > 1) throw conflict(id);
         const [{ path, format }] = found;
-        const read = await readPersonaFile(path, true).catch(error => { if (!isMissing(error)) throw error; });
-        if (!read) {
+        try {
+          const info = await lstat(path, { bigint: true }).catch(error => {
+            if (isMissing(error)) throw error;
+            throw unreadable(path);
+          });
+          if (!info.isFile() || info.size > MAX_PERSONA_BYTES) throw unreadable(path);
+          const cached = this.#cache.get(id);
+          if (cached?.fingerprint === fingerprint(format, info)) return structuredClone(cached.spec);
+          // On a miss use the opened descriptor's metadata: rename may have
+          // replaced the file between lstat and open.
+          const { bytes, metadata } = await readPersonaFile(path, true);
+          const spec = parseFile(bytes, path);
+          this.#cache.delete(id);
+          if (this.#cache.size === maxCachedPersonas) {
+            const oldest = this.#cache.keys().next();
+            if (!oldest.done) this.#cache.delete(oldest.value);
+          }
+          this.#cache.set(id, { fingerprint: fingerprint(format, metadata), spec });
+          return structuredClone(spec);
+        } catch (error) {
+          if (!isMissing(error)) throw error;
           // Put publishes the replacement before unlinking the old format. Re-read
           // the directory rather than mixing pathname probes from two generations.
           if (retries === 3) throw notFound(id);
           names = await personaNames(this.#directory);
-          continue;
         }
-        const { bytes, metadata } = read;
-        // Stat alone cannot detect same-size edits with restored timestamps. Hash the bytes
-        // from the same descriptor as the metadata before reusing a parsed Persona.
-        const hash = createHash("sha256").update(bytes).digest("hex");
-        const fingerprint = `${format}:${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${hash}`;
-        const cached = this.#cache.get(id);
-        if (cached?.fingerprint === fingerprint) return structuredClone(cached.spec);
-        const spec = parseFile(bytes, path);
-        this.#cache.delete(id);
-        if (this.#cache.size === maxCachedPersonas) {
-          const oldest = this.#cache.keys().next();
-          if (!oldest.done) this.#cache.delete(oldest.value);
-        }
-        this.#cache.set(id, { fingerprint, spec });
-        return structuredClone(spec);
       }
     } catch (error) {
       this.#cache.delete(id);

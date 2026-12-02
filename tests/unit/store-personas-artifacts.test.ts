@@ -176,7 +176,7 @@ test("partial prune identifies completed writes, unlinks and the failing entry",
   assert.equal((await store.get("keep")).id, "keep");
 }));
 
-test("cached parses observe same-stat edits, inode replacement and format changes", () => fixture(async (_, store, personas) => {
+test("cached parses observe ctime changes, inode replacement and format changes", () => fixture(async (_, store, personas) => {
   const path = join(personas, "cache.json");
   const timestamp = 1_700_000_000;
   await writeFile(path, json("cache", "red"));
@@ -247,15 +247,21 @@ test("artifact and inline pages count code points across UTF-8 read boundaries",
   assert.deepEqual(await readArtifactSlice(home, path, query), expected);
   assert.deepEqual(await readArtifactSlice(home, path, query, ref), expected);
   assert.deepEqual(await readArtifactSlice(home, path, { length: 1 }, { ...ref, bytes: ref.bytes + 1 }), { state: "unavailable" });
-  assert.deepEqual(await readArtifactSlice(home, path, { length: 1 }, { bytes: ref.bytes }), { state: "unavailable" });
+  assert.deepEqual(await readArtifactSlice(home, path, { length: 1 }, { bytes: ref.bytes }), readRunTextSlice(full, { length: 1 }));
+  assert.deepEqual(await readArtifactSlice(home, path, query, { bytes: Number.MAX_SAFE_INTEGER + 1 }), { state: "unavailable" });
   const tail = { offset: 36_384, length: 3 };
   assert.deepEqual(await readArtifactSlice(home, path, tail, ref), { state: "ok", text: "end", offset: 36_384, length: 3 });
   assert.deepEqual(await readArtifactSlice(home, path, { length: 4_001 }), { state: "unavailable" });
   // Mutate a byte beyond the first page's read buffer without changing the file size.
   await writeFile(path, `${full.slice(0, -1)}x`);
   assert.equal((await stat(path)).size, ref.bytes);
-  assert.deepEqual(await readArtifactSlice(home, path, query), expected);
-  assert.deepEqual(await readArtifactSlice(home, path, query, ref), { state: "unavailable" });
+  assert.deepEqual(await readArtifactSlice(home, path, query, ref), expected);
+  assert.deepEqual(await readArtifactSlice(home, path, tail, ref), { state: "ok", text: "enx", offset: 36_384, length: 3 });
+  // A malformed final byte fails a tail read, but is beyond the early page's lookahead.
+  const invalidTail = Buffer.from(full);
+  invalidTail[invalidTail.length - 1] = 0xff;
+  await writeFile(path, invalidTail);
+  assert.deepEqual(await readArtifactSlice(home, path, query, ref), expected);
   assert.deepEqual(await readArtifactSlice(home, path, tail, ref), { state: "unavailable" });
   const alias = join(dirname(path), "alias.txt");
   await symlink(path, alias);
@@ -355,9 +361,9 @@ test("case aliases cannot be read, overwritten, or unlinked as canonical persona
   await assert.rejects(store.get("alpha"), foldsCase
     ? { code: "LARVA_PERSONA_INVALID", message: /match alpha\.json exactly/ }
     : { code: "LARVA_PERSONA_NOT_FOUND" });
-  await assert.rejects(store.validate(alias), foldsCase
-    ? { code: "LARVA_PERSONA_INVALID", message: /match alpha\.json exactly/ }
-    : { code: "LARVA_PERSONA_INVALID", message: /Cannot read persona input/ });
+  // A directly supplied input follows the filesystem lookup; installed names are exact.
+  if (foldsCase) assert.equal((await store.validate(alias))[0].id, "alpha");
+  else await assert.rejects(store.validate(alias), { code: "LARVA_PERSONA_INVALID", message: /Cannot read persona input/ });
   assert.deepEqual(await store.list(), []);
   assert.equal(store.diagnostics[0]?.message, "Invalid persona filename stem.");
   await assert.rejects(store.rm(["alpha"]), { code: "LARVA_PERSONA_NOT_FOUND" });

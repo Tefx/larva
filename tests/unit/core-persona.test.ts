@@ -225,6 +225,21 @@ test("both representations normalize only description and prompt and preserve sp
   }
 });
 
+test("persona admission reserves Larva comment markers in both text fields and formats", () => {
+  for (const marker of ["<!--larva:", "<!--\t \r\nlarva:"]) {
+    const text = `Before ${marker}example --> after`;
+    for (const field of ["description", "prompt"]) {
+      invalid(() => parsePersonaInput(json({ [field]: text })), field);
+    }
+    invalid(() => parsePersonaFile(md(basicHeader, text), "/tmp/review-2.md"));
+    const header = `description: ${JSON.stringify(text)}\nmodel: provider/model`;
+    invalid(() => parsePersonaFile(md(header), "/tmp/review-2.md"));
+  }
+  const ordinary = "<!-- ordinary comment --> larva:";
+  assert.equal(parsePersonaInput(json({ prompt: ordinary })).prompt, ordinary);
+  assert.equal(parsePersonaFile(md(basicHeader, ordinary), "/tmp/review-2.md").prompt, ordinary);
+});
+
 test("Persona admission rejects lone UTF-16 surrogates without rejecting supplementary characters", () => {
   for (const surrogate of ["\uD800", "\uDFFF"]) {
     for (const fields of [

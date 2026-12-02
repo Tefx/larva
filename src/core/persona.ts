@@ -30,6 +30,7 @@ function normalizeText(value: unknown, field: "description" | "prompt"): string 
   if (!isWellFormedString(value)) invalid(`${field} must be a non-empty, well-formed string.`);
   const normalized = value.replace(/\r\n?/g, "\n").trim();
   if (!normalized) invalid(`${field} must be a non-empty string.`);
+  if (/<!--\s*larva:/.test(normalized)) invalid(`${field} contains a reserved Larva comment marker.`);
   return normalized;
 }
 
