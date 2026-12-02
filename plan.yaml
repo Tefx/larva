@@ -162143,7 +162143,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.fix_gate_schema_slices_and_fleet_map
     name: Fix persona_id schema maxLength, artifact slice source_version, and starting-fleet
       profile snapshot
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162215,6 +162215,8 @@ phases:
     - design/larva-0.9-architecture.md
     - docs/reference/INTERFACES.md
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T08:10:28.305415Z'
   - id: larva_0_9_pre_cutover_closure.fix_gate_tui_slice_and_chromium_e2e
     name: Fix TUI disk-prompt source_version pagination, Chromium workbench E2E timeout,
       and rebuild bundles
