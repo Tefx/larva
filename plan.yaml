@@ -162317,7 +162317,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.fix_legacy_disk_prompt_version_bound
     name: Restrict legacy prompt slice delegation to epoch-pinned runs and rebuild
       bundles
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162383,3 +162383,5 @@ phases:
     - src/runtime/supervisor.ts
     - tests/unit/supervisor.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T08:43:50.219451Z'
