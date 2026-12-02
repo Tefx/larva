@@ -160615,7 +160615,7 @@ phases:
       - npm pack --dry-run -> 7 files; 0 pi-tui in .mjs; 0 YAML in child-rpc-preload.mjs.'
 - id: larva_0_9_pre_cutover_closure
   name: Larva 0.9.0 Pre-Cutover Unanchored Audit Closure & Simplification
-  status: pending
+  status: in_progress
   gate: Terminal FULL acceptance gate (larva_0_9_pre_cutover_closure.phase_full_acceptance_gate)
     emits gate.report.v2 PASS over 02715f9b..HEAD with clean npm run typecheck + npm
     run build, exact 7-file npm pack --dry-run, zero @earendil-works/pi-tui references
@@ -160653,7 +160653,7 @@ phases:
   steps:
   - id: larva_0_9_pre_cutover_closure.core_predicates_paths_errors_redact_types
     name: Consolidate core predicates, paths, redaction, legacy errors, and seam types
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -160737,9 +160737,11 @@ phases:
     - src/core/types.ts
     - tests/unit/foundation-schema.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:18:53.230963Z'
   - id: larva_0_9_pre_cutover_closure.store_process_identity_and_bounded_read
     name: Implement store process identity and authoritative bounded-read helpers
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -160809,6 +160811,8 @@ phases:
     - design/larva-0.9-architecture.md
     - src/store/bounded-read.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-02T05:18:53.231759Z'
   - id: larva_0_9_pre_cutover_closure.core_persona_config_and_model_map_cleanup
     name: Clean up core persona, config, digest, frontmatter, and model-map exports
     status: pending
