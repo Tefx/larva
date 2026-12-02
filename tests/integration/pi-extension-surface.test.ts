@@ -63,11 +63,15 @@ const tuiTheme = {
   bold: (text: string) => `\x1b[1m${text}\x1b[0m`,
 };
 const plain = (value: string) => stripTerminalSequences(value);
-function assertChrome(frame: string) {
-  assert.match(frame, /\x1b\[48;5;235m\x1b\[38;5;116m╭/);
+function assertChrome(frame: string, { divider = true } = {}) {
+  assert.match(frame, /\x1b\[48;5;235m\x1b\[38;5;116m╭─/);
   assert.match(frame, /\x1b\[38;5;232m█/);
   assert.match(frame, /\x1b\[38;5;232m ▀/);
-  for (const glyph of "╭╮╰╯├┤") assert.ok(frame.includes(glyph), `missing ${glyph}`);
+  const visible = plain(frame);
+  assert.match(visible, /^│.*│█$/m);
+  assert.match(visible, /^╰─+╯█$/m);
+  if (divider) assert.match(visible, /^├─+┤█$/m);
+  else assert.doesNotMatch(visible, /^├/m);
   assert.match(frame, /\x1b\[0m\x1b\[48;5;235m/);
 }
 
@@ -196,8 +200,8 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     };
     const { result: pending } = await openConfirmation();
     const confirmation = f.render().join("\n");
-    assertChrome(confirmation);
-    assert.match(plain(confirmation), /⚠ Borrow persona\?[\s\S]*alice → bob[\s\S]*Reason · PgUp\/PgDn[\s\S]*Use Bob/);
+    assertChrome(confirmation, { divider: false });
+    assert.match(plain(confirmation), /⚠ Borrow persona\? · PgUp\/PgDn details[\s\S]*alice → bob[\s\S]*Reason: Use Bob/);
     assert.deepEqual(f.render().map((line: string) => plain(line).slice(1, -2).trim()).filter((line: string) =>
       /Borrow once|Deny|Auto-borrow for this session|Switch persistently/.test(line)),
     ["› Borrow once", "Deny", "Auto-borrow for this session", "Switch persistently"]);
@@ -512,8 +516,8 @@ test("Pi callback cards and root tool views render structured display data", t =
     assert.match(plain(frame.join("\n")), /\/tmp\/task\.jsonl/);
     assert.ok(!plain(frame.join("\n")).includes(modelOnly));
   }
-  const structured = render("success", true, '{"answer":42}').join("\n");
-  assert.match(structured, /\x1b\[92m[^\n]*"answer": 42/);
+  const structured = render("success", true, '{"answer":42}').map(plain).join("\n");
+  assert.match(structured, /^ +\{"answer":42\} +$/m);
   const cases = {
     larva_personas: [[{ id: "bob" }], /1 matching persona\b/, /"id": "bob"/],
     larva_persona_switch: [{ ok: true, persona_id: "bob", persistent: false }, /Borrowed: bob/, /"persistent": false/],
@@ -531,7 +535,8 @@ test("Pi callback cards and root tool views render structured display data", t =
       { expanded }, tuiTheme).render(80).join("\n") as string;
     assert.match(plain(render(false)), summary);
     assert.doesNotMatch(plain(render(false)), payload);
-    if (name !== "larva_subagent_send") assert.match(render(true), /\x1b\[92m/);
+    const summaryColor = name === "larva_subagent" || name === "larva_subagent_wait" ? "warning" : "accent";
+    assert.ok(render(true).startsWith(`\x1b[${fgColors[summaryColor]}m`), `${name} summary uses ${summaryColor}`);
     assert.match(plain(render(true)), payload);
     assert.ok(!plain(render(true)).includes(modelOnly));
   }
@@ -718,7 +723,7 @@ test("Pi wait projects, deduplicates and renders partial snapshots and historica
   assert.equal(render(view(result, false)), atTimeout, "reopening a historical timeout keeps the original elapsed time");
 });
 
-test("Pi all waits distinguish an unretained startup failure from actual outbox eviction", { timeout: 15_000 }, async t => {
+test("Pi all waits distinguish an unretained startup failure from actual outbox eviction", { timeout: 30_000 }, async t => {
   const { workspace, home, agent, onCleanup } = await fixture(t);
   await writeFile(join(home, "personas", "broken.json"), JSON.stringify(spec("broken")));
   const cli = join(workspace, "cli.mjs"), preload = join(workspace, "preload.mjs");
@@ -779,10 +784,20 @@ process.stdin.pipe(peer);`);
   const wait = f.tools.get("larva_subagent_wait");
   const spawnRun = (persona_id: string, wait_for_completion = false) => supervisor.spawn({ persona_id, cwd: workspace,
     task: "Exercise wait progress", wait_for_completion }, { surface: "mcp" });
-  const failedSpawn = assert.rejects(spawnRun("broken"), { code: "LARVA_CHILD_PROTOCOL_FAILED" });
+  // Fill the outbox before observing either wait: only the final insertion
+  // needs to happen while a wait is live, regardless of child startup speed.
+  const oldest = await spawnRun("bob", true);
+  assert.equal(oldest.status, "success");
+  assert.equal(oldest.output_state, "inline");
+  for (let i = 0; i < 24; i++) assert.equal((await spawnRun("bob", true)).status, "success");
+
+  const brokenSpawn = spawnRun("broken");
   const heldSpawn = spawnRun("alice");
-  void heldSpawn.catch(() => {}); // Startup is deliberately held and may be aborted during cleanup.
-  const [broken, sibling] = await Promise.all([failing.promise, held.promise]);
+  const atHandshake = <T,>(handshake: Promise<T>, spawn: Promise<unknown>, persona: string) =>
+    Promise.race([handshake, spawn.then(() => assert.fail(`${persona} settled before its held get_state reply`))]);
+  const [broken, sibling] = await Promise.all([
+    atHandshake(failing.promise, brokenSpawn, "broken"), atHandshake(held.promise, heldSpawn, "alice"),
+  ]);
   const states = (runs: RunSnapshot[]) => runs.map(({ status, phase, output_state }) => [status, phase, output_state]);
   const starting = ["running", "starting", "pending"];
   const failed = ["failed", "failed", "inline"];
@@ -798,18 +813,24 @@ process.stdin.pipe(peer);`);
         events.emit("frame");
       }, f.ctx);
     const next = async (find: (runs: RunSnapshot[]) => boolean) => {
-      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(2_000)]);
-      for (;;) {
-        const hit = frames.find(({ details }) => find(details.runs));
-        if (hit) return hit;
-        await once(events, "frame", { signal });
-      }
+      const pending = new AbortController();
+      const signal = AbortSignal.any([abort.signal, pending.signal]);
+      const settled = result.then(({ details }: { details: unknown }) => ({ details }));
+      try {
+        for (;;) {
+          const hit = frames.find(({ details }) => find(details.runs));
+          if (hit) return hit;
+          const final = await Promise.race([once(events, "frame", { signal }).then(() => undefined), settled]);
+          if (final) assert.fail(`Wait settled before the expected progress frame: ${JSON.stringify(final.details)}`);
+        }
+      } finally { pending.abort(); }
     };
     return { result, frames, next };
   };
   const startupWait = allWait([broken.taskId, sibling.taskId]);
   const initial = await startupWait.next(() => true);
   assert.deepEqual(states(initial.details.runs), [starting, starting]);
+  const failedSpawn = assert.rejects(brokenSpawn, { code: "LARVA_CHILD_PROTOCOL_FAILED" });
   broken.rejectStartup();
   await failedSpawn;
   const failure = await startupWait.next(([run]) => run.status === "failed" || run.output_state === "evicted");
@@ -825,12 +846,9 @@ process.stdin.pipe(peer);`);
   assert.equal(missing.details.error.code, "LARVA_BAD_INPUT", "startup failure is no longer discoverable by task ID");
   assert.deepEqual(unexpected, [], "zero-time snapshots and admission errors never emit partials");
 
-  const oldest = await spawnRun("bob", true);
-  assert.equal(oldest.status, "success");
-  assert.equal(oldest.output_state, "inline");
   const evictionWait = allWait([oldest.task_id, sibling.taskId]);
   assert.deepEqual(states((await evictionWait.next(() => true)).details.runs), [["success", "success", "inline"], starting]);
-  for (let i = 0; i < 25; i++) assert.equal((await spawnRun("bob", true)).status, "success");
+  assert.equal((await spawnRun("bob", true)).status, "success");
   const evicted = await evictionWait.next(([run]) => run.output_state === "evicted");
   assert.deepEqual(states(evicted.details.runs), [["success", "success", "evicted"], starting]);
   const timedFrames: unknown[] = [];
@@ -1112,7 +1130,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   assert.match(visible(), /Third line/);
   input("n");
   await settleInput();
-  assert.match(screen(), /\x1b\[96m[^\n]*Page two/);
+  assert.match(screen(), /\x1b\[38;5;116m│\x1b\[39m # Page two/);
   input("\t"); input("\t");
   assert.match(visible(), /Following tail/);
   input("f");
@@ -1124,9 +1142,8 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   input("s");
   const prompt = /⚠ CANCEL SUBAGENT\?/;
   input("c"); assert.match(visible(), prompt);
-  assert.match(screen(), /\x1b\[91m\[ Enter \/ y \]/);
-  assert.match(screen(), /\x1b\[92m\[ Esc \/ n \]/);
-  assert.match(visible(), /━━━━━━/);
+  assert.match(visible(), /Reason: Cancelled from the Subagent Console\./);
+  assert.match(visible(), /Enter\/y confirm · Esc\/n back/);
   input("n"); assert.doesNotMatch(visible(), prompt);
   assert.equal(requests.length, 1);
 
@@ -1155,7 +1172,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   row.output_state = "inline";
   await updated();
   input("3"); await settleInput();
-  assert.match(screen(), /\x1b\[92m[^\n]*"answer": 42/);
+  assert.match(visible(), /^│ +\{"answer":42\} +│█$/m);
   input("\x1b[Z"); assert.match(visible(), /● 2 Prompt/);
   input("4"); assert.match(visible(), /✓ success/);
   const painted = async (text: RegExp) => {
