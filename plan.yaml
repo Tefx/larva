@@ -163419,7 +163419,7 @@ phases:
       failed, 0 skipped).'
   - id: larva_0_9_native_substrate_debloat.fix_gc_malformed_manifest_and_codex_build_paths
     name: Fix GC malformed descendant JSON isolation and Codex worktree build paths
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -163516,3 +163516,11 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T19:22:21.967328Z'
+    done_at: '2026-12-02T19:25:37.212262+00:00'
+    evidence: 'Distinguished readable-but-malformed descendant JSON (`SyntaxError`
+      -> marks only that capsule `unreconciled` without blocking unrelated dead capsule
+      GC) from filesystem read errors (`EACCES` -> `unknownReferences`) in `src/store/capsule.ts`
+      + `src/store/gc.ts`, added regression test in `tests/unit/store-leases-gc.test.ts`
+      (failed before fix, passed after: 22/22 + 60/60 store/supervisor tests), and
+      rebuilt `plugins/codex/dist/` with worktree-local `npm ci --offline` so 0 `../../../node_modules`
+      paths remain. Fast-forwarded onto `v0.9` at `6ec9b248`.'
