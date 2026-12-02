@@ -10141,6 +10141,12 @@ async function diskPrompt(home, query) {
     await file.close();
   }
 }
+function versionedMemorySlice(text2, epoch, query) {
+  const source_version = `${query.source}:${epoch}`;
+  if (query.source_version !== void 0 && query.source_version !== source_version) return { state: "unavailable" };
+  const page = readRunTextSlice(text2, query);
+  return page.state === "ok" ? { ...page, source_version } : page;
+}
 async function terminateDescendants(home, root, rpc, stopping) {
   const census = async () => {
     const { identities, complete } = await inspectDescendantPids(home, root);
@@ -11037,7 +11043,7 @@ var SubagentSupervisor = class {
       if (source === "prompt") {
         if (snapshot) {
           const text2 = local?.prompt ?? this.#fleet.outbox.prompt(snapshot.run_epoch);
-          return text2 === void 0 || query.source_version !== void 0 ? unavailable : readRunTextSlice(text2, query);
+          return text2 === void 0 ? unavailable : versionedMemorySlice(text2, snapshot.run_epoch, query);
         }
         if (run_epoch === void 0 && exists && await this.#leases.diskLockState(task_id) === "unlocked") {
           const page = await diskPrompt(this.home, query);
@@ -11045,8 +11051,10 @@ var SubagentSupervisor = class {
         }
       }
       if (source === "output") {
-        if (snapshot?.output_state === "inline" && snapshot.result_text !== void 0) return readRunTextSlice(snapshot.result_text, query);
-        if (snapshot?.output_state === "artifactized" && snapshot.full_output_artifact) {
+        if (snapshot?.output_state === "inline" && snapshot.result_text !== void 0) {
+          return versionedMemorySlice(snapshot.result_text, snapshot.run_epoch, query);
+        }
+        if (snapshot?.output_state === "artifactized" && snapshot.full_output_artifact && query.source_version === void 0) {
           return await readArtifactSlice(this.home, snapshot.full_output_artifact.path, query, snapshot.full_output_artifact);
         }
       }
@@ -11264,13 +11272,15 @@ var SubagentSupervisor = class {
   async shutdown() {
     this.#fleet.closing = true;
     const owned = [...this.#fleet.active.values()];
-    for (const run of owned) this.#abort(run, "Supervisor shutdown.");
+    const cleanup = owned.map(async (run) => {
+      const wasClosingNormally = run.s.status === "success" && !run.abort;
+      this.#abort(run, "Supervisor shutdown.");
+      const confirmed = await (run.reconcile?.() ?? run.cleaned.promise);
+      return confirmed || wasClosingNormally && (await run.reconcile?.() ?? false);
+    });
     const legacy = this.#fleet.legacy;
     legacy?.unsubscribe?.();
-    const settled = (await Promise.all([
-      ...owned.map((r) => r.reconcile?.() ?? r.cleaned.promise),
-      legacy?.source.shutdown().then((result2) => result2.settled) ?? true
-    ])).every(Boolean);
+    const settled = (await Promise.all([...cleanup, legacy?.source.shutdown().then((result2) => result2.settled) ?? true])).every(Boolean);
     return { settled };
   }
 };
