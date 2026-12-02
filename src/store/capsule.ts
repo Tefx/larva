@@ -190,36 +190,37 @@ export async function readCapsuleOwner(root: string): Promise<CapsuleOwner> {
 
 type DescendantRecord = { child?: ProcessReference; linked?: { root: string; owner: number } };
 
+// null means malformed content; undefined means the entry disappeared.
 async function* readDescendants(
   home: string, dir: string, names: readonly string[],
-): AsyncGenerator<DescendantRecord | { error: unknown } | undefined> {
+): AsyncGenerator<DescendantRecord | { error: unknown } | null | undefined> {
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
     let record: unknown;
     try {
       record = await readMetadata(join(dir, name));
     } catch (error) {
-      yield isErrno(error, "ENOENT") ? undefined : { error };
+      yield isErrno(error, "ENOENT") ? undefined : error instanceof SyntaxError ? null : { error };
       continue;
     }
     if (!isRecord(record) || Object.keys(record).some(key => key !== "pid" && key !== "start_token" && key !== "capsule_root")) {
-      yield undefined;
+      yield null;
       continue;
     }
     const { pid, start_token, capsule_root: root } = record;
     const child = parseProcessReference(record);
     const owner = typeof root === "string" ? capsuleParentPid(home, root) : undefined;
     if ((!child && (pid !== undefined || start_token !== undefined)) || (!child && owner === undefined)) {
-      yield undefined;
+      yield null;
       continue;
     }
     yield typeof root === "string" && owner !== undefined ? { child, linked: { root, owner } }
-      : root === undefined ? { child } : undefined;
+      : root === undefined ? { child } : null;
   }
 }
 
-/** Read direct links independently of whether process exit can be proved. */
-export async function* linkedCapsuleRoots(home: string, root: string): AsyncGenerator<string> {
+/** Yield direct links and null for malformed entries; throw if the census is unreadable. */
+export async function* linkedCapsuleRoots(home: string, root: string): AsyncGenerator<string | null> {
   const dir = join(root, "descendants");
   let names: string[];
   try {
@@ -231,9 +232,10 @@ export async function* linkedCapsuleRoots(home: string, root: string): AsyncGene
     throw error;
   }
   for await (const record of readDescendants(home, dir, names)) {
-    if (!record) continue;
-    if ("error" in record) throw record.error;
-    if (record.linked) yield record.linked.root;
+    if (record === undefined) continue;
+    if (record === null) yield null;
+    else if ("error" in record) throw record.error;
+    else if (record.linked) yield record.linked.root;
   }
 }
 

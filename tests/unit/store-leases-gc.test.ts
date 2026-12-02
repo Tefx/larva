@@ -428,6 +428,33 @@ test("GC preserves a pre-spawn grandchild reservation until the active ancestor 
   await assert.rejects(lstat(grandchild), { code: "ENOENT" });
 }));
 
+test("GC isolates readable malformed descendant manifests without losing valid sibling links", () => fixture(async ({ paths, leases, piAgentDir }) => {
+  const home = paths.home;
+  const create = () => capsules.createCapsule({ home, pi_agent_dir: piAgentDir, extension_sources: [] });
+  const { pid, start_token } = await selfIdentity();
+  async function reservation() {
+    const { root } = await create();
+    await capsules.writeMetadata(join(root, "owner.json"), { owner_pid: pid, owner_start_token: `${start_token}-previous`, state: "reserving" });
+    assert.equal((await capsules.inspectCapsule(home, root))?.all_exited, true);
+    return root;
+  }
+  const { root } = await create();
+  const linked = await reservation();
+  const dir = join(root, "descendants");
+  await capsules.writeMetadata(join(dir, "z-link.json"), { capsule_root: linked });
+  const gc = { leases, capsules };
+  for (const contents of ["{invalid json", "null", '{"pid":"not-a-pid"}']) {
+    const unrelated = await reservation();
+    await writeFile(join(dir, "a-malformed.json"), contents);
+    const preview = await runGc({ ...gc, dry_run: true });
+    assert.equal(preview.deleted_capsules, 1, contents);
+    assert.deepEqual(preview.unreconciled_capsules, [root], contents);
+    await lstat(unrelated);
+    assert.deepEqual(await runGc(gc), preview);
+    assert.deepEqual(await fileNames(paths.capsules), [basename(root), basename(linked)].sort());
+  }
+}));
+
 test("GC preserves a reservation when deletion of its later-sorting ancestor fails", () => fixture(async ({ paths, leases, piAgentDir }) => {
   const home = paths.home;
   const { pid, start_token } = await selfIdentity();

@@ -192,7 +192,15 @@ export async function runGc(options: GcOptions): Promise<GcReport> {
   for (const root of roots) {
     const descendants = new Set<string>();
     try {
-      for await (const descendant of capsules.linkedCapsuleRoots(canonicalHome, root)) descendants.add(descendant);
+      for await (const descendant of capsules.linkedCapsuleRoots(canonicalHome, root)) {
+        if (descendant === null) {
+          // A malformed record withholds proof for this root, not for unrelated roots.
+          retained.add(root);
+          unreconciled.add(root);
+        } else {
+          descendants.add(descendant);
+        }
+      }
     } catch {
       // An unreadable manifest could name any otherwise collectable reservation.
       unreconciled.add(root);
