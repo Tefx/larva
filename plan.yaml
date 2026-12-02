@@ -162514,7 +162514,7 @@ phases:
     claimed_at: '2026-12-02T18:02:02.009110Z'
   - id: larva_0_9_native_substrate_debloat.store_locks_gc_personas_and_artifacts_debloat
     name: Store locks, GC, persona store, and artifact slice de-bloat (P3/P4/P6/P7/P10)
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -162614,6 +162614,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T18:02:02.009951Z'
+    done_at: '2026-12-02T18:17:40.207631+00:00'
+    evidence: 'Completed P6/P7/P10 store read path, reserved `<!-- larva:` ingress
+      guard, and `readdir` removal (`src/core/persona.ts`, `src/store/artifacts.ts`,
+      `src/store/persona-store.ts`, `tests/unit/core-persona.test.ts`, `tests/unit/store-personas-artifacts.test.ts`,
+      `tests/unit/store-leases-gc.test.ts`), fast-forwarded onto `v0.9` at `0c5edaaf`.
+      Verified `npm run typecheck && node --test tests/unit/core-persona.test.ts tests/unit/store-personas-artifacts.test.ts
+      tests/unit/store-leases-gc.test.ts` (50 passed, 0 failed, 0 skipped). Design-objection
+      dispositions: (1) P3 `withReclaimClaim` / `withPersonaLock` preserved in-place
+      due to supported POSIX `unlink` TOCTOU race counterexample (`K3`); (2) P4 `gc.ts`
+      `linkedCapsuleRoots` / Kahn''s sort removal carried into Wave 2 `supervisor_capsule_preload_and_rpc_debloat`
+      alongside `src/store/capsule.ts` `linkedCapsuleRoots` removal.'
   - id: larva_0_9_native_substrate_debloat.activity_inspector_single_pass_debloat
     name: Activity inspector single-pass and O(1) bounds de-bloat (P5)
     status: done
