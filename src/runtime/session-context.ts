@@ -264,6 +264,10 @@ export class SessionContext {
 
   get activePersona(): PersonaSpec | null { return this.#persona; }
   get config(): LarvaConfig | undefined { return this.#config; }
+  /** A successful load may pin literal routing without a map document. */
+  get committedModelMap(): Readonly<ModelMapProfile> | undefined {
+    return this.#config && !this.#profile.error ? this.#profile : undefined;
+  }
   get badge(): string {
     const id = this.#persona?.id ?? "none";
     const error = this.#routeUncertain ?? this.#restoreFailed ?? this.#startupWarning;

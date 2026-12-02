@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { createServer as createRpcServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -103,7 +103,7 @@ function tuiHost(workspace: string) {
     modelRegistry: { find: (provider: string, id: string) => ({ provider, id, api: "openai-completions" }) },
     sessionManager: { getSessionId: () => "test-session", getSessionFile: () => undefined, getBranch: () => entries },
     ui: {
-      notify: (text: string) => notifications.push(text), setStatus: (k: string, v?: string) => statuses.set(k, v),
+      notify: (text: string) => notifications.push(text), setStatus: (k: string, v?: string) => { statuses.set(k, v); events.emit(`status:${k}`, v); },
       select: async (_: string, options: string[]) => options.find(option => option.startsWith("bob —")),
       addAutocompleteProvider: (fn: Function) => {
         autocompleteInstalls++;
@@ -1721,6 +1721,106 @@ test("unversioned Pi reload carries the legacy drain and candidate children thro
     message.customType === "larva-subagent-result" && message.details.run_epoch === epoch).length, 1);
   assert.ok(!callbacks.some(message => message.details.run_epoch === retiring.run_epoch));
   assert.deepEqual(retiredCallbacks, []);
+});
+
+test("Pi fences starting children to the committed model map without rerouting accepted children", { timeout: 20_000 }, async t => {
+  const { workspace, home, agent, onCleanup } = await fixture(t);
+  const f = tuiHost(workspace);
+  const starting = Promise.withResolvers<ServerResponse>();
+  type ProviderRequest = { response: ServerResponse; model: string };
+  const accepted = Promise.withResolvers<ProviderRequest>(), fenced = Promise.withResolvers<ProviderRequest>();
+  const reloadedRoute = Promise.withResolvers<string>();
+  let gated = false;
+  const server = createServer(async (request, response) => {
+    if (request.url === "/starting") {
+      if (gated) response.end();
+      else { gated = true; starting.resolve(response); }
+      return;
+    }
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { model, messages } = JSON.parse(Buffer.concat(chunks).toString());
+      const prompt = JSON.stringify(messages.find((message: { role: string }) => message.role === "user").content);
+      if (prompt.includes("accepted child")) accepted.resolve({ model, response });
+      else if (prompt.includes("starting child")) fenced.resolve({ model, response });
+      else {
+        reloadedRoute.resolve(model);
+        sse(response, model, "Done");
+      }
+    } catch { response.writeHead(400).end(); }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const vars = { HOME: workspace, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1",
+    LARVA_PI_CLI_SCRIPT: await realpath(join(root, "node_modules", ".bin", "pi")) };
+  const previous = Object.keys(vars).map(name => [name, process.env[name]] as const);
+  const restore = isolateLarvaHome(home);
+  Object.assign(process.env, vars);
+  let host = f;
+  onCleanup(async () => {
+    server.closeAllConnections();
+    try { await host.emit("session_shutdown", { reason: "quit" }); }
+    finally {
+      for (const [name, value] of previous) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      restore();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const base = `http://127.0.0.1:${address.port}`;
+  const provider = join(workspace, "provider.mjs");
+  const providerConfig = { baseUrl: `${base}/v1`, api: "openai-completions", apiKey: "fixture-not-secret",
+    models: ["alice", "bob", "committed", "replacement"].map(id => ({ id, name: id, reasoning: false, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16384, maxTokens: 2048 })) };
+  await writeFile(provider, `export default pi => {
+    pi.registerProvider('surface', ${JSON.stringify(providerConfig)});
+    pi.on('session_start', async () => {
+      if (process.env.LARVA_PI_INITIAL_PERSONA_ID === 'bob') await fetch(${JSON.stringify(`${base}/starting`)}, { signal: AbortSignal.timeout(10000) });
+    });
+  };`);
+  await writeFile(join(agent, "settings.json"), '{"defaultProjectTrust":"decline"}');
+  await writeFile(join(home, "config.json"), JSON.stringify({ default_persona: "alice", subagent: { extension_sources: [provider] } }));
+  const profile = join(home, "model-map.team.json");
+  const modelMap = (id: string) => JSON.stringify({ models: { "surface/alice": { provider: "surface", model_id: id },
+    "surface/bob": { provider: "surface", model_id: id } } });
+  await writeFile(profile, modelMap("committed"));
+  await writeFile(`${profile}.tmp`, modelMap("replacement"));
+  const { default: extension } = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href);
+  extension(f.pi);
+  await f.emit("session_start", { reason: "startup" });
+  const tool = (suffix: string, input: object) => host.tools.get(`larva_subagent${suffix}`).execute("profile-test", input, t.signal, undefined, host.ctx);
+  const live = (await tool("", { persona_id: "alice", task: "accepted child" })).details;
+  assert.equal(live.status, "accepted", JSON.stringify(live));
+  const held = await accepted.promise;
+  assert.equal(held.model, "alice");
+  const launch = tool("", { persona_id: "bob", task: "starting child" });
+  const gate = await Promise.race([starting.promise, launch.then(({ details }: { details: unknown }) => assert.fail(JSON.stringify(details)))]);
+  const committed = once(f.events, "status:larva", { signal: t.signal });
+  const switching = f.commands.get("larva-model-map").handler("team", f.ctx);
+  await committed; // The synchronous Pi commit observer installs the fence before publishing the badge.
+  assert.equal(f.ctx.model?.id, "committed");
+  await rename(`${profile}.tmp`, profile);
+  gate.end();
+  const next = (await launch).details;
+  assert.equal(next.status, "accepted", JSON.stringify(next));
+  await switching;
+  assert.match(f.notifications.at(-1) ?? "", /1 fenced for startup, 1 in flight until run settles, 0 ended during switch, 0 failed/);
+  const started = await fenced.promise;
+  assert.equal(started.model, "committed");
+  sse(started.response, started.model, "Done on committed route");
+  const { details: status } = await tool("_status", { task_id: live.task_id });
+  assert.deepEqual([status.runs[0].status, status.runs[0].model], ["running", "surface/alice"]);
+  sse(held.response, held.model, "Done on launch route");
+  await f.emit("session_shutdown", { reason: "reload" });
+  host = tuiHost(workspace);
+  extension(host.pi);
+  await host.emit("session_start", { reason: "reload" });
+  assert.equal(host.ctx.model?.id, "replacement");
+  const afterReload = (await tool("", { persona_id: "bob", task: "after reload" })).details;
+  assert.equal(afterReload.status, "accepted", JSON.stringify(afterReload));
+  assert.equal(await reloadedRoute.promise, "replacement");
 });
 
 test("installed Pi refreshes live child authority before native reload and rebinds its result", { timeout: 30_000 }, async t => {

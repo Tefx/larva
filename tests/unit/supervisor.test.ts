@@ -650,6 +650,7 @@ test("inline output pages accept their own source version but not the prompt's",
     state: "ok", text: "bc", offset: 2, length: 2, source_version: head.source_version,
   });
   assert.deepEqual(await f.supervisor.readRunTextSlice({ ...next, source: "prompt" }), { state: "unavailable" });
+  assert.deepEqual(await f.supervisor.readRunTextSlice({ ...next, source_version: undefined }), { state: "unavailable" });
   assert.deepEqual(await f.supervisor.readRunTextSlice({ ...next, source_version: "stale" }), { state: "unavailable" });
 }));
 
@@ -689,10 +690,25 @@ test("production preload projects stream frames and delivers exact oversized cur
   const artifact = snapshot.full_output_artifact!;
   assert.equal(await readFile(artifact.path, "utf8"), huge);
   assert.equal(artifact.bytes, Buffer.byteLength(huge));
-  assert.deepEqual(await s.readRunTextSlice({ task_id: next.task_id, run_epoch: next.run_epoch, source: "output", offset: 5, length: 3 }),
-    { state: "ok", text: "\n\n😀", offset: 5, length: 3, continuation_offset: 8 });
+  const query = { task_id: next.task_id, run_epoch: next.run_epoch, source: "output" as const };
+  const head = await s.readRunTextSlice({ ...query, length: 5 });
+  assert.ok(head.state === "ok" && head.source_version);
+  const { source_version, continuation_offset } = head;
+  assert.equal(head.text, "first");
+  assert.equal(continuation_offset, 5);
+  const tail = { ...query, offset: continuation_offset, length: 3 };
+  const expected = { state: "ok", text: "\n\n😀", offset: 5, length: 3, continuation_offset: 8, source_version };
+  assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version }), expected);
+  const reloaded = f.make();
+  s.beginReload();
+  reloaded.drainReloadSource(s);
+  assert.deepEqual(await reloaded.readRunTextSlice({ ...query, run_epoch: undefined, length: 5 }), head);
+  assert.deepEqual(await reloaded.readRunTextSlice({ ...tail, source_version }), expected);
+  assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version: "stale" }), { state: "unavailable" });
+  assert.deepEqual(await s.readRunTextSlice({ ...query, source_version: "stale" }), { state: "unavailable" });
+  assert.deepEqual(await s.readRunTextSlice(tail), { state: "unavailable" });
   await writeFile(artifact.path, "other" + huge.slice(5));
-  assert.deepEqual(await s.readRunTextSlice({ task_id: next.task_id, run_epoch: next.run_epoch, source: "output" }), { state: "unavailable" });
+  assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version }), { state: "unavailable" });
 }));
 
 test("wait any and first_error do not block behind a sibling's artifact write", { timeout: 5000 }, () => fixture(async f => {
@@ -912,9 +928,18 @@ test("profile fence updates starting children only and reports a captured epoch 
     if (q.type === "set_model") { reply({}, false); return true; }
   };
   const rejected = assert.rejects(f.spawn(), err("LARVA_CHILD_PROTOCOL_FAILED"));
-  const resume = await failedFence.promise; const switchedBack = f.supervisor.commitProfile("default"); resume();
+  const resume = await failedFence.promise;
+  const switchedBack = f.supervisor.commitProfile("default", f.supervisor.captureFleet(), undefined);
+  await writeFile(join(f.home, "model-map.json"), JSON.stringify({ models: { "local/one": { provider: "local", model_id: "two" } } }));
+  resume();
   await rejected; assert.equal((await switchedBack).find(row => row.task_id === f.peers[5].hello.id)?.state, "failed");
   assert.ok(!f.peers[5].commands.some(q => q.type === "prompt"));
+  f.hook.command = undefined;
+  const literal = await f.spawn();
+  assert.equal((await f.supervisor.status({ task_id: literal.task_id })).runs[0].model, "local/one");
+  const literalChild = f.make({ env: { ...f.env, LARVA_PI_CAPSULE_ROOT: f.peers[6].hello.root } });
+  const literalDescendant = await f.spawn({}, literalChild);
+  assert.equal((await literalChild.status({ task_id: literalDescendant.task_id })).runs[0].model, "local/one");
 }));
 
 test("descendant progress crosses a second RPC hop and restarts both silence episodes", { timeout: 5000 }, async t => fixture(async f => {

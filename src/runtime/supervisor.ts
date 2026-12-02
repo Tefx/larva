@@ -307,7 +307,8 @@ class Fleet {
   reloading = false;
   closing = false;
   profile: string;
-  map?: ModelMapDoc;
+  // Undefined defers to disk or the inherited profile; null pins literal routing.
+  map?: ModelMapDoc | null;
   publications = new Set<string>();
   generation = 0;
   telemetryTimer?: NodeJS.Timeout;
@@ -515,6 +516,7 @@ export class SubagentSupervisor {
   }
   async #routing(home: string) {
     const { profile, generation, map } = this.#fleet;
+    if (map !== undefined) return { profile, map: map ?? undefined };
     const parent = this.#env.LARVA_PI_CAPSULE_ROOT;
     if (generation === 0 && parent && capsule.capsuleParentPid(home, parent)) {
       const path = join(parent, launchProfileFile);
@@ -526,7 +528,7 @@ export class SubagentSupervisor {
         if (!capsule.isErrno(error, "ENOENT")) throw new LarvaError("LARVA_MODEL_MAP_INVALID", "Could not read the inherited launch profile.");
       }
     }
-    return { profile, map: map ?? await loadDiskModelMap(this.home, modelMapProfilePath(this.home, profile)) };
+    return { profile, map: await loadDiskModelMap(this.home, modelMapProfilePath(this.home, profile)) };
   }
 
   #recordStartupFailure(epoch: string, personaId: string, failure: unknown): LarvaError {
@@ -949,13 +951,21 @@ export class SubagentSupervisor {
     const unavailable = { state: "unavailable" } as const;
     try {
       const { task_id, run_epoch, source } = query;
+      if (source === "output" && (query.offset ?? 0) > 0 && query.source_version === undefined) return unavailable;
       const exists = await this.#admitExactHandle(task_id);
       const active = this.#fleet.active.get(task_id);
       const local = active && (run_epoch === undefined || active.s.run_epoch === run_epoch) ? active : undefined;
-      const snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
-      if (!snapshot && this.#fleet.legacy) {
-        const page = await this.#fleet.legacy.source.readRunTextSlice(query);
-        if (page.state === "ok") return page;
+      let snapshot = local?.s ?? this.#fleet.outbox.lookup(task_id, run_epoch);
+      const legacy = this.#fleet.legacy?.source;
+      if (!snapshot && legacy) {
+        if (source === "output") {
+          // Page retained output through the current version checks even if its driver predates them.
+          const row = run_epoch === undefined ? (await legacy.status({ task_id })).runs[0] : await legacy.pinned(task_id, run_epoch);
+          if (row && "status" in row) snapshot = row;
+        } else if (source === "prompt") {
+          const page = await legacy.readRunTextSlice(query);
+          if (page.state === "ok") return page;
+        }
       }
       if (source === "prompt") {
         if (snapshot) {
@@ -971,8 +981,12 @@ export class SubagentSupervisor {
         if (snapshot?.output_state === "inline" && snapshot.result_text !== undefined) {
           return versionedMemorySlice(snapshot.result_text, snapshot.run_epoch, query);
         }
-        if (snapshot?.output_state === "artifactized" && snapshot.full_output_artifact && query.source_version === undefined) {
-          return await readArtifactSlice(this.home, snapshot.full_output_artifact.path, query, snapshot.full_output_artifact);
+        const artifact = snapshot?.output_state === "artifactized" ? snapshot.full_output_artifact : undefined;
+        if (artifact?.sha256) {
+          const source_version = `artifact:${artifact.sha256}:${artifact.bytes}`;
+          if (query.source_version !== undefined && query.source_version !== source_version) return unavailable;
+          const page = await readArtifactSlice(this.home, artifact.path, query, artifact);
+          return page.state === "ok" ? { ...page, source_version } : page;
         }
       }
     } catch { /* Missing or unreadable inputs are not valid empty slices. */ }
@@ -1140,13 +1154,17 @@ export class SubagentSupervisor {
     return [...[...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch })),
       ...(this.#fleet.legacy?.source.captureFleet() ?? [])];
   }
-  async commitProfile(profile: string, fleet = this.captureFleet(), map?: ModelMapDoc): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
+  /** Omit the map to use disk routing; explicitly pass undefined to pin its absence. */
+  async commitProfile(profile: string, fleet = this.captureFleet(), ...committedMap: [map?: ModelMapDoc]): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
     if (profile !== "default" && !isValidProfileName(profile)) bad("Invalid profile name.");
-    this.#fleet.profile = profile; this.#fleet.map = map && structuredClone(map); ++this.#fleet.generation;
+    const [map] = committedMap;
+    this.#fleet.map = map ? structuredClone(map) : committedMap.length ? null : undefined;
+    this.#fleet.profile = profile;
+    ++this.#fleet.generation;
     const legacy = this.#fleet.legacy?.source;
     const priorEpochs = new Set(legacy?.captureFleet().map(run => run.run_epoch));
-    const previous = legacy?.commitProfile(profile, fleet.filter(run => priorEpochs.has(run.run_epoch)), this.#fleet.map);
-    return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
+    const previous = legacy?.commitProfile(profile, fleet.filter(run => priorEpochs.has(run.run_epoch)), ...committedMap);
+    const outcomes = Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
       if (previous && priorEpochs.has(run_epoch)) return (await previous).find(run => run.run_epoch === run_epoch)!;
       const run = this.#fleet.active.get(task_id);
       let state: FleetOutcome;
@@ -1158,6 +1176,8 @@ export class SubagentSupervisor {
       }
       return { task_id, run_epoch, state };
     }));
+    const [, results] = await Promise.all([previous, outcomes]);
+    return results;
   }
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown(): Promise<{ settled: boolean }> {

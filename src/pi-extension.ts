@@ -455,7 +455,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
             // SessionContext reports inside its parent route commit. Install the
             // launch fence now, not after the slash handler's await resumes.
             if (profileTransition?.session === session && data.status === "switched" && typeof data.profile === "string") {
-              profileTransition.fence = profileTransition.supervisor.commitProfile(data.profile, profileTransition.fleet);
+              const committed = session.committedModelMap;
+              const { supervisor, fleet } = profileTransition;
+              profileTransition.fence = committed ? supervisor.commitProfile(committed.name, fleet, committed.map)
+                : supervisor.commitProfile(data.profile, fleet); // Opaque pre-snapshot context.
             }
           }
           if (live?.session === session) {
@@ -493,7 +496,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       } else if (config) await session.initialize(config, branch);
       if (session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
       const childBridge = child ? frameBridge() : undefined;
-      const supervisor = new SubagentSupervisor({ home, env });
+      const supervisor = new SubagentSupervisor({ home, env, personas });
       if (saved?.schema_version === 1) supervisor.adoptReloadSource(saved.supervisor);
       else if (legacy) {
         if ("adoptReloadSource" in legacy.supervisor) supervisor.adoptReloadSource(legacy.supervisor);
@@ -503,6 +506,11 @@ export default function larvaExtension(pi: ExtensionAPI): void {
           supervisor.drainReloadSource(legacy.supervisor);
         }
       }
+      // Launched children inherit the supervisor's capsule profile, not the map
+      // that SessionContext may have read from disk during the child's startup.
+      const committed = child ? undefined : session.committedModelMap;
+      if (committed) await supervisor.commitProfile(committed.name, [], committed.map);
+      else if (!saved && !child) await supervisor.commitProfile("default", []);
       unclaimed = undefined;
       const state = live = { key, home, personas, session, supervisor, ctx, treeRevision: 0,
         initialTools: saved?.initialTools ?? baseline, baseline: saved?.baseline ?? baseline, visible: saved?.visible ?? baseline };
@@ -527,7 +535,6 @@ export default function larvaExtension(pi: ExtensionAPI): void {
             content: "Continue with the recorded Larva subagent result.", display: false }, { triggerTurn: true }),
         } } : {}),
       });
-      if (!saved && !child) await supervisor.commitProfile("default", []);
       let previousBadge: string | undefined;
       const updateSubagentBadge = (initial = false) => {
         const { running, awaiting_input, cancelling } = supervisor.liveCounts();

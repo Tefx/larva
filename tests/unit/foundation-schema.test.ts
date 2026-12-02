@@ -101,10 +101,18 @@ test("core shape and persona predicates distinguish plain records and bound IDs"
   for (const id of [undefined, "", "Alice", "alice--bob", "alice\n", oversized]) {
     assert.equal(isValidPersonaId(id), false);
   }
-  const parse = (fields: object) => parsePersonaInput(JSON.stringify({ ...required, ...fields }));
-  assert.equal(parse({ id: maxId, can_spawn: [maxId] }).id, maxId);
-  assert.throws(() => parse({ id: oversized }), { code: "LARVA_PERSONA_INVALID" });
-  assert.throws(() => parse({ can_spawn: [oversized] }), { code: "LARVA_PERSONA_INVALID" });
+});
+
+test("Ajv and the Persona parser agree on the ID limit for both identity and spawn targets", () => {
+  const exact = "a".repeat(128), oversized = `${exact}a`;
+  for (const [field, good, bad] of [["id", exact, oversized], ["can_spawn", [exact], [oversized]]] as const) {
+    const accepted = { ...required, [field]: good };
+    const rejected = { ...required, [field]: bad };
+    accept(accepted);
+    assert.deepEqual(parsePersonaInput(JSON.stringify(accepted))[field], good);
+    assert.throws(() => parsePersonaInput(JSON.stringify(rejected)), { code: "LARVA_PERSONA_INVALID" });
+    reject(rejected);
+  }
 });
 
 test("preview clipping preserves surrogate pairs at the code-point boundary", () => {
