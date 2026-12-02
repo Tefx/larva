@@ -73,7 +73,7 @@ async function scan(dir, includes) {
   }
 }
 
-async function bundle(name, entry, packageVersion) {
+async function bundle(name, entry, definitions) {
   const path = join(dist, name);
   const allowedExternal = name === "pi-extension.js" ? ["node:*", tui] : ["node:*"];
   const result = await build({
@@ -89,7 +89,7 @@ async function bundle(name, entry, packageVersion) {
     plugins: [nodeBuiltins],
     banner: { js: name === "mcp-server.mjs" ? `${requireBridge}\n${mainBridge}` : requireBridge },
     define: {
-      __LARVA_VERSION__: JSON.stringify(packageVersion),
+      ...definitions,
       // Bundling MCP into CLI gives the imported code the CLI's import.meta.
       // Only the standalone MCP bundle may start the server at module entry.
       ...(name === "cli.mjs" ? { "import.meta.main": "false" } : {}),
@@ -137,9 +137,11 @@ async function main(args) {
   }
 
   const outputs = new Map();
+  const definitions = { __LARVA_VERSION__: JSON.stringify(pkg.version) };
   for (const [name, entry] of Object.entries(entries)) {
     if (mode === "--check-only" && !await optional(stat(join(root, entry)))) continue;
-    outputs.set(name, await bundle(name, entry, pkg.version));
+    definitions.__LARVA_CODEX_SKILL__ ??= JSON.stringify(await readFile(join(plugin, "skills/larva-subagent/SKILL.md"), "utf8"));
+    outputs.set(name, await bundle(name, entry, definitions));
   }
   if (mode === "--check-only") return;
 

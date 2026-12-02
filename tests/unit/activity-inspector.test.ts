@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fitsActivityWire, inspectSubagentActivity, mcpActivityResult, piActivityResult } from "../../src/activity/inspector.ts";
-import { ACTIVITY_WIRE_MAX_BYTES } from "../../src/core/activity-wire.ts";
-import type { ActivityQuery, ActivityResponse, ActivitySegment } from "../../src/core/types.ts";
+import { ACTIVITY_WIRE_MAX_BYTES, fitsActivityWire, inspectSubagentActivity, mcpActivityResult, piActivityResult } from "../../src/activity/inspector.ts";
+import type { ActivityReadQuery, ActivityResponse, ActivitySegment } from "../../src/core/types.ts";
 
 const day = "2026-08-21";
 const stamp = `${day}T10:00:00Z`;
@@ -36,7 +36,7 @@ function wireSizes(response: ActivityResponse) {
   return [piActivityResult(response), mcpActivityResult(response)].map(envelope => Buffer.byteLength(JSON.stringify(envelope), "utf8"));
 }
 
-async function inspect(home: string, path: string, query: Omit<ActivityQuery, "task_id"> = {}) {
+async function inspect(home: string, path: string, query: Omit<ActivityReadQuery, "task_id"> = {}) {
   const response = await inspectSubagentActivity(home, { task_id: path, ...query });
   assert.ok(wireSizes(response).every(size => size <= ACTIVITY_WIRE_MAX_BYTES));
   return response;
@@ -55,6 +55,7 @@ function detail(value: ActivityResponse) {
 function failed(value: ActivityResponse, code: string) {
   assert.equal(value.status, "failed");
   assert.equal(value.error.code, code);
+  return value.error;
 }
 
 test("activity admits only canonical contained task IDs and rejects retired or malformed input", () => fixture(async (home, path) => {
@@ -70,6 +71,7 @@ test("activity admits only canonical contained task IDs and rejects retired or m
   failed(await inspectSubagentActivity(home, { task_id: path, session_path: path }), "LARVA_BAD_INPUT");
   failed(await inspectSubagentActivity(home, { task_id: path, limit: null }), "LARVA_BAD_INPUT");
   failed(await inspect(home, path, { since_timestamp: "2026-02-30T00:00:00Z" }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, join(home, "\ud800.jsonl")), "LARVA_BAD_INPUT");
   await rm(path);
   await writeFile(path, header + call("recorded", ["inside"]));
   const alias = join(home, "alias");
@@ -141,6 +143,43 @@ test("incremental pages include old-call results and filter inclusively on eithe
     ["late", "at-boundary", "late_result", "result_timestamp"],
     ["matches-call", "match retained", "late_result", "call_timestamp"]]);
   assert.deepEqual(listing(await inspect(home, path, { ...filter, cursor: page.cursor })).items, []);
+}));
+
+test("timestamp ranges and cursors distinguish sub-millisecond instants without rejecting equivalent spellings", () => fixture(async (home, path) => {
+  const at = (digit: number) => `${day}T10:00:00.123000000000000000${digit}Z`;
+  const filter = { since_timestamp: at(2), until_timestamp: at(2) };
+  await writeFile(path, header + call("before", ["result-hit"], {}, at(1)) + call("hit", ["call-hit"], {}, at(2))
+    + call("after", ["outside"], {}, at(3)) + result("result-hit", "included", "before", at(2)));
+  const page = listing(await inspect(home, path, filter));
+  assert.deepEqual(page.items.map(item => [item.call_id, item.matched_by]),
+    [["result-hit", "result_timestamp"], ["call-hit", "call_timestamp"]]);
+  failed(await inspect(home, path, { since_timestamp: at(3), until_timestamp: at(2) }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { ...filter, since_timestamp: at(1), cursor: page.cursor }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { ...filter, until_timestamp: at(3), cursor: page.cursor }), "LARVA_BAD_INPUT");
+  await appendFile(path, call("next", ["next"], {}, at(2)));
+  const sameInstant = `${day}T11:00:00.12300000000000000020+01:00`;
+  assert.deepEqual(listing(await inspect(home, path, { since_timestamp: sameInstant, until_timestamp: sameInstant,
+    cursor: page.cursor })).items.map(item => item.call_id), ["next"]);
+}));
+
+test("cancellation stops at the current chunk during scan, selected-record read, and prefix rehash", () => fixture(async (home, path) => {
+  await writeFile(path, header + call("entry", ["target"], { text: "x".repeat(256 * 1024) }));
+  for (const phase of ["readSnapshot", "savedSegment", "prefixDigest"]) {
+    const controller = new AbortController();
+    const reason = new Error(`Cancelled during ${phase}`);
+    let requests = 0;
+    // Observe real filesystem submissions: abort with the first chunk in flight.
+    const hook = createHook({ init(_id, type) {
+      if (type === "FSREQPROMISE" && new Error().stack?.includes(`at ${phase} (`)) {
+        if (++requests === 1) controller.abort(reason);
+      }
+    } }).enable();
+    try {
+      await assert.rejects(inspect(home, path, { tool_call_id: "target", segment_part: "args", signal: controller.signal }),
+        error => error === reason);
+      assert.equal(requests, 1, `${phase} must not submit another chunk after cancellation`);
+    } finally { hook.disable(); }
+  }
 }));
 
 test("timestamp filtering preserves result ambiguity when only one endpoint is in range", () => fixture(async (home, path) => {
@@ -240,13 +279,19 @@ test("UTF-16 segments bind exact selections and validate the consumed prefix acr
   const first = detail(await inspect(home, path, { ...query, length: split })).segment;
   assert.ok(first);
   assert.equal(first.offset_units, "UTF-16 code units");
-  assert.equal(first.continuation_offset, split);
-  assert.equal(first.text.charCodeAt(split - 1), 0xd83d);
-  failed(await inspect(home, path, { ...query, offset: split }), "LARVA_BAD_INPUT");
-  failed(await inspect(home, path, { ...query, tool_call_id: "b", offset: split, source_version: first.source_version }), "LARVA_BAD_INPUT");
-  failed(await inspect(home, path, { ...query, segment_part: "result", offset: split, source_version: first.source_version }), "LARVA_BAD_INPUT");
+  const pairStart = split - 1;
+  assert.equal(first.continuation_offset, pairStart);
+  assert.equal(first.text, expected.slice(0, pairStart));
+  failed(await inspect(home, path, { ...query, offset: pairStart }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { ...query, offset: split, source_version: first.source_version }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { ...query, tool_call_id: "b", offset: pairStart, source_version: first.source_version }), "LARVA_BAD_INPUT");
+  failed(await inspect(home, path, { ...query, segment_part: "result", offset: pairStart, source_version: first.source_version }), "LARVA_BAD_INPUT");
+  const pair = detail(await inspect(home, path, { ...query, offset: pairStart, length: 1, source_version: first.source_version })).segment;
+  assert.ok(pair);
+  assert.equal(pair.text, "😀");
+  assert.equal(pair.continuation_offset, pairStart + 2);
   await appendFile(path, call("new-entry", ["a"]));
-  let text = first.text, offset: number = split;
+  let text = first.text + pair.text, offset = pair.continuation_offset;
   while (offset < expected.length) {
     const segment: ActivitySegment | undefined = detail(await inspect(home, path, {
       ...query, offset, length: 4000, source_version: first.source_version,
@@ -255,6 +300,7 @@ test("UTF-16 segments bind exact selections and validate the consumed prefix acr
     assert.equal(segment.offset, offset);
     assert.equal(segment.source_version, first.source_version);
     assert.equal(segment.total_chars, expected.length);
+    assert.ok(segment.text.isWellFormed());
     offset += segment.length;
     text += segment.text;
     assert.equal(segment.continuation_offset, segment.has_more ? offset : undefined);
@@ -263,11 +309,27 @@ test("UTF-16 segments bind exact selections and validate the consumed prefix acr
   const copy = `${path}.replacement`;
   await writeFile(copy, header + call("entry", ["a", "b"], content) + result("a", "result", "entry") + call("new-entry", ["a"]));
   await rename(copy, path);
-  failed(await inspect(home, path, { ...query, offset: split, source_version: first.source_version }), "LARVA_SESSION_INVALID");
+  failed(await inspect(home, path, { ...query, offset: pairStart, source_version: first.source_version }), "LARVA_SESSION_INVALID");
   const replaced = detail(await inspect(home, path, { ...query, disambiguation_index: 0, length: split })).segment;
   assert.ok(replaced);
   await writeFile(path, header + call("entry", ["a", "b"], { value: content.value.replace("漢", "字") }) + result("a", "result", "entry") + call("new-entry", ["a"]));
-  failed(await inspect(home, path, { ...query, disambiguation_index: 0, offset: split, source_version: replaced.source_version }), "LARVA_SESSION_INVALID");
+  failed(await inspect(home, path, { ...query, disambiguation_index: 0, offset: pairStart, source_version: replaced.source_version }), "LARVA_SESSION_INVALID");
+}));
+
+test("exact lookup preserves identities when they fit and fails within the wire cap when they do not", () => fixture(async (home, path) => {
+  const id = '漢"'.repeat(220), name = '😀\\'.repeat(220);
+  await writeFile(path, header + call("entry", [id], { text: "漢".repeat(4000) }, stamp, name));
+  const expanded = detail(await inspect(home, path, { tool_call_id: id, segment_part: "args", length: 4000 }));
+  assert.equal(expanded.call_id, id);
+  assert.equal(expanded.tool_name, name);
+  assert.ok(expanded.segment?.has_more);
+  for (const [oversizedId, oversizedName] of [["漢".repeat(2500), "tool"], ["id", '😀\\'.repeat(1800)]]) {
+    await writeFile(path, header + call("entry", [oversizedId], {}, stamp, oversizedName));
+    for (const segment_part of ["args", "result"] as const) {
+      const response = await inspect(home, path, { tool_call_id: oversizedId, segment_part });
+      assert.match(failed(response, "LARVA_SESSION_INVALID").message, /metadata exceeds the wire byte limit/);
+    }
+  }
 }));
 
 test("compact projection preserves result flags while detail returns the saved result message", () => fixture(async (home, path) => {

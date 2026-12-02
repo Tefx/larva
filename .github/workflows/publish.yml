@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   verify:
+    # Reuse CI's Codex bundle cleanliness and zero-skip gates before publishing its verified tarball.
     uses: ./.github/workflows/ci.yml
 
   publish:

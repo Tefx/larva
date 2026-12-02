@@ -30,13 +30,26 @@ jobs:
       - name: Build and verify tracked Codex bundles
         run: |
           npm run build
-          git diff --exit-code plugins/codex/
-      - name: Run schema, unit, integration, and end-to-end tests
+          test -z "$(git status --porcelain --untracked-files=all plugins/codex/)"
+      - uses: browser-actions/setup-chrome@v2
+        id: chrome
+        with:
+          chrome-version: stable
+      - name: Run schema, unit, integration, and end-to-end tests without skips
+        shell: bash
+        env:
+          LARVA_TEST_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          NODE_OPTIONS: --test-reporter=tap
         run: |
+          test -x "$LARVA_TEST_CHROME"
           sandbox=$(mktemp -d "$RUNNER_TEMP/larva-tests.XXXXXX")
           trap 'rm -rf "$sandbox"' EXIT
           mkdir "$sandbox/home"
-          HOME="$sandbox/home" LARVA_HOME="$sandbox/larva" PI_CODING_AGENT_DIR="$sandbox/pi" npm test
+          HOME="$sandbox/home" LARVA_HOME="$sandbox/larva" PI_CODING_AGENT_DIR="$sandbox/pi" npm test | tee "$sandbox/results.tap"
+          if ! awk '/^# skipped [0-9]+$/ { summaries++; skipped += $3 } END { exit !(summaries == 1 && skipped == 0) }' "$sandbox/results.tap"; then
+            echo 'Expected one TAP summary with zero skipped tests.' >&2
+            exit 1
+          fi
       - name: Verify tarball manifest and bare Node startup
         env:
           KEEP_RELEASE_TARBALL: ${{ github.event_name == 'release' && matrix.os == 'ubuntu-latest' && matrix.node-version == '26' }}

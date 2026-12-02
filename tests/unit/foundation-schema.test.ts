@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { transformSync } from "esbuild";
-import { ACTIVITY_WIRE_MAX_BYTES, utf8ByteLength } from "../../src/core/activity-wire.ts";
 import { ALL_LARVA_ERROR_CODES, exitCodeForError, isLarvaError, LarvaError, normalizeLegacyLarvaError, toErrorEnvelope, toSuccessEnvelope } from "../../src/core/errors.ts";
 import { isCanonicalSessionPathSyntax } from "../../src/core/paths.ts";
 import { parsePersonaInput } from "../../src/core/persona.ts";
@@ -333,14 +332,6 @@ test("runtime admission rejects lone surrogates in tool strings, including array
   }
 });
 
-test("activity budget measures the final serialized UTF-8 wire, not JS code units", () => {
-  const wire = JSON.stringify({ text: "é🔎\n" });
-  assert.equal(utf8ByteLength(wire), 19);
-  const exact = wire.padEnd(wire.length + ACTIVITY_WIRE_MAX_BYTES - 19);
-  assert.equal(utf8ByteLength(exact), 8192);
-  assert.equal(utf8ByteLength(exact + "🔎"), 8196);
-});
-
 function runBuild(cwd: string, ...args: string[]) {
   const result = spawnSync(process.execPath, ["scripts/build.mjs", ...args], { cwd, encoding: "utf8", timeout: 15_000 });
   assert.ifError(result.error);
@@ -354,6 +345,9 @@ function buildFixture(t: { after: (fn: () => void) => void }) {
   mkdirSync(join(fixture, "scripts"));
   copyFileSync(join(root, "scripts/build.mjs"), join(fixture, "scripts/build.mjs"));
   copyFileSync(join(root, "package.json"), join(fixture, "package.json"));
+  const skill = "plugins/codex/skills/larva-subagent/SKILL.md";
+  mkdirSync(dirname(join(fixture, skill)), { recursive: true });
+  copyFileSync(join(root, skill), join(fixture, skill));
   return {
     path: fixture,
     write(file: string, text: string) {
@@ -407,8 +401,12 @@ test("dist-only and full replace stale bundles, only full updates Codex, and che
   fixture.write(pluginManifest, '{"name":"larva","version":"0.0.0"}\n');
   fixture.write("src/pi-extension.ts", 'export { Text } from "@earendil-works/pi-tui";\n');
   fixture.write("src/cli.ts", '#!/usr/bin/env node\nconsole.log(__LARVA_VERSION__);\n');
+  for (const path of ["src/ui/codex-mentions.ts", "src/core/predicates.ts"]) {
+    fixture.write(path, readFileSync(join(root, path), "utf8"));
+  }
   fixture.write("src/mcp-server.ts", `
 import { format } from "util";
+export { CODEX_INITIALIZE_INSTRUCTIONS } from "./ui/codex-mentions.ts";
 export const version = __LARVA_VERSION__;
 const { basename } = require("path");
 if (import.meta.main) console.log(format("%s %s", basename(process.argv[1]), version));
@@ -452,12 +450,13 @@ if (import.meta.main) console.log(format("%s %s", basename(process.argv[1]), ver
   assert.ifError(mcpEntry.error);
   assert.equal(mcpEntry.status, 0, mcpEntry.stderr);
   assert.equal(mcpEntry.stdout.trim(), `mcp-server.mjs ${packageVersion}`);
-  const mcpImport = spawnSync(process.execPath, ["-e", 'import("./dist/mcp-server.mjs")'], {
+  const mcpImport = spawnSync(process.execPath, ["--input-type=module", "-e",
+    'import { CODEX_INITIALIZE_INSTRUCTIONS } from "./dist/mcp-server.mjs"; process.stdout.write(CODEX_INITIALIZE_INSTRUCTIONS)'], {
     cwd: fixture.path, encoding: "utf8", timeout: 5_000,
   });
   assert.ifError(mcpImport.error);
   assert.equal(mcpImport.status, 0, mcpImport.stderr);
-  assert.equal(mcpImport.stdout, "");
+  assert.equal(mcpImport.stdout, fixture.read("plugins/codex/skills/larva-subagent/SKILL.md"));
 
   fixture.write(rootStale, previous);
   fixture.write("dist/stale.mjs", 'import "@earendil-works/pi-tui";\n');

@@ -1,16 +1,16 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
-import { isAbsolute, normalize } from "node:path";
-import { ACTIVITY_WIRE_MAX_BYTES, utf8ByteLength } from "../core/activity-wire.ts";
 import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
+import { isCanonicalSessionPathSyntax } from "../core/paths.ts";
 import { isRecord } from "../core/predicates.ts";
 import type {
-  ActivityCallDetail, ActivityCallItem, ActivityLocation, ActivityQuery, ActivityResponse, ActivitySegment,
+  ActivityCallDetail, ActivityCallItem, ActivityLocation, ActivityReadQuery, ActivityResponse, ActivitySegment,
 } from "../core/types.ts";
 import { isErrno } from "../store/capsule.ts";
 import { readSessionHeader, resolveCanonicalSessionPath } from "../store/session-index.ts";
 
+export const ACTIVITY_WIRE_MAX_BYTES = 8192;
 const READ_BYTES = 64 * 1024;
 const HEADER_BYTES = 1024 * 1024;
 const RECORD_BYTES = 8 * 1024 * 1024;
@@ -25,23 +25,30 @@ function badInput(message: string): never { throw new LarvaError("LARVA_BAD_INPU
 function invalidSession(message: string): never { throw new LarvaError("LARVA_SESSION_INVALID", message); }
 function stale(): never { return invalidSession("The recorded session snapshot changed."); }
 
-function timestamp(value: unknown): number | undefined {
+type Timestamp = readonly [wholeMilliseconds: number, fraction: string];
+
+function timestamp(value: unknown): Timestamp | undefined {
   if (typeof value !== "string" || value.length > 128) return;
-  const match = /^(\d{4})-(\d\d)-(\d\d)T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  const match = /^(\d{4})-(\d\d)-(\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
   if (!match) return;
   const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) return;
-  const ms = Date.parse(value);
-  if (Number.isFinite(ms)) return ms;
+  const ms = Date.parse(value.slice(0, 19) + match[5]);
+  // Canonicalize equal instants for cursor binding without rounding fractional digits.
+  if (Number.isFinite(ms)) return [ms, (match[4] ?? "").replace(/0+$/, "")];
+}
+
+function compareTime([a, fractionA]: Timestamp, [b, fractionB]: Timestamp): number {
+  return a - b || (fractionA < fractionB ? -1 : fractionA > fractionB ? 1 : 0);
 }
 
 const queryKeys = {
   task_id: true, limit: true, cursor: true, tool_name: true, since_timestamp: true, until_timestamp: true,
   tool_call_id: true, disambiguation_index: true, entry_id: true, result_index: true, segment_part: true,
-  offset: true, length: true, source_version: true,
-} satisfies Record<keyof ActivityQuery, true>;
+  offset: true, length: true, source_version: true, signal: true,
+} satisfies Record<keyof ActivityReadQuery, true>;
 
 type Position = [eventOffset: number, callOffset: number, contentIndex: number];
 const compare = (a: Position, b: Position) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -71,11 +78,9 @@ function parse(input: unknown) {
     badInput("Unknown activity parameter; supply task_id, not session_path.");
   }
   const { task_id, limit = 5, cursor, tool_name, since_timestamp, until_timestamp, tool_call_id,
-    disambiguation_index, entry_id, result_index, segment_part, offset = 0, length = 2000, source_version } = input;
-  if (!nonempty(task_id) || !isAbsolute(task_id) || normalize(task_id) !== task_id
-      || !task_id.endsWith(".jsonl") || task_id.includes("\0") || Buffer.byteLength(task_id) > 4096) {
-    badInput("task_id must be a canonical absolute .jsonl path.");
-  }
+    disambiguation_index, entry_id, result_index, segment_part, offset = 0, length = 2000, source_version, signal } = input;
+  if (!isCanonicalSessionPathSyntax(task_id)) badInput("task_id must be a canonical absolute .jsonl path.");
+  if (signal !== undefined && !(signal instanceof AbortSignal)) badInput("Invalid activity cancellation signal.");
   const identifier = (value: unknown): string | undefined => {
     if (value === undefined) return;
     if (!nonempty(value) || Buffer.byteLength(value) > 8192) badInput("Invalid activity identifier.");
@@ -89,7 +94,7 @@ function parse(input: unknown) {
   if (segment_part !== undefined && segment_part !== "args" && segment_part !== "result") badInput("Invalid segment_part.");
   const since = timestamp(since_timestamp), until = timestamp(until_timestamp);
   if ((since_timestamp !== undefined && since === undefined) || (until_timestamp !== undefined && until === undefined)
-      || (since !== undefined && until !== undefined && since > until)) badInput("Expected an ordered range of timezone-qualified ISO timestamps.");
+      || (since && until && compareTime(since, until) > 0)) badInput("Expected an ordered range of timezone-qualified ISO timestamps.");
   if (tool_call_id === undefined) {
     if ([entry_id, disambiguation_index, result_index, segment_part, input.offset, input.length, source_version]
       .some(value => value !== undefined)) badInput("Detail parameters require tool_call_id.");
@@ -118,7 +123,7 @@ function parse(input: unknown) {
   if (offset > 0 && !version) badInput("Continued segments require source_version.");
   const part: "args" | "result" = segment_part ?? "result";
   return { path: task_id, limit, page, version, tool, since, until, filter, callId,
-    callIndex: disambiguation_index, entryId, resultIndex: result_index, part, offset, length };
+    callIndex: disambiguation_index, entryId, resultIndex: result_index, part, offset, length, signal };
 }
 type Query = ReturnType<typeof parse>;
 
@@ -181,8 +186,8 @@ async function readSnapshot(file: FileHandle, size: number, q: Query,
     if (diagnostics.length < 5) diagnostics.push({ kind, message, byte_offset: location.byte_offset,
       line_byte_length: location.line_byte_length, line_number: location.line_number, content_index: location.content_index });
   };
-  const inRange = (time: number | undefined) => (q.since === undefined && q.until === undefined)
-    || (time !== undefined && (q.since === undefined || time >= q.since) && (q.until === undefined || time <= q.until));
+  const inRange = (time: Timestamp | undefined) => (!q.since && !q.until)
+    || (time !== undefined && (!q.since || compareTime(time, q.since) >= 0) && (!q.until || compareTime(time, q.until) <= 0));
   let sessionId: string | undefined;
   const accept = (parts: Buffer[], location: ActivityLocation) => {
     const bytes = parts.length === 1 ? parts[0] : parts.length > 1 ? Buffer.concat(parts, location.line_byte_length) : undefined;
@@ -295,9 +300,11 @@ async function readSnapshot(file: FileHandle, size: number, q: Query,
   let hasher = createHash("sha256"), pendingHash: typeof hasher | undefined;
   let pos = 0, end = 0, line = 0, pending = 0, priorVerified = !prior, sawBase = pagingBase === 0;
   let parts: Buffer[] = [];
+  q.signal?.throwIfAborted();
   while (pos < size) {
     const buffer = Buffer.allocUnsafe(Math.min(READ_BYTES, size - pos));
     const { bytesRead } = await file.read(buffer, 0, buffer.length, pos);
+    q.signal?.throwIfAborted();
     if (bytesRead === 0) stale();
     const chunk = buffer.subarray(0, bytesRead);
     for (let from = 0; from < bytesRead;) {
@@ -342,10 +349,12 @@ function serialize(value: unknown): string {
   catch { return invalidSession("Recorded payload exceeds the supported JSON nesting depth."); }
 }
 
-async function prefixDigest(file: FileHandle, end: number): Promise<string> {
+async function prefixDigest(file: FileHandle, end: number, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const buffer = Buffer.allocUnsafe(READ_BYTES), hasher = createHash("sha256");
   for (let position = 0; position < end;) {
     const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, end - position), position);
+    signal?.throwIfAborted();
     if (!bytesRead) stale();
     hasher.update(buffer.subarray(0, bytesRead));
     position += bytesRead;
@@ -376,20 +385,28 @@ export function mcpActivityResult(response: ActivityResponse) {
 /** Budget both actual wire envelopes before emitting a cursor or segment extent. */
 export function fitsActivityWire(response: ActivityResponse): boolean {
   return [piActivityResult, mcpActivityResult].every(format =>
-    utf8ByteLength(JSON.stringify(format(response))) <= ACTIVITY_WIRE_MAX_BYTES);
+    Buffer.byteLength(JSON.stringify(format(response)), "utf8") <= ACTIVITY_WIRE_MAX_BYTES);
+}
+
+function boundedActivity(response: ActivityResponse): ActivityResponse {
+  if (!fitsActivityWire(response)) invalidSession("Required activity metadata exceeds the wire byte limit.");
+  return response;
 }
 
 async function savedSegment(file: FileHandle, call: Call, result: Result | undefined, q: Query): Promise<string> {
   const target = q.part === "args" ? call : result;
   if (!target?.recordDigest) stale();
   const { byte_offset, line_byte_length } = target.location;
-  const buffer = Buffer.allocUnsafe(line_byte_length);
+  q.signal?.throwIfAborted();
+  const buffer = Buffer.allocUnsafe(line_byte_length), hasher = createHash("sha256");
   for (let at = 0; at < buffer.length;) {
-    const { bytesRead } = await file.read(buffer, at, buffer.length - at, byte_offset + at);
+    const { bytesRead } = await file.read(buffer, at, Math.min(READ_BYTES, buffer.length - at), byte_offset + at);
+    q.signal?.throwIfAborted();
     if (!bytesRead) stale();
+    hasher.update(buffer.subarray(at, at + bytesRead));
     at += bytesRead;
   }
-  if (createHash("sha256").update(buffer).digest("hex") !== target.recordDigest) stale();
+  if (hasher.digest("hex") !== target.recordDigest) stale();
   const row = record(buffer);
   if (!("value" in row) || !isRecord(row.value) || !isRecord(row.value.message)) stale();
   const message = row.value.message;
@@ -404,18 +421,18 @@ async function detail(file: FileHandle, snapshot: Snapshot, source: Source, q: Q
   const diagnostics = diagnosticsFor(snapshot);
   if (!group.length) {
     if (q.version) badInput("source_version does not match the selected call.");
-    return { status: snapshot.diagnosticCount ? "partial" : "not_found", ...diagnostics,
+    return boundedActivity({ status: snapshot.diagnosticCount ? "partial" : "not_found", ...diagnostics,
       error: snapshot.diagnosticCount ? { code: "LARVA_SESSION_INVALID", message: "Call ID not observed; inspection was incomplete." }
-        : { code: "LARVA_SESSION_NOT_FOUND", message: "Call ID not found in recorded session." } };
+        : { code: "LARVA_SESSION_NOT_FOUND", message: "Call ID not found in recorded session." } });
   }
   const matching = q.callIndex !== undefined ? group.slice(q.callIndex, q.callIndex + 1)
     : q.entryId !== undefined ? group.filter(call => call.location.entry_id === q.entryId) : group;
   if (!matching.length) badInput("Call selector is out of range or does not match.");
   if (matching.length > 1) {
     if (q.version) badInput("source_version requires an exact call selection.");
-    return { status: "ambiguous", candidates: matching.slice(0, 5).map(c => ({ index: c.index, ...c.location,
+    return boundedActivity({ status: "ambiguous", candidates: matching.slice(0, 5).map(c => ({ index: c.index, ...c.location,
       call_timestamp: c.timestamp })), total_candidates_count: matching.length, candidates_truncated: matching.length > 5,
-      selection: "Use the zero-based disambiguation_index or an entry_id that selects one call.", ...diagnostics };
+      selection: "Use the zero-based disambiguation_index or an entry_id that selects one call.", ...diagnostics });
   }
   const call = matching[0], count = call.results.length;
   const result = (q.resultIndex !== undefined ? call.results[q.resultIndex] : !call.uncertain && count === 1 ? call.results[0] : undefined)?.result;
@@ -433,6 +450,7 @@ async function detail(file: FileHandle, snapshot: Snapshot, source: Source, q: Q
         result_timestamp: r.timestamp, is_error: r.preview.is_error })) : undefined,
       selected_result_index: q.resultIndex,
     } };
+  boundedActivity(response);
   if (q.part === "result" && !result) {
     if (q.version) badInput("source_version does not match an available segment.");
     return response;
@@ -442,6 +460,11 @@ async function detail(file: FileHandle, snapshot: Snapshot, source: Source, q: Q
   if (q.version && q.version.selection !== selection) badInput("source_version belongs to a different call, result or segment part.");
   const text = await savedSegment(file, call, result, q);
   if (q.offset > text.length) badInput("Offset exceeds saved data length.");
+  const splitsPair = (at: number) => {
+    const before = text.charCodeAt(at - 1), after = text.charCodeAt(at);
+    return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+  };
+  if (splitsPair(q.offset)) badInput("Offset splits a UTF-16 surrogate pair.");
   const source_version = encode({ ...source, selection });
   const segment = (length: number): ActivitySegment => {
     const next = q.offset + length;
@@ -449,13 +472,16 @@ async function detail(file: FileHandle, snapshot: Snapshot, source: Source, q: Q
       length, total_chars: text.length, has_more: next < text.length, continuation_offset: next < text.length ? next : undefined,
       source_version, upstream_truncated: q.part === "result" ? result?.preview.upstream_truncated : undefined };
   };
-  let length = Math.min(q.length, text.length - q.offset);
-  response.call.segment = segment(length);
-  while (!fitsActivityWire(response) && length > 1) {
-    length = Math.max(1, Math.floor(length * 0.75));
+  // A length of one at a non-BMP character still has to advance by the whole pair.
+  const minimum = q.offset === text.length ? 0 : splitsPair(q.offset + 1) ? 2 : 1;
+  let length = Math.max(minimum, Math.min(q.length, text.length - q.offset));
+  for (;;) {
+    if (splitsPair(q.offset + length)) length--;
     response.call.segment = segment(length);
+    if (fitsActivityWire(response)) return response;
+    if (length === minimum) invalidSession("Required activity segment exceeds the wire byte limit.");
+    length = Math.max(minimum, Math.floor(length * 0.75));
   }
-  return response;
 }
 
 function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse {
@@ -517,15 +543,19 @@ function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse
       item.action_truncated = true;
     }
   }
-  return response;
+  return boundedActivity(response);
 }
 
-/** Read-only recorded evidence; does not consult or mutate live run state. */
+/** Read-only recorded evidence. The internal signal rejects with its abort reason. */
 export async function inspectSubagentActivity(larvaHome: string, input: unknown): Promise<ActivityResponse> {
+  let signal: AbortSignal | undefined;
   try {
     const q = parse(input);
+    signal = q.signal;
+    signal?.throwIfAborted();
     const target = await resolveCanonicalSessionPath(larvaHome, q.path);
     const file = await open(target, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    let response: ActivityResponse;
     try {
       const initial = await file.stat({ bigint: true });
       if (!initial.isFile()) invalidSession("Target is not a regular session file.");
@@ -542,13 +572,14 @@ export async function inspectSubagentActivity(larvaHome: string, input: unknown)
       const header = await readSessionHeader(larvaHome, target);
       const snapshot = await readSnapshot(file, size, q, header, prior);
       const source = { file: identity, end: snapshot.end, digest: snapshot.digest };
-      const response = q.callId !== undefined ? await detail(file, snapshot, source, q) : listing(snapshot, source, q);
-      if (await prefixDigest(file, snapshot.end) !== snapshot.digest) stale();
+      response = q.callId !== undefined ? await detail(file, snapshot, source, q) : listing(snapshot, source, q);
+      if (await prefixDigest(file, snapshot.end, signal) !== snapshot.digest) stale();
       await checkTarget();
-      if (!fitsActivityWire(response)) invalidSession("Required activity metadata exceeds the wire byte limit.");
-      return response;
     } finally { await file.close(); }
+    signal?.throwIfAborted();
+    return response;
   } catch (error) {
+    signal?.throwIfAborted();
     if (isErrno(error, "ENOENT")) {
       return { status: "failed", error: { code: "LARVA_SESSION_NOT_FOUND", message: "Session file not found." } };
     }
