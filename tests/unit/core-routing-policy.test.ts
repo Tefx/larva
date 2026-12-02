@@ -162,7 +162,9 @@ test("config defaults, allowed endpoints, and closed nested validation", () => {
     gc: { max_age_days: 3650, max_bytes: 1_048_576 },
   };
   assert.deepEqual(parseLarvaConfig(valid), valid);
-  for (const value of [null, [], "{}", new Date(), { unknown: true }, { default_persona: "bad--name" },
+  assert.deepEqual(parseLarvaConfig({ __proto__: null, ...valid, subagent: { __proto__: null, ...valid.subagent } }), valid);
+  for (const value of [null, [], "{}", new Date(), { subagent: new Date() }, { gc: new Date() },
+    { unknown: true }, { default_persona: "bad--name" },
     { switch_mode: "unknown" }, { confirm_timeout_ms: 999 }, { confirm_timeout_ms: 86_400_001 },
     { subagent: null }, { subagent: { unknown: 1 } }, { subagent: { root_session_spawn: true } },
     { subagent: { extension_sources: ["same", "same"] } }, { subagent: { extension_sources: [""] } },
@@ -229,10 +231,11 @@ test("model-map validation and precedence: exact key, longest prefix, then split
   assert.deepEqual(resolveModelRoute("old/group2", empty), { provider: "narrow", model_id: "2" });
   const nonempty = parseModelMapDoc({ prefix_rules: [{ ...entire, to_model_id_prefix: "replacement" }] });
   assert.deepEqual(resolveModelRoute("old/group", nonempty), { provider: "narrow", model_id: "replacement" });
-  const own = parseModelMapDoc({ models: { ["__proto__"]: exact } });
+  const own = parseModelMapDoc({ __proto__: null, models: { ["__proto__"]: exact } });
   assert.deepEqual(resolveModelRoute("__proto__", own), exact);
   assert.throws(() => resolveModelRoute("constructor", own), { code: "LARVA_BAD_INPUT" });
-  for (const value of [undefined, null, [], { unknown: true }, { models: [] }, { models: { "a b": exact } },
+  for (const value of [undefined, null, [], new Date(), { models: new Date() }, { models: { model: new Date() } },
+    { prefix_rules: [new Date()] }, { unknown: true }, { models: [] }, { models: { "a b": exact } },
     { models: { model: { ...exact, extra: true } } }, { models: { model: { ...exact, provider: "" } } },
     { models: { model: { ...exact, model_id: "a\nb" } } }, { prefix_rules: {} }, { prefix_rules: [broad, broad] },
     { prefix_rules: [{ ...narrow, from_prefix: "" }] }, { prefix_rules: [{ ...narrow, to_model_id_prefix: " " }] },

@@ -1,13 +1,10 @@
 import { basename, extname } from "node:path";
 import { canonicalizePersona } from "./digest.ts";
 import { LarvaError } from "./errors.ts";
-import { isRecord, isValidPersonaId, THINKING_LEVELS } from "./predicates.ts";
+import { clipCodePoints, isPlainObject, isThinkingLevel, isValidPersonaId } from "./predicates.ts";
 import type { PersonaInputFormat, PersonaSpec, PersonaSummary } from "./types.ts";
-import { parseYamlFrontmatter, serializeYamlFrontmatter } from "./yaml-frontmatter.ts";
+import { parseYamlFrontmatter } from "./yaml-frontmatter.ts";
 
-export { computePersonaDigest } from "./digest.ts";
-
-export { isValidPersonaId } from "./predicates.ts";
 const markdownFields = ["id", "description", "model", "thinking", "can_spawn", "tools"];
 const jsonFields = [...markdownFields, "prompt", "spec_digest"];
 const modelRoute = /^[^\s/]+\/[^\s]+$/;
@@ -18,13 +15,11 @@ function invalid(message: string): never {
 }
 
 function closedObject(value: unknown, label: string, allowed: readonly string[]): Record<string, unknown> {
-  if (!isRecord(value)) invalid(`${label} must be an object.`);
-  const fields: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (!allowed.includes(key)) invalid(`Unexpected ${label} field: ${JSON.stringify(key)}.`);
-    fields[key] = item;
+  if (!isPlainObject(value)) invalid(`${label} must be an object.`);
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) invalid(`Unexpected ${label} field: ${JSON.stringify(clipCodePoints(key, 128))}.`);
   }
-  return fields;
+  return value;
 }
 
 function isWellFormedString(value: unknown): value is string {
@@ -67,8 +62,7 @@ function parse(text: string, format: PersonaInputFormat, stem?: string): Persona
   if (!isValidPersonaId(id)) invalid("id must be a lowercase kebab-case identifier.");
   if (stem !== undefined && id !== stem) invalid("Persona id must match the filename stem.");
   if (!isWellFormedString(model) || !modelRoute.test(model)) invalid("model must be a whitespace-free provider/model_id route.");
-  const level = THINKING_LEVELS.find(candidate => candidate === thinking);
-  if (thinking !== undefined && level === undefined) invalid("Invalid thinking level.");
+  if (thinking !== undefined && !isThinkingLevel(thinking)) invalid("Invalid thinking level.");
 
   let spawn: PersonaSpec["can_spawn"] | undefined;
   if (can_spawn === undefined || typeof can_spawn === "boolean") spawn = can_spawn;
@@ -84,7 +78,7 @@ function parse(text: string, format: PersonaInputFormat, stem?: string): Persona
     ? uniqueStrings(policy[key], `tools.${key}`, entry => toolPattern.test(entry))
     : undefined;
   const spec = canonicalizePersona({
-    id, model, thinking: level, can_spawn: spawn,
+    id, model, thinking, can_spawn: spawn,
     description: normalizeText(description, "description"),
     prompt: normalizeText(md ? md.body : fields.prompt, "prompt"),
     tools: { allow: patterns("allow"), deny: patterns("deny") },
@@ -108,15 +102,6 @@ export function parsePersonaFile(text: string, filePath: string): PersonaSpec {
 export function parsePersonaInput(text: string, source = "-"): PersonaSpec {
   if (source !== "-") return parsePersonaFile(text, source);
   return parse(text, text.trimStart().startsWith("{") ? "json" : "md");
-}
-
-export function serializePersonaMarkdown(spec: PersonaSpec): string {
-  const { id, description, model, thinking, can_spawn, tools, prompt } = spec;
-  return serializeYamlFrontmatter({ id, description, model, thinking, can_spawn, tools }, prompt);
-}
-
-export function serializePersonaJson(spec: PersonaSpec): string {
-  return `${JSON.stringify(spec, null, 2)}\n`;
 }
 
 export function toPersonaSummary(spec: PersonaSpec): PersonaSummary {

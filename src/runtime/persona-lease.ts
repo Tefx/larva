@@ -1,5 +1,5 @@
 import { isLarvaError, LarvaError } from "../core/errors.ts";
-import { isValidPersonaId } from "../core/persona.ts";
+import { isValidPersonaId } from "../core/predicates.ts";
 import type {
   PersonaLease, PersonaSwitchToolInput, PersonaSwitchToolOutput, SwitchConfirmationChoice, SwitchMode,
 } from "../core/types.ts";

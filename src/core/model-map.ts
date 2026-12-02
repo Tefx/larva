@@ -1,6 +1,6 @@
 import { basename, join } from "node:path";
 import { LarvaError } from "./errors.ts";
-import { isRecord } from "./predicates.ts";
+import { isPlainObject } from "./predicates.ts";
 import type { ModelMapDoc, ModelMapEntry, ModelMapPrefixRule, ResolvedModelRoute } from "./types.ts";
 
 function invalid(field: string): never {
@@ -8,10 +8,7 @@ function invalid(field: string): never {
 }
 
 function object(value: unknown, field: string, keys?: readonly string[]): Record<string, unknown> {
-  if (!isRecord(value)) return invalid(field);
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if ((prototype !== null && prototype !== Object.prototype)
-      || (keys && Object.keys(value).some(key => !keys.includes(key)))) return invalid(field);
+  if (!isPlainObject(value) || (keys && Object.keys(value).some(key => !keys.includes(key)))) return invalid(field);
   return value;
 }
 

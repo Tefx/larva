@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { LarvaError } from "./errors.ts";
-import { isRecord, isValidPersonaId } from "./predicates.ts";
+import { isPlainObject, isValidPersonaId } from "./predicates.ts";
 import type { LarvaConfig } from "./types.ts";
 
 const MAX_TIMEOUT_MS = 86_400_000;
@@ -11,10 +11,7 @@ function invalid(field: string): never {
 }
 
 function object(value: unknown, field: string, keys: readonly string[]): Record<string, unknown> {
-  if (!isRecord(value)) return invalid(field);
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if ((prototype !== null && prototype !== Object.prototype)
-      || Object.keys(value).some(key => !keys.includes(key))) return invalid(field);
+  if (!isPlainObject(value) || Object.keys(value).some(key => !keys.includes(key))) return invalid(field);
   return value;
 }
 

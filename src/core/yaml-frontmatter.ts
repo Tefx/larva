@@ -41,10 +41,3 @@ export function parseYamlFrontmatter(text: string): { fields: unknown; body: str
   });
   return { fields: doc.toJS(), body: normalized.slice(closing.lastIndex) };
 }
-
-export function serializeYamlFrontmatter(fields: Record<string, unknown>, body: string): string {
-  // JSON flow style quotes every string, preserving strings that resemble YAML syntax.
-  const header = JSON.stringify(fields).replace(nonPrintable, c =>
-    `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-  return `---\n${header}\n---\n${body}\n`;
-}

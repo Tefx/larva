@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { LarvaError } from "../../src/core/errors.ts";
-import {
-  computePersonaDigest, isValidPersonaId, parsePersonaFile, parsePersonaInput,
-  serializePersonaJson, serializePersonaMarkdown, toPersonaSummary,
-} from "../../src/core/persona.ts";
-import { parseYamlFrontmatter, serializeYamlFrontmatter } from "../../src/core/yaml-frontmatter.ts";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { LarvaError, toErrorEnvelope } from "../../src/core/errors.ts";
+import { parsePersonaFile, parsePersonaInput, toPersonaSummary } from "../../src/core/persona.ts";
+import { isValidPersonaId } from "../../src/core/predicates.ts";
+import { parseYamlFrontmatter } from "../../src/core/yaml-frontmatter.ts";
+
+const schema: object = JSON.parse(readFileSync(new URL("../../contracts/persona_spec.schema.json", import.meta.url), "utf8"));
+const validate = new Ajv2020({ strict: true }).compile(schema);
 
 const minimal = { id: "review-2", description: "Inspect entries.", model: "provider/model", prompt: "Check the rubric." };
 const json = (fields: Record<string, unknown> = {}) => JSON.stringify({ ...minimal, ...fields });
@@ -40,13 +43,12 @@ test("canonical Markdown and JSON round-trip through the same normalized spec an
     tools: { allow: ["read", "search*"], deny: ["delete", "write*"] },
     spec_digest: "sha256:47c5c54e700f9ac38e8c6e15505671528037d996b8cfe5c8da2fd02886a2435f",
   });
-  assert.deepEqual(parsePersonaInput(serializePersonaMarkdown(spec)), spec);
-  assert.deepEqual(parsePersonaInput(serializePersonaJson(spec)), spec);
+  assert.equal(validate(spec), true, JSON.stringify(validate.errors));
+  assert.deepEqual(parsePersonaInput(JSON.stringify(spec)), spec);
   assert.deepEqual(toPersonaSummary(spec), {
     id: spec.id, description: spec.description, model: spec.model, thinking: "medium",
     can_spawn: ["alpha", "zebra"], spec_digest: spec.spec_digest,
   });
-  assert.equal(computePersonaDigest({ ...spec, can_spawn: input.can_spawn, tools: input.tools }), spec.spec_digest);
   assert.deepEqual(input.can_spawn, ["zebra", "alpha"]);
   assert.deepEqual(input.tools, { deny: ["write*", "delete"], allow: ["search*", "read"] });
 });
@@ -56,7 +58,7 @@ test("digest defaults match their explicit forms and supplied digests are verifi
   assert.equal(defaults.thinking, "medium");
   assert.equal(defaults.can_spawn, false);
   assert.deepEqual(defaults.tools, { allow: [], deny: [] });
-  assert.equal(computePersonaDigest(minimal), defaults.spec_digest);
+  assert.equal(validate(defaults), true, JSON.stringify(validate.errors));
   assert.deepEqual(parsePersonaInput(json({ thinking: "medium", can_spawn: false, tools: {} })), defaults);
   assert.deepEqual(parsePersonaInput(json({ spec_digest: defaults.spec_digest })), defaults);
   invalid(() => parsePersonaInput(json({ spec_digest: `sha256:${"0".repeat(64)}` })));
@@ -127,7 +129,6 @@ test("YAML subset reads block and flow collections, JSON/Core scalars, and quote
     empty: "\n", continued: { key: "value" },
   });
   assert.equal(body, "# Body\n---\nBody's own marker\n");
-  assert.deepEqual(parseYamlFrontmatter(serializeYamlFrontmatter(fields, "body")).fields, fields);
 });
 
 test("YAML explicit block and flow keys produce the same canonical PersonaSpec as JSON", () => {
@@ -216,7 +217,9 @@ test("both representations normalize only description and prompt and preserve sp
   invalid(() => parsePersonaInput(md(`id: review-2\nmodel: provider/model\ndescription: '   '`)));
   invalid(() => parsePersonaInput(md(`id: review-2\n${basicHeader}`, " \t\n\n")));
   const spec = parsePersonaInput(json({ description: "true\u2028---\n!tag *alias\u0001\u007f\u0084\uffff", prompt: "---\ntext" }));
-  assert.deepEqual(parsePersonaInput(serializePersonaMarkdown(spec)), spec);
+  assert.deepEqual(parsePersonaInput(md([
+    "id: review-2", "model: provider/model", 'description: "true\\u2028---\\n!tag *alias\\u0001\\u007f\\u0084\\uffff"',
+  ].join("\n"), "---\ntext")), spec);
   for (const value of [" provider/model", "provider/model ", "provider/mod el", "provider/", "/model", "provider", 1]) {
     invalid(() => parsePersonaInput(json({ model: value })), String(value));
   }
@@ -235,8 +238,20 @@ test("Persona admission rejects lone UTF-16 surrogates without rejecting supplem
     invalid(() => parsePersonaFile(md(`description: ${escaped}\nmodel: provider/model`), "/tmp/review-2.md"));
     invalid(() => parsePersonaFile(md(`${basicHeader}\ntools: { allow: [${escaped}] }`), "/tmp/review-2.md"));
   }
-  const spec = parsePersonaInput(json({ description: "Inspect 🔎", prompt: "Search 🔎", model: "provider/🔎", tools: { allow: ["🔎*"] } }));
-  assert.deepEqual(parsePersonaInput(serializePersonaMarkdown(spec)), spec);
+  const fields = { description: "Inspect 🔎", prompt: "Search 🔎", model: "provider/🔎", tools: { allow: ["🔎*"] } };
+  const fromJson = parsePersonaInput(json(fields));
+  const fromMarkdown = parsePersonaFile(md([
+    "description: Inspect 🔎", "model: provider/🔎", 'tools: { allow: ["🔎*"] }',
+  ].join("\n"), "Search 🔎"), "/tmp/review-2.md");
+  assert.deepEqual(fromMarkdown, fromJson);
+  assert.deepEqual(fromJson, {
+    ...minimal, ...fields, tools: { allow: ["🔎*"], deny: [] }, thinking: "medium", can_spawn: false,
+    spec_digest: fromJson.spec_digest,
+  });
+  for (const spec of [fromJson, fromMarkdown]) {
+    assert.equal(validate(spec), true, JSON.stringify(validate.errors));
+    assert.deepEqual(parsePersonaInput(JSON.stringify(spec)), spec);
+  }
 });
 
 test("can_spawn, tool patterns, and thinking enforce strict domains and cardinality", () => {
@@ -271,4 +286,28 @@ test("closed schemas reject retired, unknown, and representation-specific fields
   invalid(() => parsePersonaInput(md(`id: review-2\n${basicHeader}\nspec_digest: ${spec_digest}`)));
   invalid(() => parsePersonaInput(md(`id: review-2\n${basicHeader}\ntools: {extra: []}`)));
   invalid(() => parsePersonaInput(md(`id: review-2\n${basicHeader}\n? unexpected\n: false`)));
+});
+
+test("unknown keys echo a bounded Unicode prefix in the startup error envelope", () => {
+  for (const prefix of ["a".repeat(127) + "🔎", "\0".repeat(128)]) {
+    const key = prefix + "🔎".repeat(2000);
+    const quoted = JSON.stringify(key);
+    const header = `id: review-2\n${basicHeader}`;
+    const cases = [
+      ["persona", json({ [key]: false })],
+      ["frontmatter", md(`${header}\n? ${quoted}\n: false`)],
+      ["tools", json({ tools: { [key]: [] } })],
+      ["tools", md(`${header}\ntools:\n  ? ${quoted}\n  : []`)],
+    ];
+    for (const [label, input] of cases) {
+      assert.throws(() => parsePersonaInput(input), error => {
+        const envelope = toErrorEnvelope(error);
+        assert.deepEqual(envelope.error, {
+          code: "LARVA_PERSONA_INVALID", message: `Unexpected ${label} field: ${JSON.stringify(prefix)}.`,
+        });
+        assert.ok(Buffer.byteLength(`${JSON.stringify(envelope)}\n`, "utf8") <= 4096);
+        return true;
+      });
+    }
+  }
 });

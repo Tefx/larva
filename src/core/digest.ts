@@ -21,7 +21,3 @@ export function canonicalizePersona(fields: PersonaFields): PersonaSpec {
   const hex = createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
   return { ...canonical, spec_digest: `sha256:${hex}` };
 }
-
-export function computePersonaDigest(fields: PersonaFields): string {
-  return canonicalizePersona(fields).spec_digest;
-}
