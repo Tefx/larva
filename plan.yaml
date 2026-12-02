@@ -161133,7 +161133,7 @@ phases:
   - id: larva_0_9_pre_cutover_closure.pi_extension_projection_session_and_reload
     name: Converge Pi extension projection, borrow lifecycle, reload hydration, and
       commands/tools
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -161239,6 +161239,16 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-02T05:42:32.231729Z'
+    done_at: '2026-12-02T06:15:47.233297+00:00'
+    evidence: 'Converged Pi extension projection (`src/pi-extension.ts`, `src/runtime/system-prompt.ts`),
+      borrow lifecycle (`src/runtime/persona-lease.ts`), reload hydration (`src/runtime/session-context.ts`),
+      and commands/tools (`src/surfaces/pi-commands.ts`, `src/surfaces/pi-tools.ts`),
+      and updated `tests/unit/session-context.test.ts`, `tests/integration/pi-extension-surface.test.ts`,
+      and `tests/e2e/pi-rpc.test.ts`. Committed and fast-forwarded onto `v0.9` at
+      `82139256` (clean rebase; full-repo `npm run typecheck` exited 0). Verified
+      `npm run typecheck` and 3 test suites (83 passed, 0 failed, 0 skipped). Note:
+      `src/pi-extension.ts` can now optionally pass shared `PersonaStore` / `map`
+      into `SubagentSupervisor` (from concurrent `runtime_supervisor_rpc_and_preload_closure`).'
   - id: larva_0_9_pre_cutover_closure.runtime_supervisor_rpc_and_preload_closure
     name: Close supervisor, child RPC client, settlement barrier, outbox, and preload
       invariants
