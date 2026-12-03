@@ -18,7 +18,34 @@ const terminalMarker = { success: "✓", failed: "✗", cancelled: "⚠" } as co
 const key = (row: Row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
 const actionFor = (row: Row | undefined) => row && "run_epoch" in row
   ? row.cleanup_unconfirmed ? "Retry cleanup" : !isTerminal(row.status) && row.status !== "cancelling" ? "Cancel" : undefined : undefined;
-const time = (value: string) => /^\d{4}-\d\d-\d\dT/.test(value) ? `${value.slice(5, 10)} ${value.slice(11, 19)}` : value;
+function time(value: string): string {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return terminalText(value);
+  const date = new Date(parsed);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function statusBadge(item: RunSnapshot): { badge: string; color: "accent" | "warning" | "success" | "error" } {
+  switch (item.status) {
+    case "accepted": return { badge: "… acc ", color: "accent" };
+    case "running": return item.phase === "stall_suspected" ? { badge: "⚠ stl ", color: "warning" } : { badge: "▶ run ", color: "accent" };
+    case "awaiting_input": return { badge: "? ask ", color: "warning" };
+    case "cancelling": return { badge: "■ cxl ", color: "warning" };
+    case "success": return item.cleanup_unconfirmed ? { badge: "⚠ cln ", color: "warning" } : { badge: "✓ ok  ", color: "success" };
+    case "failed": return { badge: "✗ err ", color: "error" };
+    case "cancelled": return { badge: "⚠ cnc ", color: "warning" };
+  }
+}
+
+function progressTag(item: RunSnapshot): string {
+  if (isTerminal(item.status)) return "";
+  if (item.active_tool) return ` [${terminalText(item.active_tool.name)}]`;
+  if (item.status === "awaiting_input") return " [awaiting input]";
+  if (item.phase === "starting" || item.phase === "stall_suspected") return ` [${terminalText(item.phase.replaceAll("_", " "))}]`;
+  return "";
+}
+
 const diskStatus = (row: DiskSessionSummary) => row.lock_state === "unlocked" ? "Recorded session" : `Busy (${row.lock_state})`;
 
 async function listScope(supervisor: SubagentSupervisor, scope: typeof scopes[number]): Promise<SubagentStatusOutput> {
@@ -113,7 +140,10 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         void refresh();
         repaint();
       };
-      const unsubscribe = supervisor.subscribe(() => { if (exact || scopes[scope] !== "Disk") void refresh(); });
+      const unsubscribe = supervisor.subscribe(() => {
+        if (exact || scopes[scope] !== "Disk") void refresh();
+        else if (mode === "selector") repaint(); // The live count changes without rescanning Disk.
+      });
       cleanup = () => {
         if (closed) return;
         closed = true; unsubscribe(); done();
@@ -266,7 +296,11 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           }
           if (room >= 3) {
             if (mode === "failures") lines.push(accent("Startup failures · U back"));
-            else if (mode === "selector") lines.push(accent(`Select subagent · [ / ] scope · ${scopes.map(name => name === scopeName ? `● ${name}` : `○ ${name}`).join("   ")}${exact ? "   ● Task" : ""}`));
+            else if (mode === "selector") {
+              const count = supervisor.captureFleet().length;
+              const labels = scopes.map(name => `${name === scopeName ? "●" : "○"} ${name === "Active" ? `Active (${count})` : name}`);
+              lines.push(accent(`Select subagent · [ / ] scope · ${labels.join("   ")}${exact ? "   ● Task" : ""}`));
+            }
             else {
               const labels = tabs.map((label, i) => i === tab ? accent(`● ${i + 1} ${label}`) : dim(`○ ${i + 1} ${label}`));
               const bar = wrapTextWithAnsi(labels.join(inner >= 64 ? "   " : " "), inner);
@@ -292,15 +326,20 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             const first = Math.max(0, Math.min(index - Math.floor(viewport / 2), list.length - viewport));
             for (const item of list.slice(first, first + viewport)) {
               const button = actionFor(item);
-              const text = "run_epoch" in item ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${item.persona_id} · ${item.task_preview || item.phase}`
-                : `${shortTaskId(item.task_id)} ${item.lock_state} · ${item.cwd}`;
-              const prefix = item === active ? "› " : "  ";
-              const actionText = button ? `[${button}] ` : "";
-              const label = terminalText(prefix + actionText + text);
+              const isRun = "run_epoch" in item;
+              const text = isRun ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${terminalText(item.persona_id)}${progressTag(item)} · ${terminalText(item.task_preview || item.phase)}`
+                : `${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} · ${terminalText(item.cwd)}`;
+              const selectedRow = item === active;
+              const head = (selectedRow ? "› " : "  ") + (button ? `[${button}] ` : "");
+              const badge = isRun ? statusBadge(item) : undefined;
+              const label = (selectedRow ? accent(head) : head)
+                + (badge ? theme.fg(badge.color, selectedRow ? theme.bold(badge.badge) : badge.badge) : "")
+                + (selectedRow ? accent(text) : text);
+              const headWidth = visibleWidth(head);
               hitRows.set(frame.top + lines.length, { row: item, start: frame.inset,
                 end: frame.inset + Math.min(visibleWidth(label), inner),
-                actionEnd: button && visibleWidth(prefix + actionText) <= inner ? frame.inset + 2 + actionText.length - 1 : 0 });
-              lines.push(item === active ? accent(label) : label);
+                actionEnd: button && headWidth <= inner ? frame.inset + headWidth - 1 : 0 });
+              lines.push(label);
             }
             if (list.length > viewport) range = ` · ${Math.max(0, index + 1)}/${list.length}`;
           } else {

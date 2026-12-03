@@ -197,6 +197,44 @@ test("Pi strips terminal controls, keeps JSON-like results literal, and renders 
   assert.deepEqual(result.render(70), ["Invalid query", "Use an exact handle."]);
 });
 
+test("Pi console aligns status badges and shows local start times and live progress", async () => {
+  const app = overlay(24);
+  const tool = { tool_call_id: "read-1", name: "read", status: "running" } as const;
+  const cases: [Partial<RunSnapshot>, string, string][] = [
+    [{ status: "accepted", phase: "starting" }, "… acc ", " [starting]"],
+    [{ active_tool: tool }, "▶ run ", " [read]"],
+    [{ phase: "stall_suspected" }, "⚠ stl ", " [stall suspected]"],
+    [{ status: "awaiting_input", phase: "awaiting_input" }, "? ask ", " [awaiting input]"],
+    [{ status: "cancelling", phase: "cancelling" }, "■ cxl ", ""],
+    [{ status: "success", phase: "success", cleanup_unconfirmed: true }, "⚠ cln ", ""],
+    [{ status: "success", phase: "success", active_tool: tool }, "✓ ok  ", ""],
+    [{ status: "failed", phase: "failed" }, "✗ err ", ""],
+    [{ status: "cancelled", phase: "cancelled" }, "⚠ cnc ", ""],
+  ];
+  const started_at = new Date(2026, 0, 2, 3, 4, 5).toISOString();
+  const runs = cases.map(([state], i) => run({ task_id: `/example/sessions/run-${i}.jsonl`, started_at, task_preview: "Inspect files", ...state }));
+  const closing = openSubagentConsole(app.ctx, {
+    status: async () => ({ runs, startup_failures: [] }),
+    captureFleet: () => runs.slice(0, 6).map(({ task_id, run_epoch }) => ({ task_id, run_epoch })),
+    subscribe: () => () => {},
+  } as unknown as SubagentSupervisor);
+  try {
+    await turn();
+    const lines = app.render(100);
+    assert.match(lines.join("\n"), /○ Active \(6\)   ● Recent   ○ Disk/);
+    for (const [i, [, badge, tag]] of cases.entries()) {
+      const body = `01-02 03:04:05 run-${i} reviewer${tag} · Inspect files`;
+      const line = lines.find(line => line.includes(body));
+      assert.ok(line, `missing local timestamp or progress tag: ${body}`);
+      assert.equal(line.slice(line.indexOf(body) - badge.length, line.indexOf(body)), badge);
+      assert.equal(visibleWidth(badge), 6);
+    }
+  } finally {
+    app.key("\x1b");
+    await closing;
+  }
+});
+
 test("Pi console honors CSI-u shortcuts, wraps tool previews, and detaches pending cancel", async () => {
   const app = overlay(32);
   const queries: SubagentStatusToolInput[] = [];

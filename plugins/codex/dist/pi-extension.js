@@ -13123,7 +13123,38 @@ var actionReason = (label) => label === "Cancel" ? "Cancelled from the Subagent 
 var terminalMarker = { success: "\u2713", failed: "\u2717", cancelled: "\u26A0" };
 var key = (row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
 var actionFor = (row) => row && "run_epoch" in row ? row.cleanup_unconfirmed ? "Retry cleanup" : !isTerminal(row.status) && row.status !== "cancelling" ? "Cancel" : void 0 : void 0;
-var time = (value) => /^\d{4}-\d\d-\d\dT/.test(value) ? `${value.slice(5, 10)} ${value.slice(11, 19)}` : value;
+function time(value) {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return terminalText(value);
+  const date = new Date(parsed);
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+function statusBadge(item) {
+  switch (item.status) {
+    case "accepted":
+      return { badge: "\u2026 acc ", color: "accent" };
+    case "running":
+      return item.phase === "stall_suspected" ? { badge: "\u26A0 stl ", color: "warning" } : { badge: "\u25B6 run ", color: "accent" };
+    case "awaiting_input":
+      return { badge: "? ask ", color: "warning" };
+    case "cancelling":
+      return { badge: "\u25A0 cxl ", color: "warning" };
+    case "success":
+      return item.cleanup_unconfirmed ? { badge: "\u26A0 cln ", color: "warning" } : { badge: "\u2713 ok  ", color: "success" };
+    case "failed":
+      return { badge: "\u2717 err ", color: "error" };
+    case "cancelled":
+      return { badge: "\u26A0 cnc ", color: "warning" };
+  }
+}
+function progressTag(item) {
+  if (isTerminal(item.status)) return "";
+  if (item.active_tool) return ` [${terminalText(item.active_tool.name)}]`;
+  if (item.status === "awaiting_input") return " [awaiting input]";
+  if (item.phase === "starting" || item.phase === "stall_suspected") return ` [${terminalText(item.phase.replaceAll("_", " "))}]`;
+  return "";
+}
 var diskStatus = (row) => row.lock_state === "unlocked" ? "Recorded session" : `Busy (${row.lock_state})`;
 async function listScope(supervisor, scope) {
   if (scope === "Disk") return { runs: [], startup_failures: [], disk_sessions: await scanDiskSessions(supervisor.home, createSessionLeaseStore(supervisor.home)) };
@@ -13237,6 +13268,7 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
       };
       const unsubscribe = supervisor.subscribe(() => {
         if (exact || scopes[scope] !== "Disk") void refresh();
+        else if (mode === "selector") repaint();
       });
       cleanup = () => {
         if (closed) return;
@@ -13442,8 +13474,11 @@ Enter/y confirm \xB7 Esc/n back`, inner);
           }
           if (room >= 3) {
             if (mode === "failures") lines.push(accent("Startup failures \xB7 U back"));
-            else if (mode === "selector") lines.push(accent(`Select subagent \xB7 [ / ] scope \xB7 ${scopes.map((name) => name === scopeName ? `\u25CF ${name}` : `\u25CB ${name}`).join("   ")}${exact ? "   \u25CF Task" : ""}`));
-            else {
+            else if (mode === "selector") {
+              const count = supervisor.captureFleet().length;
+              const labels = scopes.map((name) => `${name === scopeName ? "\u25CF" : "\u25CB"} ${name === "Active" ? `Active (${count})` : name}`);
+              lines.push(accent(`Select subagent \xB7 [ / ] scope \xB7 ${labels.join("   ")}${exact ? "   \u25CF Task" : ""}`));
+            } else {
               const labels = tabs.map((label, i) => i === tab ? accent(`\u25CF ${i + 1} ${label}`) : dim(`\u25CB ${i + 1} ${label}`));
               const bar = wrapTextWithAnsi2(labels.join(inner >= 64 ? "   " : " "), inner);
               lines.push(...bar.length <= (room >= 7 ? 2 : 1) ? bar : [labels[tab] + dim(" \xB7 1\u20135/\u2190\u2192")]);
@@ -13467,17 +13502,20 @@ Enter/y confirm \xB7 Esc/n back`, inner);
             const first = Math.max(0, Math.min(index - Math.floor(viewport / 2), list.length - viewport));
             for (const item of list.slice(first, first + viewport)) {
               const button = actionFor(item);
-              const text2 = "run_epoch" in item ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${item.persona_id} \xB7 ${item.task_preview || item.phase}` : `${shortTaskId(item.task_id)} ${item.lock_state} \xB7 ${item.cwd}`;
-              const prefix = item === active ? "\u203A " : "  ";
-              const actionText = button ? `[${button}] ` : "";
-              const label = terminalText(prefix + actionText + text2);
+              const isRun = "run_epoch" in item;
+              const text2 = isRun ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${terminalText(item.persona_id)}${progressTag(item)} \xB7 ${terminalText(item.task_preview || item.phase)}` : `${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} \xB7 ${terminalText(item.cwd)}`;
+              const selectedRow = item === active;
+              const head = (selectedRow ? "\u203A " : "  ") + (button ? `[${button}] ` : "");
+              const badge = isRun ? statusBadge(item) : void 0;
+              const label = (selectedRow ? accent(head) : head) + (badge ? theme.fg(badge.color, selectedRow ? theme.bold(badge.badge) : badge.badge) : "") + (selectedRow ? accent(text2) : text2);
+              const headWidth = visibleWidth4(head);
               hitRows.set(frame.top + lines.length, {
                 row: item,
                 start: frame.inset,
                 end: frame.inset + Math.min(visibleWidth4(label), inner),
-                actionEnd: button && visibleWidth4(prefix + actionText) <= inner ? frame.inset + 2 + actionText.length - 1 : 0
+                actionEnd: button && headWidth <= inner ? frame.inset + headWidth - 1 : 0
               });
-              lines.push(item === active ? accent(label) : label);
+              lines.push(label);
             }
             if (list.length > viewport) range = ` \xB7 ${Math.max(0, index + 1)}/${list.length}`;
           } else {

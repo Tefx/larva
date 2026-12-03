@@ -1045,9 +1045,9 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
     { type: "message", id: "result", parentId: "call", timestamp, message: { role: "toolResult", toolCallId: "saved-read",
       toolName: "read", isError: false, content: [{ type: "text", text: "saved widget contents" }] } },
   ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
-  const row: RunSnapshot = { task_id, run_epoch: "incoming", status: "running", phase: "waiting_for_child", cwd: workspace, persona_id: "alice",
-    started_at: "now", updated_at: "now", output_state: "pending", tool_call_count: 6, model: "surface/\x1b[31malice\x1b[0m", thinking: "high",
-    task_preview: "inspect the widget", active_tool: { tool_call_id: "read-1", name: "read", status: "running" }, live_thinking: true,
+  const row: RunSnapshot = { task_id, run_epoch: "incoming", status: "running", phase: "waiting_for_child", cwd: workspace, persona_id: "\x1b[31malice\x1b[0m",
+    started_at: "\x1b[31mnow\x1b[0m", updated_at: "now", output_state: "pending", tool_call_count: 6, model: "surface/\x1b[31malice\x1b[0m", thinking: "high",
+    task_preview: "inspect the \x1b[31mwidget\x1b[0m", active_tool: { tool_call_id: "read-1", name: "\x1b[2Jread", status: "running" }, live_thinking: true,
     live_assistant_preview: "working on the preview", tool_snapshots: [
       ...Array.from({ length: 4 }, (_, index) => ({ tool_call_id: `older-${index}`, name: "read", status: "done" as const })),
       { tool_call_id: "bash-1", name: "bash", status: "error", args_preview: "check\x1b[2J" },
@@ -1064,7 +1064,8 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   const settleInput = () => new Promise<void>(resolve => setImmediate(resolve));
   const active = () => ({ task_id, run_epoch: row.run_epoch });
   const supervisor = {
-    home, captureFleet: () => [active()], status: async () => ({ runs: [{ ...row }], startup_failures: [] }),
+    home, captureFleet: () => row.status === "running" || row.cleanup_unconfirmed ? [active()] : [],
+    status: async () => ({ runs: [{ ...row }], startup_failures: [] }),
     readRunTextSlice: async ({ source, offset }: { source: string; offset: number }) => source === "prompt"
       ? offset === 22 ? { state: "ok", text: "# Page two\n\n`inline`", offset, length: 19 }
         : { state: "ok", text: "First line\n\nThird line", offset: 0, length: 22, continuation_offset: 22 }
@@ -1093,8 +1094,12 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   const visible = () => plain(screen());
   const input = (key: string) => f.dialog().handleInput(key);
   assertChrome(screen());
-  assert.match(visible(), /Select subagent.*○ Active   ● Recent   ○ Disk/);
-  assert.match(visible(), /\[Cancel\]/);
+  assert.match(visible(), /Select subagent.*○ Active \(1\)   ● Recent   ○ Disk/);
+  assert.match(visible(), /› \[Cancel\] ▶ run now one alice \[read\] · inspect the widget/);
+  assert.match(screen(), /\x1b\[96m\x1b\[1m› \[Cancel\] /);
+  assert.match(screen(), /\x1b\[96m\x1b\[1m▶ run /);
+  assert.match(screen(), /\x1b\[96m\x1b\[1mnow one alice \[read\]/);
+  assert.doesNotMatch(screen(), /\x1b\[31m|\x1b\[2J/, "sanitize selector text before styling");
   assert.doesNotMatch(visible(), /● 1 Summary/);
   input("\r");
   assert.match(visible(), /● 1 Summary   ○ 2 Prompt   ○ 3 Output   ○ 4 Timeline   ○ 5 Metadata/);
@@ -1155,12 +1160,22 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   row.cleanup_unconfirmed = true;
   await updated();
   input("\x1b[B");
-  assert.match(visible(), /\[Retry cleanup\]/);
-  input("c"); assert.match(visible(), /⚠ RETRY CLEANUP\?/); input("y");
+  assert.match(visible(), /› \[Retry cleanup\] ⚠ cln now one alice · inspect the widget/);
+  assert.match(screen(), /\x1b\[93m\x1b\[1m⚠ cln /);
+  const retryRow = visible().split("\n").findIndex(line => line.includes("[Retry cleanup]"));
+  const retryEnd = visible().split("\n")[retryRow].indexOf("]");
+  mouse("press", retryEnd + 1, retryRow); mouse("click", retryEnd + 1, retryRow);
+  assert.doesNotMatch(visible(), /⚠ RETRY CLEANUP\?/);
+  mouse("press", retryEnd, retryRow); mouse("click", retryEnd, retryRow);
+  assert.match(visible(), /⚠ RETRY CLEANUP\?/); input("y");
   await settleInput();
   assert.deepEqual(requests[2].expected_run_epochs, [{ task_id, run_epoch: "replacement-after-press" }]);
+  row.cleanup_unconfirmed = false;
   row.output_state = "inline";
   await updated();
+  assert.match(visible(), /Select subagent.*○ Active \(0\)   ● Recent   ○ Disk/);
+  assert.match(visible(), /› ✓ ok  now one alice · inspect the widget/);
+  assert.match(screen(), /\x1b\[92m\x1b\[1m✓ ok  /);
   input("3"); await settleInput();
   assert.match(visible(), /^│ +\{"answer":42\} +│█$/m);
   input("\x1b[Z"); assert.match(visible(), /● 2 Prompt/);
