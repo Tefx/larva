@@ -926,9 +926,11 @@ export class SubagentSupervisor {
   }
 
   liveCounts() {
-    const counts = { running: 0, awaiting_input: 0, cancelling: 0 };
+    const counts = { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 };
     for (const { s } of this.#fleet.active.values()) {
-      if (s.status === "running" || s.status === "accepted") counts.running++;
+      if (s.cleanup_unconfirmed) counts.unconfirmed++;
+      else if (s.status === "running" && s.phase === "stall_suspected") counts.stalled++;
+      else if (s.status === "running" || s.status === "accepted") counts.running++;
       else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
     }
     return counts;

@@ -1537,6 +1537,30 @@ test("0.8 reload stash clears pending handoff and reaps a residual child on exit
   }
 });
 
+const supervisorKey = Symbol.for("larva.0.9.native-subagent-supervisor");
+const bridgeHost = process as NodeJS.Process & { [supervisorKey]?: SubagentSupervisor };
+
+test("Pi retires the bridge supervisor when a reload handover expires unclaimed", async t => {
+  const { workspace, home } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  const f = tuiHost(workspace);
+  larvaExtension(f.pi);
+  try {
+    await f.emit("session_start", { reason: "startup" });
+    const supervisor = bridgeHost[supervisorKey];
+    assert.ok(supervisor instanceof SubagentSupervisor);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await f.emit("session_shutdown", { reason: "reload" });
+    t.mock.timers.tick(29_999);
+    assert.equal(bridgeHost[supervisorKey], supervisor);
+    t.mock.timers.tick(1);
+    assert.equal(Object.hasOwn(process, supervisorKey), false);
+  } finally {
+    t.mock.timers.reset();
+    await f.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
 test("versioned Pi reload preserves children, watchdogs and callback ownership across two reloads", { timeout: 30_000 }, async t => {
   const { workspace, home, agent, onCleanup } = await fixture(t);
   const cli = await realpath(join(root, "node_modules", ".bin", "pi"));
@@ -1549,11 +1573,13 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
       for await (const chunk of request) chunks.push(chunk);
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       const prompt = JSON.stringify(payload.messages.find((message: { role: string }) => message.role === "user").content);
-      const task = [...held.keys(), "report after reload"].find(text => prompt.includes(text));
+      const task = [...held.keys(), "report after reload", "ask before cancellation"].find(text => prompt.includes(text));
       assert.ok(task, prompt);
       catalogs.set(task, payload.tools.map((tool: { function: { name: string } }) => tool.function.name));
       const hold = held.get(task);
       if (hold) hold.resolve(response);
+      else if (task === "ask before cancellation") sse(response, payload.model,
+        { name: "larva_parent", input: { mode: "ask", message: "Continue?" } });
       else if (payload.messages.at(-1).role === "user") sse(response, payload.model,
         { name: "larva_parent", input: { mode: "report", message: "Candidate child can report" } });
       else sse(response, payload.model, "candidate done");
@@ -1592,19 +1618,29 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const { default: original } = await import(extensionURL);
   original(oldHost.pi);
   await oldHost.emit("session_start", { reason: "startup" });
+  const originalSupervisor = bridgeHost[supervisorKey];
+  assert.equal(originalSupervisor?.home, home);
   const { details: retained } = await start(oldHost, "hold original");
   assert.equal(retained.status, "accepted", JSON.stringify(retained));
   const response = await held.get("hold original")!.promise;
   const { details: cancellable } = await start(oldHost, "cancel original");
   assert.equal(cancellable.status, "accepted", JSON.stringify(cancellable));
   await held.get("cancel original")!.promise;
+  assert.equal(oldHost.statuses.get("larva-subagents"), "🤖 2");
+  assert.deepEqual(originalSupervisor?.captureFleet(), [retained, cancellable].map(({ task_id, run_epoch }) => ({ task_id, run_epoch })));
   await oldHost.emit("session_shutdown", { reason: "reload" });
+  assert.equal(bridgeHost[supervisorKey], originalSupervisor);
 
   const { default: candidate } = await import(`${extensionURL}?epoch=A`);
   activeHost = firstHost;
   firstHost.entries.push(...oldHost.entries);
   candidate(firstHost.pi);
   await firstHost.emit("session_start", { reason: "reload" });
+  const firstSupervisor = bridgeHost[supervisorKey];
+  assert.ok(firstSupervisor);
+  assert.notEqual(firstSupervisor, originalSupervisor);
+  const { runs: bridgeRuns } = await firstSupervisor.status({ scope: "active", limit: 25 });
+  assert.deepEqual(new Set(bridgeRuns.map(run => run.run_epoch)), new Set([retained.run_epoch, cancellable.run_epoch]));
   assert.equal(firstHost.statuses.get("larva-subagents"), "🤖 2");
   assert.equal(firstHost.statuses.get("larva"), "🎭 alice");
   await firstHost.commands.get("larva-mode").handler("auto", firstHost.ctx);
@@ -1616,10 +1652,14 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const lease = await readFile(join(lock, "lease.json"), "utf8");
   t.mock.timers.tick(59_999);
   await firstHost.emit("session_shutdown", { reason: "reload" });
+  assert.equal(bridgeHost[supervisorKey], firstSupervisor);
   activeHost = nextHost;
   const candidateB = await import(`${extensionURL}?epoch=B`);
   candidateB.default(nextHost.pi);
   await nextHost.emit("session_start", { reason: "reload" });
+  const nextSupervisor = bridgeHost[supervisorKey];
+  assert.ok(nextSupervisor);
+  assert.notEqual(nextSupervisor, firstSupervisor);
   assert.equal(nextHost.statuses.get("larva"), "🎭 alice");
   await nextHost.commands.get("larva-mode").handler("--status", nextHost.ctx);
   assert.ok(nextHost.notifications.includes("larva-mode: Switch mode: auto"), JSON.stringify(nextHost.notifications));
@@ -1636,7 +1676,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal((await runTool(nextHost, "_wait", { task_ids: [missing], timeout_ms: 0 })).details.error.code, "LARVA_BAD_INPUT");
   assert.equal((await runTool(nextHost, "_status", { task_id: retained.task_id })).details.runs[0].run_epoch, retained.run_epoch);
   assert.ok(catalogs.get("hold candidate")?.includes("larva_parent"));
-  assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 3");
+  assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 2 · 1 ⚠");
   assert.equal((await start(nextHost, "exceeds shared capacity")).details.error.code, "LARVA_CHILD_START_FAILED");
 
   const callbacks: any[] = [];
@@ -1655,6 +1695,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal(cancellation.details.results[0].outcome, "cancelled");
   await cancelled.promise;
   await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+  assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 · 1 ⚠");
   const mixedWait = runTool(nextHost, "_wait", { task_ids: [retained.task_id, concurrent.task_id], return_when: "any", timeout_ms: 5000 });
   sse(response, "bob", "original done");
   const { details: mixed } = await mixedWait;
@@ -1662,6 +1703,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.deepEqual(mixed.runs.map((row: RunSnapshot) => [row.run_epoch, row.status]), [[retained.run_epoch, "success"], [concurrent.run_epoch, "running"]]);
   await delivered.promise;
   await assert.rejects(access(`${retained.task_id}.lock`), { code: "ENOENT" });
+  assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 ⚠");
   const send = await runTool(nextHost, "_send", { task_id: retained.task_id, message: "Settled run" });
   assert.equal(send.details.error.code, "LARVA_SESSION_NOT_ACTIVE");
   assert.equal((await runTool(nextHost, "_status", { task_id: retained.task_id })).details.runs[0].result_text, "original done");
@@ -1675,13 +1717,45 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   nextHost.events.on("steer", message => {
     if (message.customType === "larva-subagent-result" && message.details.run_epoch === concurrent.run_epoch) nextHost.events.emit("candidate-finished", message.details);
   });
+  const badgeEvent = "status:larva-subagents";
+  const cleared = Promise.withResolvers<void>();
+  const observeClear = (value?: string) => { if (value === undefined) cleared.resolve(); };
+  nextHost.events.on(badgeEvent, observeClear);
   sse(candidateResponse, "bob", "candidate finished naturally");
   const [result] = await finished;
   assert.deepEqual([result.task_id, result.status, result.result_text], [concurrent.task_id, "success", "candidate finished naturally"]);
   await assert.rejects(access(lock), { code: "ENOENT" });
+  await cleared.promise;
+  nextHost.events.off(badgeEvent, observeClear);
+
+  const asked = Promise.withResolvers<void>();
+  const observeAsk = (value?: string) => { if (value === "🤖 1 ❓") asked.resolve(); };
+  nextHost.events.on(badgeEvent, observeAsk);
+  const { details: paused } = await start(nextHost, "ask before cancellation");
+  assert.equal(paused.status, "accepted", JSON.stringify(paused));
+  await asked.promise;
+  nextHost.events.off(badgeEvent, observeAsk);
+  const { capsule_root } = JSON.parse(await readFile(`${paused.task_id}.lock/lease.json`, "utf8"));
+  const evidence = join(capsule_root, "descendants", "unconfirmed.json");
+  const cancelBadges: (string | undefined)[] = [];
+  const observeCancel = (value?: string) => cancelBadges.push(value);
+  nextHost.events.on(badgeEvent, observeCancel);
+  await writeFile(evidence, JSON.stringify({ pid: process.pid }));
+  const cancelPaused = () => runTool(nextHost, "_cancel", { task_ids: [paused.task_id], reason: "Cancel paused run" });
+  try {
+    assert.equal((await cancelPaused()).details.results[0].outcome, "cleanup_unconfirmed");
+    assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 ❗");
+  } finally { await rm(evidence, { force: true }); }
+  assert.equal((await cancelPaused()).details.results[0].outcome, "already_terminal");
+  assert.equal(cancelBadges[0], "🤖 1 🛑");
+  assert.equal(cancelBadges.at(-1), undefined);
+  nextHost.events.off(badgeEvent, observeCancel);
+  assert.equal(nextHost.statuses.get("larva-subagents"), undefined);
+
   const { details: retiring } = await start(nextHost, "hold until replacement");
   assert.equal(retiring.status, "accepted");
   await nextHost.emit("session_shutdown", { reason: "new" });
+  assert.equal(Object.hasOwn(process, supervisorKey), false);
   await assert.rejects(access(`${retiring.task_id}.lock`), { code: "ENOENT" });
   for (const epoch of [retained.run_epoch, concurrent.run_epoch]) assert.equal(callbacks.filter(message =>
     message.customType === "larva-subagent-result" && message.details.run_epoch === epoch).length, 1);

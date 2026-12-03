@@ -25,6 +25,7 @@ import { terminalText } from "./ui/pi-tui-chrome.ts";
 
 const childBridge = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 const handoverKey = Symbol.for("larva.0.9.pi-session-reload");
+const supervisorKey = Symbol.for("larva.0.9.native-subagent-supervisor");
 const legacyFleetKey = Symbol.for("larva.pi.subagent.shared-state.v1");
 const HANDOVER_TIMEOUT_MS = 30_000;
 const TOOL_BASELINE = "larva-tool-baseline";
@@ -38,7 +39,14 @@ type ProfileTransition = {
   fleet: ReturnType<SubagentSupervisor["captureFleet"]>;
   fence?: ReturnType<SubagentSupervisor["commitProfile"]>;
 };
-const host = process as NodeJS.Process & { [handoverKey]?: ReloadRecord & { expiry?: NodeJS.Timeout } };
+const host = process as NodeJS.Process & {
+  [handoverKey]?: ReloadRecord & { expiry?: NodeJS.Timeout };
+  [supervisorKey]?: SubagentSupervisor;
+};
+function retireSupervisor(supervisor: SubagentSupervisor) {
+  if (host[supervisorKey] === supervisor) delete host[supervisorKey];
+  return supervisor.shutdown();
+}
 function takeHandover() {
   const retained = host[handoverKey];
   delete host[handoverKey];
@@ -324,7 +332,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       if (unclaimed && !saved) {
         const supervisor = unclaimed;
         unclaimed = undefined;
-        await supervisor.shutdown();
+        await retireSupervisor(supervisor);
       }
       const baseline = pi.getActiveTools();
       const personas = new PersonaStore(home);
@@ -388,6 +396,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       unclaimed = undefined;
       const state = live = { key, home, personas, session, supervisor, ctx, treeRevision: 0,
         initialTools: saved?.initialTools ?? baseline, baseline: saved?.baseline ?? baseline, visible: saved?.visible ?? baseline };
+      host[supervisorKey] = supervisor;
       supervisor.rebind({
         sessionKey: key,
         steer({ customType, details }) {
@@ -411,9 +420,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       });
       let previousBadge: string | undefined;
       const updateSubagentBadge = (initial = false) => {
-        const { running, awaiting_input, cancelling } = supervisor.liveCounts();
-        const label = [running ? String(running) : "", awaiting_input ? `${awaiting_input} ❓` : "",
-          cancelling ? `${cancelling} 🛑` : ""].filter(Boolean).join(" · ");
+        const { running, stalled, awaiting_input, cancelling, unconfirmed } = supervisor.liveCounts();
+        const label = [running ? String(running) : "", stalled ? `${stalled} ⚠` : "",
+          awaiting_input ? `${awaiting_input} ❓` : "", cancelling ? `${cancelling} 🛑` : "",
+          unconfirmed ? `${unconfirmed} ❗` : ""].filter(Boolean).join(" · ");
         const next = label ? `🤖 ${label}` : undefined;
         if (initial || next !== previousBadge) ctx.ui.setStatus("larva-subagents", next);
         previousBadge = next;
@@ -425,7 +435,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       installAutocomplete(ctx);
     } catch (error) {
       if (live) await stopCurrentSession().catch(() => undefined);
-      if (unclaimed) await unclaimed.shutdown().catch(() => undefined);
+      if (unclaimed) await retireSupervisor(unclaimed).catch(() => undefined);
       if (persona !== undefined || mode !== undefined || child) {
         try { writeSync(2, startupErrorLine(error)); }
         finally { process.exit(2); }
@@ -444,7 +454,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const { key, home, session, supervisor, initialTools, baseline, visible } = state;
     supervisor.beginReload();
     const settle = async () => {
-      const { settled } = await supervisor.shutdown();
+      const { settled } = await retireSupervisor(supervisor);
       if (!settled) reportPiOutcome(state.ctx, "session-shutdown", { warning: { message: "Prior child cleanup is unconfirmed." } });
     };
     try {
@@ -468,7 +478,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     finally {
       if (reason !== "reload") {
         const abandoned = takeHandover();
-        try { await abandoned?.supervisor.shutdown(); }
+        try { if (abandoned) await retireSupervisor(abandoned.supervisor); }
         finally { await retireLegacyFleet(ctx, true); }
       }
     }

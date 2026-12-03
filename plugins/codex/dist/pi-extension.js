@@ -12308,9 +12308,11 @@ var SubagentSupervisor = class {
     return { runs: structuredClone(runs.slice(0, limit)), startup_failures: structuredClone(failures.slice(0, limit)) };
   }
   liveCounts() {
-    const counts = { running: 0, awaiting_input: 0, cancelling: 0 };
+    const counts = { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 };
     for (const { s } of this.#fleet.active.values()) {
-      if (s.status === "running" || s.status === "accepted") counts.running++;
+      if (s.cleanup_unconfirmed) counts.unconfirmed++;
+      else if (s.status === "running" && s.phase === "stall_suspected") counts.stalled++;
+      else if (s.status === "running" || s.status === "accepted") counts.running++;
       else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
     }
     return counts;
@@ -14131,11 +14133,16 @@ function registerPiTools(pi, bindings, launchedChild = false) {
 // src/pi-extension.ts
 var childBridge = /* @__PURE__ */ Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 var handoverKey = /* @__PURE__ */ Symbol.for("larva.0.9.pi-session-reload");
+var supervisorKey = /* @__PURE__ */ Symbol.for("larva.0.9.native-subagent-supervisor");
 var legacyFleetKey = /* @__PURE__ */ Symbol.for("larva.pi.subagent.shared-state.v1");
 var HANDOVER_TIMEOUT_MS = 3e4;
 var TOOL_BASELINE = "larva-tool-baseline";
 var LEGACY_TOOL_BASELINE = "larva-tool-declarations";
 var host = process;
+function retireSupervisor(supervisor) {
+  if (host[supervisorKey] === supervisor) delete host[supervisorKey];
+  return supervisor.shutdown();
+}
 function takeHandover() {
   const retained = host[handoverKey];
   delete host[handoverKey];
@@ -14420,7 +14427,7 @@ function larvaExtension(pi) {
       if (unclaimed && !saved) {
         const supervisor2 = unclaimed;
         unclaimed = void 0;
-        await supervisor2.shutdown();
+        await retireSupervisor(supervisor2);
       }
       const baseline = pi.getActiveTools();
       const personas = new PersonaStore(home);
@@ -14504,6 +14511,7 @@ function larvaExtension(pi) {
         baseline: saved?.baseline ?? baseline,
         visible: saved?.visible ?? baseline
       };
+      host[supervisorKey] = supervisor;
       supervisor.rebind({
         sessionKey: key2,
         steer({ customType, details }) {
@@ -14532,11 +14540,13 @@ function larvaExtension(pi) {
       });
       let previousBadge;
       const updateSubagentBadge = (initial = false) => {
-        const { running, awaiting_input, cancelling } = supervisor.liveCounts();
+        const { running, stalled, awaiting_input, cancelling, unconfirmed } = supervisor.liveCounts();
         const label = [
           running ? String(running) : "",
+          stalled ? `${stalled} \u26A0` : "",
           awaiting_input ? `${awaiting_input} \u2753` : "",
-          cancelling ? `${cancelling} \u{1F6D1}` : ""
+          cancelling ? `${cancelling} \u{1F6D1}` : "",
+          unconfirmed ? `${unconfirmed} \u2757` : ""
         ].filter(Boolean).join(" \xB7 ");
         const next = label ? `\u{1F916} ${label}` : void 0;
         if (initial || next !== previousBadge) ctx.ui.setStatus("larva-subagents", next);
@@ -14549,7 +14559,7 @@ function larvaExtension(pi) {
       installAutocomplete(ctx);
     } catch (error) {
       if (live) await stopCurrentSession().catch(() => void 0);
-      if (unclaimed) await unclaimed.shutdown().catch(() => void 0);
+      if (unclaimed) await retireSupervisor(unclaimed).catch(() => void 0);
       if (persona !== void 0 || mode !== void 0 || child) {
         try {
           writeSync(2, startupErrorLine(error));
@@ -14570,7 +14580,7 @@ function larvaExtension(pi) {
     const { key: key2, home, session, supervisor, initialTools, baseline, visible } = state;
     supervisor.beginReload();
     const settle = async () => {
-      const { settled } = await supervisor.shutdown();
+      const { settled } = await retireSupervisor(supervisor);
       if (!settled) reportPiOutcome(state.ctx, "session-shutdown", { warning: { message: "Prior child cleanup is unconfirmed." } });
     };
     try {
@@ -14599,7 +14609,7 @@ function larvaExtension(pi) {
       if (reason !== "reload") {
         const abandoned = takeHandover();
         try {
-          await abandoned?.supervisor.shutdown();
+          if (abandoned) await retireSupervisor(abandoned.supervisor);
         } finally {
           await retireLegacyFleet(ctx, true);
         }

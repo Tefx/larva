@@ -295,7 +295,7 @@ test("live telemetry publishes bounded text and tool history, then clears transi
   };
   const initial = await snapshot();
   assert.deepEqual([initial.model, initial.thinking, initial.task_preview, initial.tool_call_count], ["local/one", "medium", `Do ${"🌱".repeat(137)}`, 0]);
-  assert.deepEqual(s.liveCounts(), { running: 1, awaiting_input: 0, cancelling: 0 });
+  assert.deepEqual(s.liveCounts(), { running: 1, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 });
   const thinking = () => emit({ type: "message_update", assistantMessageEvent: { type: "thinking_start" } });
   await observing(run => run.live_thinking === true, thinking);
   const text = await observing(run => run.live_assistant_preview?.endsWith("end") === true, () => {
@@ -360,10 +360,10 @@ test("live telemetry publishes bounded text and tool history, then clears transi
     thinking(); emit({ type: "tool_execution_start", toolCallId: "pending", toolName: "example" });
   });
   const cancel = s.cancel({ task_ids: [receipt.task_id], reason: "settle active telemetry" });
-  assert.deepEqual(s.liveCounts(), { running: 0, awaiting_input: 0, cancelling: 1 });
+  assert.deepEqual(s.liveCounts(), { running: 0, stalled: 0, awaiting_input: 0, cancelling: 1, unconfirmed: 0 });
   await cancel;
   const final = await snapshot();
-  assert.deepEqual(s.liveCounts(), { running: 0, awaiting_input: 0, cancelling: 0 });
+  assert.deepEqual(s.liveCounts(), { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 });
   assert.equal(final.tool_call_count, 31);
   assert.deepEqual([final.status, final.active_tool, final.live_thinking, final.live_assistant_preview], ["cancelled", null, false, reset.live_assistant_preview]);
 }));
@@ -455,7 +455,7 @@ test("warm asks unblock spawn and wait, stop watchdogs, and send waits for a dis
     t.mock.timers.tick(240000);
     const { runs: [paused], ready, timed_out, awaiting_input } = await s.wait({ task_ids: [task_id], timeout_ms: 0 });
     assert.deepEqual([ready, timed_out, awaiting_input], [false, false, true]);
-    assert.deepEqual(s.liveCounts(), { running: 0, awaiting_input: 1, cancelling: 0 });
+    assert.deepEqual(s.liveCounts(), { running: 0, stalled: 0, awaiting_input: 1, cancelling: 0, unconfirmed: 0 });
     assert.equal(paused.interactions?.length, 25); assert.equal(paused.interactions?.[0].uplink_id, "r2");
     const interactions = paused.interactions!;
     assert.equal(new Set(interactions.map(item => item.id)).size, 25);
@@ -491,6 +491,7 @@ test("warm asks unblock spawn and wait, stop watchdogs, and send waits for a dis
     f.hook.command = (q, _, reply) => { if (q.type === "prompt") { reply({ disposition: "queued" }); return true; } };
     await s.send({ task_id, message: "queued" }); t.mock.timers.tick(1000);
     assert.equal((await s.status({ task_id })).runs[0].phase, "stall_suspected");
+    assert.deepEqual(s.liveCounts(), { running: 0, stalled: 1, awaiting_input: 0, cancelling: 0, unconfirmed: 0 });
     const waiting = s.wait({ task_ids: [task_id] }, "pi"); pause(peer, "three");
     assert.equal((await waiting).awaiting_input, true);
     t.mock.timers.tick(180000);
@@ -794,6 +795,7 @@ test("unconfirmed descendant cleanup preserves lease and capsule evidence withou
   assert.equal((await f.supervisor.status({ task_id: a.task_id })).runs[0].cleanup_unconfirmed, true);
   for (const path of [join(box, "owner.json"), join(box, "descendants", "live.json"), `${a.task_id}.lock/lease.json`]) await access(path);
   assert.equal((await f.supervisor.status({ task_id: b.task_id })).runs[0].status, "running");
+  assert.deepEqual(f.supervisor.liveCounts(), { running: 1, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 1 });
   assert.deepEqual(await f.supervisor.shutdown(), { settled: false });
   const reconciled = Promise.withResolvers<void>();
   const off = f.supervisor.subscribe(() => {
@@ -807,6 +809,7 @@ test("unconfirmed descendant cleanup preserves lease and capsule evidence withou
     try { await reconciled.promise; } finally { clearTimeout(deadline); }
   } finally { off(); }
   assert.deepEqual(await f.supervisor.shutdown(), { settled: true });
+  assert.deepEqual(f.supervisor.liveCounts(), { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 });
   await assert.rejects(access(`${a.task_id}.lock`), err("ENOENT"));
 }));
 
@@ -1031,7 +1034,7 @@ test("reloaded fleets route paused replies and retain callback, publication, and
     assert.equal((await s.commitProfile("default"))[0].state, "in_flight_until_run_settles");
     await writeFile(evidence, JSON.stringify({ pid: process.pid }));
     assert.equal((await s.send({ task_id, expected_run_epoch: run_epoch, message: "yes" }, "pi")).status, "started");
-    assert.deepEqual(s.liveCounts(), { running: 1, awaiting_input: 0, cancelling: 0 });
+    assert.deepEqual(s.liveCounts(), { running: 1, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 });
     peer.emit({ type: "agent_settled", aborted: false });
     assert.equal((await s.wait({ task_ids: [task_id] }, "pi")).runs[0].output_state, "pending");
     await publishing.promise; // Do not abort the live RPC text read; only artifact publication is held.
