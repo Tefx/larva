@@ -163641,7 +163641,7 @@ phases:
       onto `v0.9` at `e12da43c`.
 - id: larva_0_9_pi18_and_tui_hierarchy
   name: Larva 0.9 Pi 1.8 Integration & Native Pi TUI Information Hierarchy
-  status: pending
+  status: done
   gate: 'All acceptance oracles in design/pi-1.8-and-tui-hierarchy-spec.md §4.5 pass
     on branch v0.9: Pi 1.8.0 devDependencies aligned with zero runtime dependencies
     and peerDependencies @earendil-works/pi-tui "*"; stateful MCP negotiation (2025-11-25/2025-06-18/2025-03-26/2024-11-05,
@@ -163662,7 +163662,7 @@ phases:
   steps:
   - id: larva_0_9_pi18_and_tui_hierarchy.pi18_deps_and_mcp
     name: 'Wave 1: Pi 1.8.0 DevDependencies & Stateful MCP Negotiation (M2)'
-    status: pending
+    status: done
     description: '```yaml
 
       step_type: implementation
@@ -163749,10 +163749,23 @@ phases:
     - src/mcp-server.ts
     - tests/integration/mcp-server-surface.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-03T19:09:41.532764Z'
+    done_at: '2026-12-03T19:12:51.565300+00:00'
+    evidence: 'Committed e37da118840d2d168b0edaca86712e9357cd8b56 (merged ff-only
+      to v0.9, worktree removed). Updated @earendil-works/pi-coding-agent and @earendil-works/pi-tui
+      devDependencies to 1.8.0 (peerDependencies @earendil-works/pi-tui "*", zero
+      runtime dependencies), updated src/mcp-server.ts to negotiate stateful MCP revisions
+      ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] with fallback "2025-11-25"
+      and -32601 on server/discover. Verified in isolated worktree: npm run typecheck,
+      npm run build:dist, node --test tests/unit/foundation-schema.test.ts tests/integration/mcp-server-surface.test.ts
+      (38/38 passed, including @earendil-works/pi-mcp@1.8.0 client roots/list spawn
+      test), zero @earendil-works/pi-tui in headless .mjs bundles, and git diff --exit-code
+      -- plugins/codex/ passed. Root npm ci and codegraph sync completed cleanly.'
   - id: larva_0_9_pi18_and_tui_hierarchy.identity_and_display_seam
     name: 'Wave 2: Native Pi Identity, Disclosure Helpers & Display Metadata Seam
       (M3)'
-    status: pending
+    status: done
     description: '```yaml
 
       step_type: implementation
@@ -163856,9 +163869,24 @@ phases:
     depends_on:
     - larva_0_9_pi18_and_tui_hierarchy.pi18_deps_and_mcp
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-03T19:13:01.875608Z'
+    done_at: '2026-12-03T19:24:16.964949+00:00'
+    evidence: 'Committed 3a3f46e734735400c8f26ea8814fdad20ecd9f7a (merged ff-only
+      to v0.9, worktree removed, codegraph synced). Implemented M3 identity/width/keyText/paint-boundary
+      helpers in src/ui/pi-tui-chrome.ts, exported canonical personaCommit validator
+      in src/runtime/session-context.ts:107, and projected Native-Pi-only display
+      metadata (persona_id, epoch-matched cancel persona_id, streaming wait all-rows
+      + bounded diagnostics, single-pass activity session_persona_id + tool_name/call_timestamp/duration_ms,
+      and switch from_persona_id) with zero ToolResult.content or MCP ActivityResponse
+      wire changes. Verified in isolated worktree: npm run typecheck && node --test
+      tests/unit/activity-inspector.test.ts tests/unit/supervisor.test.ts tests/integration/pi-extension-surface.test.ts
+      passed 89/89; npm run build:dist passed; zero @earendil-works/pi-tui references
+      in src/{core,store,runtime,activity} or headless .mjs bundles; git diff --exit-code
+      -- plugins/codex/ clean.'
   - id: larva_0_9_pi18_and_tui_hierarchy.usage_attribution
     name: 'Wave 3a: Reload-Safe Child Usage Attribution (M1)'
-    status: pending
+    status: done
     description: '```yaml
 
       step_type: implementation
@@ -163968,9 +163996,26 @@ phases:
     depends_on:
     - larva_0_9_pi18_and_tui_hierarchy.identity_and_display_seam
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-03T19:24:27.420907Z'
+    done_at: '2026-12-03T19:41:39.006547+00:00'
+    evidence: 'Committed 3413ccd474f73979d8be57d3e215e8a8200c0982 (merged ff-only
+      to v0.9, worktree removed). Implemented reload-safe child usage attribution
+      (M1) across src/child-rpc-preload.ts (bounded canonical Pi 1.8 Usage metadata
+      on normal & >1 MiB message_end/assistant and entry_appended/usage frames, excluding
+      turn_end/agent_end/message_update/ToolResultMessage/compaction), src/runtime/child-rpc-client.ts
+      (synchronous prompt-write window open through complete stdout EOF drain on cancel/close),
+      src/runtime/supervisor.ts (4,096-ID FIFO dedup ring per run, 1,024-entry Fleet
+      reload queue with tail coalescing / oldest eviction, same-session FIFO flush
+      vs foreign-session / shutdown discard, external MCP no-op), and src/pi-extension.ts
+      (pi.appendUsage capability check and fallible-setup ordering before rebind).
+      Verified in isolated worktree: npm run typecheck && npm run build:dist && node
+      --test tests/unit/preload-and-pi-bin.test.ts tests/unit/supervisor.test.ts tests/integration/pi-extension-surface.test.ts
+      passed 91/91; zero @earendil-works/pi-tui in protected paths or headless .mjs
+      bundles, zero YAML in dist/child-rpc-preload.mjs.'
   - id: larva_0_9_pi18_and_tui_hierarchy.tui_surface_hierarchy
     name: 'Wave 3b: Native Pi Tool Cards, Async Cards, Modal Safety & L2 Console (S1-S3)'
-    status: pending
+    status: done
     description: '```yaml
 
       step_type: implementation
@@ -164086,10 +164131,29 @@ phases:
     depends_on:
     - larva_0_9_pi18_and_tui_hierarchy.identity_and_display_seam
     agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-03T19:24:27.421602Z'
+    done_at: '2026-12-03T19:42:16.270615+00:00'
+    evidence: 'Committed 3049e37e85393262fc8043604563bb259bf73c88 (rebased cleanly
+      onto v0.9 as 3568693e0f3634befb083bdfbf499ebf38de4e5e, merged ff-only, worktree
+      removed, codegraph synced). Implemented S1-S3 in src/ui/pi-message-views.ts
+      (deleted blanket JSON.stringify(details) dump and compactId, implemented all
+      9 tool L0/L1 cards + 3 async cards with Box/paintSurface paint boundaries, unified
+      expandNotice, whitespace-preserving paginated activity slices, artifactized
+      preview banner, and footers), src/ui/pi-selector-tui.ts (OSC 7501 blocked: {
+      kind: "permission" } + 1-row hidden-choice mutation/submit guard), src/surfaces/pi-commands.ts
+      (silent TUI dismissed/closed exits vs preserved RPC larva-outcome, --cancel
+      handle prompt), and src/ui/pi-subagent-console-tui.ts (M3 selector handles +
+      L2 Summary/Metadata separation). Verified in isolated worktree: npm run build:dist,
+      npm run typecheck, node --test tests/integration/pi-extension-surface.test.ts
+      (37/37 passed, including Pi 1.8.0 ToolExecutionComponent/CustomMessageComponent
+      at outer widths 92/12/3), git diff --check, and git diff --exit-code plugins/codex/
+      passed. Noted out-of-scope legacy assertions in tests/unit/codex-ui-and-plugin.test.ts
+      (line 230 /run-\d/ and disk selector handle) for Wave 4 consolidate_docs_and_bundles.'
   - id: larva_0_9_pi18_and_tui_hierarchy.consolidate_docs_and_bundles
     name: 'Wave 4: Consolidation, Live E2E Closure, Reference Docs & Codex Bundle
       Parity (S4)'
-    status: pending
+    status: done
     description: '```yaml
 
       step_type: implementation
@@ -164188,9 +164252,35 @@ phases:
     - larva_0_9_pi18_and_tui_hierarchy.usage_attribution
     - larva_0_9_pi18_and_tui_hierarchy.tui_surface_hierarchy
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-03T19:48:45.262046Z'
+    done_at: '2026-12-03T20:10:25.905964+00:00'
+    evidence: 'Integrated Wave 4 commit 482e22f0a0627878999d280b5ee5e6dbc352e63c on
+      branch v0.9 (worktree removed, CodeGraph synced). Closed all 5 Waves 1-3 discovery
+      defects with regression tests: (D1) legacy Fleet reload initializing `fleet.usageQueue
+      ??= []` (`src/runtime/supervisor.ts`, `tests/unit/supervisor.test.ts`); (D2)
+      stripping top-level `usage` on `message_update` and `usage`/`partialResult.usage`/`result.usage`
+      on `tool_execution_update`/`tool_execution_end` in non-oversized preload (`src/child-rpc-preload.ts`,
+      `tests/unit/preload-and-pi-bin.test.ts`); (D3) `choiceVisible` batched-input
+      protection + explicit `1`-`4` shortcuts in `confirmPersonaSwitch` (`src/ui/pi-selector-tui.ts`,
+      `tests/integration/pi-extension-surface.test.ts`); (D4) same-descriptor trailing
+      scan in `src/activity/inspector.ts` keeping `display.session_persona_id` current
+      on frozen `cursor`/`source_version` pages (`tests/unit/activity-inspector.test.ts`);
+      (D5) in-memory `ownedRun()` lookup for TUI `/larva-subagent --cancel` without
+      transcript `lstat` dependence (`src/runtime/supervisor.ts`, `src/surfaces/pi-commands.ts`,
+      `tests/integration/pi-extension-surface.test.ts`). Updated 4 reference docs
+      (`docs/reference/{INTERFACES,PI_EXTENSION_ASYNC_SUBAGENTS,PI_AGENT_PERSONA_SWITCH_POLICY,ARCHITECTURE}.md`),
+      fixed legacy console/doctor assertions, added mock-host reload/session isolation
+      and live Pi 1.8.0 child usage/RPC outcome E2E tests, and rebuilt/committed `dist/*`
+      + `plugins/codex/dist/*`. Verified `npm run typecheck && npm run build && git
+      diff --exit-code plugins/codex/ && npm test` (335/335 pass: 251 unit incl. headless
+      Chrome, 55 integration, 24 E2E; `node scripts/build.mjs --check-only` passed;
+      zero forbidden `@earendil-works/pi-tui` references). Host `~/.pi/agent/settings.json`
+      and persistent Larva config remained untouched (snapshot deltas observed only
+      under live session/capsule paths from active Orchestrator/child processes).'
   - id: larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces
     name: 'Wave 5: Independent Runtime, MCP 1.8 & Rendered TUI Verification'
-    status: pending
+    status: done
     description: "```yaml\nstep_type: verification\nrepo_change_policy: no_repo_change\n\
       ```\n\nDeliver:\n- Independent non-echo dynamic runtime and rendered-surface\
       \ verification of HEAD against design/pi-1.8-and-tui-hierarchy-spec.md §4.5,\
@@ -164232,32 +164322,64 @@ phases:
     - scripts/build.mjs
     depends_on:
     - larva_0_9_pi18_and_tui_hierarchy.consolidate_docs_and_bundles
+    - larva_0_9_pi18_and_tui_hierarchy.repair_short_task_id
     agent: integration-verifier
+    claimed_by: integration-verifier
+    claimed_at: '2026-12-03T20:32:24.166061Z'
+    done_at: '2026-12-03T20:40:13.562291+00:00'
+    evidence: 'Validated verifier.report.v2 (POSITIVE_EVIDENCE, COMPLETED + PROVEN
+      across all 7 requirements M1-M3 and S1-S4; valid:true, binding_checked:true
+      via review_report_validator.py) on commit baceb827d1978c70217ab6273bdaaef34811eff9.
+      Retained full-suite/MCP/usage baseline from 08afe001df9af5917c0052ec9062eb20ac8190a5
+      (335/335 hermetic npm test with Chrome, live Pi 1.8.0 child usage + reload queue,
+      pi-mcp@1.8.0 stateful negotiation + roots/list, isolated Codex plugin parity)
+      plus fresh DELTA verification after repair_short_task_id: npm run typecheck,
+      node scripts/build.mjs --check-only, git diff --exit-code plugins/codex/, byte-for-byte
+      bundle cmp, immutable archive rebuild, 82/82 targeted integration/unit(Chrome)/E2E
+      tests, and live Pi 1.8.0 ToolExecutionComponent/CustomMessageComponent/L2 console
+      probes confirming #notes…… verbatim, <=12-cell over-budget clipping, and 12-cell
+      collision suffixes. Report retained at /tmp/larva-verify-binding.sNG2NF/verifier.report.json
+      for .gate.'
   - id: larva_0_9_pi18_and_tui_hierarchy.gate
     name: 'Wave 6: Terminal FULL Phase Acceptance Gate'
-    status: pending
+    status: done
     description: "```yaml\nstep_type: gate\nrepo_change_policy: no_repo_change\n```\n\
-      \nDeliver:\n- Terminal FULL phase acceptance audit of larva_0_9_pi18_and_tui_hierarchy\
+      \nDeliver:\n- Terminal FULL/DELTA phase acceptance audit of larva_0_9_pi18_and_tui_hierarchy\
       \ against design/pi-1.8-and-tui-hierarchy-spec.md and design/larva-0.9-architecture.md,\
       \ emitting gate.report.v2:\n  1. Consume verify_runtime_and_surfaces (verifier.report.v2)\
       \ runtime, MCP 1.8.0, Pi 1.8.0 rendered-TUI, E2E, and plugins/codex/ parity\
-      \ receipts without redundant full-suite reruns unless a specific discrepancy\
-      \ requires targeted falsification.\n  2. Audit all modified production files\
-      \ (M1, M2, M3, S1-S3) and 4 docs/reference/*.md files (S4) for spec conformance,\
-      \ model/MCP wire invariance (delta s|_boundary = 0), Law II simplicity (Pi_down\
-      \ deletion of JSON.stringify(details) dumps and private compactId, zero over-engineered\
+      \ receipts plus repair_gate_findings and repair_m1_pivot closure evidence without\
+      \ redundant full-suite reruns unless a specific discrepancy requires targeted\
+      \ falsification.\n  2. Audit all modified production files (M1, M2, M3, S1-S3)\
+      \ and 4 docs/reference/*.md files (S4) for spec conformance, model/MCP wire\
+      \ invariance (delta s|_boundary = 0), Law II simplicity (Pi_down deletion of\
+      \ JSON.stringify(details) dumps and private compactId, zero over-engineered\
       \ sub-engines, mechanism-policy orthogonality), and Law III (D, S, E) closure\
       \ across sibling handlers, error envelopes, reload transitions, and narrow viewports.\n\
       \  3. Confirm zero unresolved MUST_FIX / SIMPLIFY_SURFACE findings before emitting\
-      \ PASS.\n\nImplementation Notes (Non-Binding):\n- Verify git diff against pre-phase\
-      \ base commit f76923d7 so every modified production file, doc, manifest, and\
-      \ tracked plugins/codex/dist/* artifact is inspected in full.\n\nBoundary:\n\
-      - Owner: gate-reviewer.\n- repo_change_policy: no_repo_change.\n- scope.blocked_paths:\
-      \ [\"plan.yaml\"].\n- Protected state: strictly read-only on repository and\
-      \ host state.\n\nAdmit:\n- Depends on: larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces.\n\
-      - Acceptance verdict: PASS / FAIL via gate.report.v2.\n\nRecovery:\n- On FAIL,\
-      \ emit precise file:line defect ledger so bounded Delta repair steps can be\
-      \ planned without reopening completed steps."
+      \ PASS. Note: `GATE-M1-ADOPTION-ORACLE` Part B (`git archive` cross-commit unit\
+      \ fixture) is `SCOPE_BOUNDARY_CLOSE` per `software-architect` Same-Seam Circuit-Breaker\
+      \ Arbitration (`command:delta-archived-prior-supervisor-live-handover` already\
+      \ proved runtime handover out-of-tree); do not require an in-repo `git archive`\
+      \ unit fixture.\n\nImplementation Notes (Non-Binding):\n- Verify git diff against\
+      \ pre-phase base commit f76923d7 (and Delta focus on `repair_m1_pivot` for `M1.usage_attribution`,\
+      \ as `M3, S1, S2, S3` were already PROVEN) so every modified production file,\
+      \ doc, manifest, and tracked plugins/codex/dist/* artifact is accounted for.\n\
+      - `GATE-M1-ADOPTION-ORACLE` Part B (`git archive` cross-commit unit fixture)\
+      \ is closed out of scope per `software-architect` circuit-breaker arbitration\
+      \ (`PIVOT_PI_DOWN` + `SCOPE_BOUNDARY_CLOSE`); evaluate `GATE-M1-ADOPTION-ORACLE`\
+      \ Part A (`reloadFleet` unexported, `adoptReloadSource(source: SubagentSupervisor)`\
+      \ with `fleet.usageQueue ??= []`, fabricated `Fleet` unit test removed) and\
+      \ `GATE-M1-AUTHORITATIVE-FALLBACK` (`selectAssistantModel` shared across `child-rpc-client.ts`,\
+      \ `child-rpc-preload.ts`, `supervisor.ts`, plus unit & live Pi `1.8.0` `257`-byte\
+      \ `reportedModel` E2E).\n\nBoundary:\n- Owner: gate-reviewer.\n- repo_change_policy:\
+      \ no_repo_change.\n- scope.blocked_paths: [\"plan.yaml\"].\n- Protected state:\
+      \ strictly read-only on repository and host state.\n\nAdmit:\n- Depends on:\
+      \ larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces, larva_0_9_pi18_and_tui_hierarchy.repair_gate_findings,\
+      \ larva_0_9_pi18_and_tui_hierarchy.repair_m1_pivot.\n- Acceptance verdict: PASS\
+      \ / FAIL via gate.report.v2.\n\nRecovery:\n- On FAIL, emit precise file:line\
+      \ defect ledger so bounded Delta repair steps can be planned without reopening\
+      \ completed steps."
     verification: Consume verify_runtime_and_surfaces verifier.report.v2 + static
       diff audit against design/pi-1.8-and-tui-hierarchy-spec.md and design/larva-0.9-architecture.md;
       targeted falsification only on suspected discrepancies.
@@ -164270,4 +164392,322 @@ phases:
     - AGENTS.md
     depends_on:
     - larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces
+    - larva_0_9_pi18_and_tui_hierarchy.repair_gate_findings
+    - larva_0_9_pi18_and_tui_hierarchy.repair_m1_pivot
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-03T21:27:41.682355Z'
+    done_at: '2026-12-03T21:28:55.344435+00:00'
+    evidence: 'gate.report.v2 PASS (POSITIVE_GATE_EVIDENCE, valid:true, binding_checked:true)
+      at git:9a22c25ade47e1596cd2b6c49e961cf14aa7febe.
+
+
+      Integrated gate chain over f76923d7..9a22c25ade47e1596cd2b6c49e961cf14aa7febe:
+
+      - M2.mcp_stateful_negotiation & S4.deps_bundles_docs: PROVEN in verify_runtime_and_surfaces
+      (verifier.report.v2 POSITIVE_EVIDENCE at baceb827 reusing baseline 08afe001:
+      335/335 hermetic tests + 82 DELTA tests, MCP 1.8.0 client roots/list, clean
+      Codex diff).
+
+      - M3.identity_width_paint_chrome, S1.pi_tool_cards, S2.pi_async_cards, S3.modals_outcomes_l2_console:
+      PROVEN in DELTA gate.report.v2 at 49623c6959b80cd69eb461d6d81a2a39b5752a33 (98
+      targeted tests, native Status/Disk collision handles, narrow expand hints preserving
+      8 L0 async body lines, 1-row choice shortcuts + dismissal safety).
+
+      - M1.usage_attribution: PROVEN across DELTA gate.report.v2 at 15de142f (61 unit
+      + 3 live Pi 1.8.0 E2E tests, 24-frame preload boundary matrix, shared selectAssistantModel,
+      private reloadFleet + real cross-epoch reload, and software-architect Circuit-Breaker
+      SCOPE_BOUNDARY_CLOSE on out-of-tree a153dbb7 handover proof) and final DELTA
+      gate.report.v2 at 9a22c25ade47e1596cd2b6c49e961cf14aa7febe (byte-for-byte dist/
+      and plugins/codex/dist/ parity in isolated git-archive rebuild, node scripts/build.mjs
+      --check-only, git diff --exit-code plugins/codex/, zero ../../../node_modules
+      or forbidden @earendil-works/pi-tui imports).
+
+      - Full hermetic npm test on HEAD code/tests (with LARVA_TEST_CHROME): 343 passed,
+      0 failed, 0 skipped (9ba9fa81).'
+  - id: larva_0_9_pi18_and_tui_hierarchy.repair_short_task_id
+    name: 'Wave 5a: Repair shortTaskId Preserving Valid <=11-Cell Ellipsis Stems &
+      Rebuild Codex Bundles'
+    status: done
+    description: '```yaml
+
+      step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+      ```
+
+
+      Deliver:
+
+      - [F-UI-2-REPAIR] src/ui/pi-tui-chrome.ts:shortTaskId — Preserve non-UUID basename
+      stems with visibleWidth(stem) <= 11 verbatim without collapsing trailing ellipses
+      (e.g., "notes……" of 7 cells remains "notes……"), while non-UUID stems with visibleWidth(stem)
+      > 11 still clip once on a grapheme boundary to <= 11 cells with at most one
+      trailing ellipsis (design/pi-1.8-and-tui-hierarchy-spec.md §3.3(1)), leaving
+      canonical 36-character UUID stems unchanged.
+
+      - Targeted regression coverage in tests/integration/pi-extension-surface.test.ts
+      — Cover both <= 11-cell non-UUID stems containing "…" (including "notes……")
+      and > 11-cell non-UUID stems ending in "…", including live rendering through
+      ToolExecutionComponent and CustomMessageComponent.
+
+      - Build & Codex artifact parity — Run npm run typecheck && npm run build to
+      regenerate dist/* and committed plugins/codex/dist/*, verify git diff --exit-code
+      plugins/codex/ on the committed tree, and pass targeted node --test tests/integration/pi-extension-surface.test.ts
+      tests/unit/codex-ui-and-plugin.test.ts.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect src/ui/pi-tui-chrome.ts:55-58 where unconditional .replace(/…{2,}$/,
+      "…") runs even when visibleWidth(stem) <= 11 and no clipping occurred.
+
+      - Keep tests strictly hermetic (temporary LARVA_HOME / Pi agent directories;
+      never mutate host ~/.larva or ~/.pi/agent/settings.json).
+
+
+      Boundary:
+
+      - Owner: frontend-engineer.
+
+      - scope.allowed_paths: ["src/ui/pi-tui-chrome.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/unit/codex-ui-and-plugin.test.ts", "dist/**", "plugins/codex/dist/**"].
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "tsconfig.json"].
+
+      - Protected state: zero runtime npm dependencies; zero @earendil-works/pi-tui
+      references in .mjs bundles or non-UI src directories; host ~/.larva untouched.
+
+      - Rollback: standard git revert of step commit.
+
+
+      Admit:
+
+      - Depends on: larva_0_9_pi18_and_tui_hierarchy.consolidate_docs_and_bundles.
+
+      - Consumer: larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces.
+
+      - Checks: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node --test tests/integration/pi-extension-surface.test.ts tests/unit/codex-ui-and-plugin.test.ts.
+
+
+      Recovery:
+
+      - If targeted verification exposes a related shortTaskId caller regression in
+      Pi TUI chrome or Codex bundle parity, fix and re-verify within this bounded
+      step before completing.'
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node --test tests/integration/pi-extension-surface.test.ts tests/unit/codex-ui-and-plugin.test.ts
+    refs:
+    - design/pi-1.8-and-tui-hierarchy-spec.md
+    - src/ui/pi-tui-chrome.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/unit/codex-ui-and-plugin.test.ts
+    depends_on:
+    - larva_0_9_pi18_and_tui_hierarchy.consolidate_docs_and_bundles
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-03T20:28:31.927561Z'
+    done_at: '2026-12-03T20:32:18.832098+00:00'
+    evidence: 'Artifact:
+
+      - Commit: fb100cd4046d4b41f0d94a1658ae0cde98b9b5d9 (merged fast-forward onto
+      v0.9; worktree removed; dist/* refreshed via node scripts/build.mjs --dist-only)
+
+
+      Verification:
+
+      - Run: npm run typecheck && npm run build -> Exit 0; rebuilt dist/* and tracked
+      plugins/codex/dist/pi-extension.js
+
+      - Run: node --test tests/integration/pi-extension-surface.test.ts tests/unit/codex-ui-and-plugin.test.ts
+      -> 66 passed, 0 failed, 1 skipped (LARVA_TEST_CHROME unset in worker)
+
+      - Run: git diff --exit-code plugins/codex/ && node scripts/build.mjs --check-only
+      -> Exit 0; zero diff and zero forbidden @earendil-works/pi-tui references
+
+
+      Spec link:
+
+      - design/pi-1.8-and-tui-hierarchy-spec.md §3.3(1): shortTaskId in src/ui/pi-tui-chrome.ts
+      preserves <=11-cell non-UUID stems (e.g. notes……) verbatim while clipping >11-cell
+      stems to <=11 cells with at most one trailing ellipsis.'
+  - id: larva_0_9_pi18_and_tui_hierarchy.repair_gate_findings
+    name: 'Wave 6a: Remediate FULL Gate Findings (Preload Frame Cap, Identity Collision
+      Closure, Narrow Expand Chord, Keypad 1-4 & Clean Adoption Oracle)'
+    status: done
+    description: "```yaml\nstep_type: implementation\nrepo_change_policy: modifies_repo\n\
+      ```\n\nDeliver:\n- Close all 5 blocking findings from `gate.report.v2`:\n  1.\
+      \ [GATE-M1-FRAME] `src/child-rpc-preload.ts:assistantUsage,project,writeFrame`\
+      \ & `tests/unit/preload-and-pi-bin.test.ts`: keep `model` and `responseModel`\
+      \ independent in `assistantUsage`, fall back to `project(frame, true)` if any\
+      \ `!oversized` projected frame serializes > 1,048,576 bytes, and test at `cap\
+      \ - 1`, `cap`, and `cap + 1` with shorter `model` / longer `responseModel`.\n\
+      \  2. [GATE-M1-ADOPTION-ORACLE] `tests/unit/supervisor.test.ts`: replace private-field\
+      \ `delete fleet.usageQueue` mutation with an authentic prior-revision handover\
+      \ object lacking `usageQueue`.\n  3. [GATE-M3-SUFFIX] `src/ui/pi-tui-chrome.ts:subagentIdentities`\
+      \ & `tests/integration/pi-extension-surface.test.ts`: close second-order suffix\
+      \ collisions (e.g., `deadbeef-0001`, `deadbeef-0002`, and `deadbeef·1.jsonl`)\
+      \ so all distinct `(task_id, run_epoch)` identities render pairwise-distinct\
+      \ labels.\n  4. [GATE-M3-EXPAND-CHORD] `src/ui/pi-tui-chrome.ts:expandNotice`\
+      \ & `tests/integration/pi-extension-surface.test.ts`: preserve configured `app.tools.expand`\
+      \ chord (e.g., `ctrl+g`) at narrow outer width `12` (`inner = 10`) when `L1`\
+      \ reveals hidden content, while preserving unbound `\"\"` silence and the 8-line\
+      \ `L0` async body limit.\n  5. [GATE-S3-CHOICE-KEY] `src/ui/pi-selector-tui.ts:confirmPersonaSwitch`\
+      \ & `tests/integration/pi-extension-surface.test.ts`: use Pi `matchesKey(data,\
+      \ \"1\"..\"4\")` so Kitty/keypad `1`–`4` shortcuts work alongside raw ASCII\
+      \ `1`–`4`.\n- Rebuild `dist/**` and tracked `plugins/codex/dist/**` via `npm\
+      \ run build` so build checks and committed Codex bundle parity pass.\n\nImplementation\
+      \ Notes (Non-Binding):\n- Verify `MAX_RECORD_BYTES = 1_048_576` byte-length\
+      \ check on serialized UTF-8 output before writing to stdout.\n- Keep `subagentIdentities`\
+      \ deterministic and width-safe (`w >= 1`) while guaranteeing uniqueness across\
+      \ second-order suffix/epoch collisions.\n- Keep `expandNotice` chord visible\
+      \ at `width = 12` (`inner = 10`) without breaking `w >= 1` clamping or emitting\
+      \ a notice when `keyText(\"app.tools.expand\")` is `\"\"`.\n\nBoundary:\n- Owner:\
+      \ software-engineer.\n- repo_change_policy: modifies_repo.\n- scope.allowed_paths:\
+      \ [\"src/child-rpc-preload.ts\", \"src/ui/pi-tui-chrome.ts\", \"src/ui/pi-selector-tui.ts\"\
+      , \"tests/unit/preload-and-pi-bin.test.ts\", \"tests/unit/supervisor.test.ts\"\
+      , \"tests/integration/pi-extension-surface.test.ts\", \"dist/**\", \"plugins/codex/dist/**\"\
+      ].\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ].\n- Protected state: hermetic temp `LARVA_HOME` and Pi agent directories only;\
+      \ never modify host `~/.larva` or `~/.pi/agent/settings.json`.\n\nAdmit:\n-\
+      \ Depends on: `larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces`.\n\
+      - Checks: `npm run typecheck && npm run build`, `node scripts/build.mjs --check-only`,\
+      \ `git diff --exit-code plugins/codex/` on the committed tree, and full hermetic\
+      \ `npm test` (including `LARVA_TEST_CHROME` if Chromium is installed).\n- Distinct\
+      \ consumer: `larva_0_9_pi18_and_tui_hierarchy.gate`.\n\nRecovery:\n- Preserve\
+      \ worktree and report any contract contradiction in `design/pi-1.8-and-tui-hierarchy-spec.md`;\
+      \ never weaken assertions or mutate private fields in tests."
+    verification: npm run typecheck && npm run build && node scripts/build.mjs --check-only
+      && git diff --exit-code plugins/codex/ && npm test (with LARVA_TEST_CHROME if
+      Chromium is installed)
+    refs:
+    - design/pi-1.8-and-tui-hierarchy-spec.md
+    - design/larva-0.9-architecture.md
+    - AGENTS.md
+    depends_on:
+    - larva_0_9_pi18_and_tui_hierarchy.verify_runtime_and_surfaces
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-03T20:46:15.296357Z'
+    done_at: '2026-12-03T20:55:54.855674+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 6f217cc91edcf16b8dfe382d4f3832a494b631a7 (merged fast-forward onto
+      v0.9; worktree removed; dist/* refreshed via node scripts/build.mjs --dist-only)
+
+
+      Verification:
+
+      - Run: npm run typecheck && npm run build -> Exit 0; rebuilt dist/* and tracked
+      plugins/codex/dist/*
+
+      - Run: focused node --test (16/16 pass) and full hermetic npm test with LARVA_TEST_CHROME
+      -> 339/339 pass, 0 failed, 0 skipped
+
+      - Run: git diff --exit-code plugins/codex/ && node scripts/build.mjs --check-only
+      && forbidden pi-tui grep -> Exit 0
+
+
+      Spec link:
+
+      - design/pi-1.8-and-tui-hierarchy-spec.md §§1.2, 3.1, 3.3, 4.1-4.3: closed GATE-M1-FRAME,
+      GATE-M1-ADOPTION-ORACLE, GATE-M3-SUFFIX, GATE-M3-EXPAND-CHORD, and GATE-S3-CHOICE-KEY.'
+  - id: larva_0_9_pi18_and_tui_hierarchy.repair_m1_pivot
+    name: 'Wave 6b: M1 Usage Attribution Pi_down Pivot (Authoritative Model Selection
+      & Live Oversized-Model E2E)'
+    status: done
+    description: "```yaml\nstep_type: implementation\nrepo_change_policy: modifies_repo\n\
+      ```\n\nDeliver:\n- Apply `software-architect` `PIVOT_PI_DOWN` remediation for\
+      \ `M1.usage_attribution` (`GATE-M1-AUTHORITATIVE-FALLBACK` & `GATE-M1-ADOPTION-ORACLE`\
+      \ Part A):\n  1. `[GATE-M1-AUTHORITATIVE-FALLBACK]` `src/runtime/child-rpc-client.ts:selectAssistantModel`\
+      \ — export pure `selectAssistantModel(message)` returning `message.responseModel`\
+      \ whenever `!== undefined && !== null && !== \"\"`, falling back to `message.model`\
+      \ only when `responseModel` is absent (`undefined`/`null`) or `\"\"`.\n  2.\
+      \ `[GATE-M1-AUTHORITATIVE-FALLBACK]` `src/child-rpc-preload.ts:assistantUsage`\
+      \ — validate `Boolean(boundedUsageIdentity(selectAssistantModel(message))?.trim())`\
+      \ before retaining `model`/`responseModel`: preserve both independently when\
+      \ valid, drop both to `undefined` when invalid, while keeping `provider` and\
+      \ `usage` symmetric with `entry_appended`.\n  3. `[GATE-M1-AUTHORITATIVE-FALLBACK\
+      \ / GATE-M1-ADOPTION-ORACLE]` `src/runtime/supervisor.ts:#attributeUsage,reloadFleet,adoptReloadSource`\
+      \ — use `selectAssistantModel(source)` in `#attributeUsage`, unexport `reloadFleet`\
+      \ back to module-private `const`, and restore `adoptReloadSource(source: SubagentSupervisor)`\
+      \ with `fleet.usageQueue ??= []`.\n  4. `[GATE-M1-TESTS]` `tests/unit/preload-and-pi-bin.test.ts`,\
+      \ `tests/unit/supervisor.test.ts`, `tests/e2e/fixture.ts`, `tests/e2e/pi-subagents.test.ts`\
+      \ — restore `tests/unit/preload-and-pi-bin.test.ts` line 230 to `{ type: \"\
+      message_end\", message: { role: \"assistant\" } }` and cover invalid/absent/empty\
+      \ `responseModel` across normal and oversized frames; remove `reloadFleet` import\
+      \ and fabricated `Fleet` test (`1096–1125`) from `tests/unit/supervisor.test.ts`\
+      \ and extend the boundary test with absent/empty/invalid `responseModel`; add\
+      \ optional `reportedModel` to `reply(...)` in `tests/e2e/fixture.ts` and verify\
+      \ in `tests/e2e/pi-subagents.test.ts` that a live Pi `1.8.0` child turn with\
+      \ a `257`-byte `reportedModel` settles cleanly with zero alias attribution.\n\
+      \  5. `[BUILD-PARITY]` Rebuild `dist/**` and tracked `plugins/codex/dist/**`\
+      \ via `npm run build` so build checks and committed Codex bundle parity pass\
+      \ cleanly.\n\nImplementation Notes (Non-Binding):\n- Keep `src/runtime/child-rpc-client.ts`\
+      \ and `src/child-rpc-preload.ts` aligned on `selectAssistantModel` as the single\
+      \ authoritative model selector so neither drops a valid fallback when `responseModel`\
+      \ is absent/`\"\"` nor falls back to `model` when `responseModel` is present\
+      \ and invalid/oversized.\n- `GATE-M1-ADOPTION-ORACLE` Part B (`git archive`\
+      \ cross-commit unit fixture) is closed as `SCOPE_BOUNDARY_CLOSE`; do not add\
+      \ cross-commit `git archive` fixtures or re-export `reloadFleet`.\n\nBoundary:\n\
+      - Owner: software-engineer.\n- repo_change_policy: modifies_repo.\n- scope.allowed_paths:\
+      \ [\"src/runtime/child-rpc-client.ts\", \"src/child-rpc-preload.ts\", \"src/runtime/supervisor.ts\"\
+      , \"tests/unit/preload-and-pi-bin.test.ts\", \"tests/unit/supervisor.test.ts\"\
+      , \"tests/e2e/fixture.ts\", \"tests/e2e/pi-subagents.test.ts\", \"dist/**\"\
+      , \"plugins/codex/dist/**\"].\n- scope.blocked_paths: [\"plan.yaml\", \"design/**\"\
+      ].\n- Protected state: hermetic temp `LARVA_HOME` and Pi agent directories only;\
+      \ never modify host `~/.larva` or `~/.pi/agent/settings.json`.\n\nAdmit:\n-\
+      \ Depends on: `larva_0_9_pi18_and_tui_hierarchy.repair_gate_findings`.\n- Checks:\
+      \ `npm run typecheck`, `npm run build`, `node scripts/build.mjs --check-only`,\
+      \ `git diff --exit-code plugins/codex/`, and `node --test tests/unit/preload-and-pi-bin.test.ts\
+      \ tests/unit/supervisor.test.ts tests/e2e/pi-subagents.test.ts`.\n- Distinct\
+      \ consumer: `larva_0_9_pi18_and_tui_hierarchy.gate`.\n\nRecovery:\n- Preserve\
+      \ worktree and report any contract contradiction rather than weakening assertions\
+      \ or exporting private supervisor internals."
+    verification: npm run typecheck && npm run build && node scripts/build.mjs --check-only
+      && git diff --exit-code plugins/codex/ && node --test tests/unit/preload-and-pi-bin.test.ts
+      tests/unit/supervisor.test.ts tests/e2e/pi-subagents.test.ts
+    refs:
+    - design/pi-1.8-and-tui-hierarchy-spec.md
+    - design/larva-0.9-architecture.md
+    - AGENTS.md
+    depends_on:
+    - larva_0_9_pi18_and_tui_hierarchy.repair_gate_findings
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-03T21:11:24.199734Z'
+    done_at: '2026-12-03T21:21:26.590511+00:00'
+    evidence: 'Artifact:
+
+      - Commit: 9ba9fa81f38e3f808d30a68a156f314402af3f5e (merged fast-forward onto
+      v0.9; worktree removed; dist/* refreshed via node scripts/build.mjs --dist-only)
+
+
+      Verification:
+
+      - Run: npm run typecheck && npm run build -> Exit 0; rebuilt dist/* and tracked
+      plugins/codex/dist/*
+
+      - Run: node --test tests/unit/preload-and-pi-bin.test.ts tests/unit/supervisor.test.ts
+      -> 61 passed, 0 failed
+
+      - Run: node --test tests/e2e/pi-subagents.test.ts -> 10 passed, 0 failed (including
+      live Pi 1.8.0 model-a, model-a-versioned, and 257-byte reportedModel settling
+      with status=success and zero alias attribution)
+
+      - Run: full hermetic npm test with LARVA_TEST_CHROME -> 343 passed, 0 failed,
+      0 skipped
+
+      - Run: node scripts/build.mjs --check-only && git diff --exit-code plugins/codex/
+      && forbidden pi-tui scan -> Exit 0
+
+
+      Spec link:
+
+      - design/pi-1.8-and-tui-hierarchy-spec.md §§1.2, 3.1, 4.5 and software-architect
+      Circuit-Breaker PIVOT_PI_DOWN arbitration: closed GATE-M1-AUTHORITATIVE-FALLBACK
+      via shared selectAssistantModel(message) in src/runtime/child-rpc-client.ts
+      and closed GATE-M1-ADOPTION-ORACLE Part A by unexporting reloadFleet and removing
+      the synthetic Fleet fixture while preserving fleet.usageQueue ??= [].'

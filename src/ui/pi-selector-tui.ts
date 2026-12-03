@@ -115,6 +115,7 @@ export function confirmPersonaSwitch(ctx: ExtensionContext, from: string | null)
     if (signal.aborted) { respond(null); return; }
     const selected = await ctx.ui.custom<SwitchConfirmationChoice | null>((tui, theme, _keys, done) => {
       let index = 0, offset = 0, reasonHeight = 0, maxOffset = 0, settled = false;
+      let detailOnly = false, choiceVisible = false;
       const finish = (choice: SwitchConfirmationChoice | null) => {
         if (settled) return;
         settled = true;
@@ -135,30 +136,42 @@ export function confirmPersonaSwitch(ctx: ExtensionContext, from: string | null)
           const options = choices.slice(start, start + choiceHeight).map(({ label }, i) =>
             i + start === index ? theme.fg("accent", theme.bold(`› ${label}`)) : `  ${label}`);
           const title = "⚠ Borrow persona? · PgUp/PgDn details";
-          if (room === 1) {
-            reasonHeight = 1;
+          detailOnly = room < 3;
+          if (detailOnly) {
+            reasonHeight = room;
             maxOffset = parts.length;
             offset = Math.min(maxOffset, offset);
-            return frame.render(title, offset ? [parts[offset - 1]] : options);
+            choiceVisible = offset === 0;
+            return frame.render(title, offset ? parts.slice(offset - 1, offset - 1 + room) : [...options, ...parts.slice(0, room - options.length)]);
           }
           reasonHeight = room - choiceHeight;
           maxOffset = Math.max(0, parts.length - reasonHeight);
           offset = Math.min(maxOffset, offset);
+          choiceVisible = true;
           return frame.render(title, [...parts.slice(offset, offset + reasonHeight), ...options]);
         },
         handleInput(data) {
           if (settled) return;
           if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) return abort();
-          if (matchesKey(data, "enter")) return finish(choices[index].id);
-          if (matchesKey(data, "up") || matchesKey(data, "down")) {
-            index = (index + choices.length + (matchesKey(data, "up") ? -1 : 1)) % choices.length;
-          } else if (matchesKey(data, "pageUp") || matchesKey(data, "pageDown")) {
-            offset = Math.max(0, Math.min(maxOffset, offset + Math.max(1, reasonHeight) * (matchesKey(data, "pageUp") ? -1 : 1)));
+          const up = matchesKey(data, "up"), down = matchesKey(data, "down");
+          const pageUp = matchesKey(data, "pageUp"), pageDown = matchesKey(data, "pageDown");
+          const shortcutIndex = (["1", "2", "3", "4"] as const).findIndex(key => matchesKey(data, key));
+          const shortcut = choices[shortcutIndex];
+          if (shortcut) return finish(shortcut.id);
+          const hidden = !choiceVisible || (detailOnly && offset > 0);
+          if (matchesKey(data, "enter")) {
+            if (!hidden) return finish(choices[index].id);
+            offset = 0;
+          } else if (pageUp || pageDown || (hidden && (up || down))) {
+            const step = pageUp || pageDown ? Math.max(1, reasonHeight) : 1;
+            offset = Math.max(0, Math.min(maxOffset, offset + (pageUp || up ? -step : step)));
+          } else if (!hidden && (up || down || matchesKey(data, "left") || matchesKey(data, "right"))) {
+            index = (index + choices.length + (up || matchesKey(data, "left") ? -1 : 1)) % choices.length;
           }
           tui.requestRender();
         },
       };
-    }, centeredOverlay);
+    }, { ...centeredOverlay, blocked: { kind: "permission", message: terminalText(`Approve persona switch: ${from ?? "none"} -> ${persona_id}`) } });
     respond(selected);
   };
 }

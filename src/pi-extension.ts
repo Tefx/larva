@@ -393,12 +393,18 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const committed = child ? undefined : session.committedModelMap;
       if (committed) await supervisor.commitProfile(committed.name, [], committed.map);
       else if (!saved && !child) await supervisor.commitProfile("default", []);
-      unclaimed = undefined;
       const state = live = { key, home, personas, session, supervisor, ctx, treeRevision: 0,
         initialTools: saved?.initialTools ?? baseline, baseline: saved?.baseline ?? baseline, visible: saved?.visible ?? baseline };
       host[supervisorKey] = supervisor;
-      supervisor.rebind({
+      unclaimed = undefined;
+      // Finish fallible session setup before any buffered usage can be recorded.
+      await refreshTools(state, saved ? undefined : branch);
+      installAutocomplete(ctx);
+      const binding: NativeBinding = {
         sessionKey: key,
+        appendUsage(record) {
+          if (live === state && typeof pi.appendUsage === "function") pi.appendUsage(record);
+        },
         steer({ customType, details }) {
           if (live !== state) throw new Error("Inactive Pi session.");
           const terminal = customType === "larva-subagent-result";
@@ -417,7 +423,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
           isIdle: () => ctx.isIdle(), triggerTurn: () => pi.sendMessage({ customType: "larva-subagent-wake",
             content: "Continue with the recorded Larva subagent result.", display: false }, { triggerTurn: true }),
         } } : {}),
-      });
+      };
       let previousBadge: string | undefined;
       const updateSubagentBadge = (initial = false) => {
         const { running, stalled, awaiting_input, cancelling, unconfirmed } = supervisor.liveCounts();
@@ -431,8 +437,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       dispose = supervisor.subscribe(() => updateSubagentBadge());
       badge(ctx, session);
       updateSubagentBadge(true);
-      await refreshTools(state, saved ? undefined : branch);
-      installAutocomplete(ctx);
+      supervisor.rebind(binding);
     } catch (error) {
       if (live) await stopCurrentSession().catch(() => undefined);
       if (unclaimed) await retireSupervisor(unclaimed).catch(() => undefined);

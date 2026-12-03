@@ -177,6 +177,146 @@ test("preload projects oversized event frames and chunks oversized get_last_assi
   }
 });
 
+test("preload retains only bounded canonical attribution on normal and oversized authoritative frames", () => {
+  const root = temporaryRoot();
+  try {
+    const { run } = fixture(root);
+    const child = run(`
+      const send = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+      const huge = 'x'.repeat(${limit + 1});
+      const usage = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10, cacheWrite1h: 1, reasoning: 0,
+        imageOutput: -1, extra: 'drop', cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 5, totalFromProvider: true, extra: 'drop' } };
+      for (const text of ['short', huge]) {
+        const message = { role: 'assistant', provider: 'p', model: 'alias', responseModel: '😀'.repeat(64), usage, content: [{ type: 'text', text }] };
+        send({ type: 'message_end', message });
+        send({ type: 'entry_appended', entry: { type: 'usage', id: 'i', kind: 'cache_warm', provider: 'p', model: 'm', usage,
+          note: '\\x9d0;hidden title\\x9c\\x1b[31m' + '😀'.repeat(161) + '\\x1b[0m', text } });
+        if (text === huge) {
+          send({ type: 'message_end', message: { ...message, role: 'toolResult' } });
+          send({ type: 'turn_end', message });
+          send({ type: 'agent_end', messages: [message] });
+          send({ type: 'message_update', message });
+          send({ type: 'entry_appended', entry: { type: 'compaction', usage, text } });
+          send({ type: 'compaction_end', result: { usage, text } });
+        }
+      }
+      send({ type: 'message_end', message: { role: 'assistant', provider: 'é'.repeat(129), model: 'alias', responseModel: '😀'.repeat(65), usage: { ...usage, input: -1 } } });
+      send({ type: 'entry_appended', entry: { type: 'usage', id: 'é'.repeat(129), kind: 'é'.repeat(129), provider: 'p', model: 'é'.repeat(129), usage } });
+      send({ type: 'message_end', message: { role: 'toolResult', usage } });
+      send({ type: 'turn_end', message: { usage }, toolResults: [{ usage }] });
+      send({ type: 'agent_end', messages: [{ usage }] });
+      send({ type: 'message_update', usage, message: { usage }, assistantMessageEvent: { type: 'text_delta', delta: 'text', partial: { usage } } });
+      send({ type: 'entry_appended', entry: { type: 'compaction', usage } });
+      send({ type: 'compaction_end', usage, result: { usage } });
+      const telemetry = { toolName: 'read', toolCallId: 'read-1', args: { path: 'example' } };
+      const result = { content: [{ type: 'text', text: 'tool output' }], usage };
+      send({ ...telemetry, type: 'tool_execution_update', usage, partialResult: result });
+      send({ ...telemetry, type: 'tool_execution_end', usage, result, durationMs: 55, isError: false });
+    `);
+    assert.equal(child.status, 0, child.stderr);
+    const frames = child.stdout.trimEnd().split("\n").map(line => {
+      assert.ok(Buffer.byteLength(line) <= limit);
+      return JSON.parse(line);
+    });
+    const canonical = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10, cacheWrite1h: 1,
+      reasoning: 0, cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 5, totalFromProvider: true } };
+    for (const i of [0, 2]) {
+      const { provider, model, responseModel, usage } = frames[i].message;
+      assert.deepEqual({ provider, model, responseModel, usage }, { provider: "p", model: "alias", responseModel: "😀".repeat(64), usage: canonical });
+      assert.deepEqual(frames[i + 1].entry, { type: "usage", id: "i", kind: "cache_warm", provider: "p", model: "m", usage: canonical, note: "😀".repeat(160) });
+    }
+    assert.deepEqual(frames.slice(4, 8).map(f => f.type), ["message_end", "turn_end", "agent_end", "message_update"]);
+    assert.ok(frames.slice(4, 8).every(f => !Object.hasOwn(f.message ?? f.messages[0], "usage")));
+    assert.deepEqual(frames.slice(8), [{ type: "message_end", message: { role: "assistant" } },
+      { type: "entry_appended", entry: { type: "usage", provider: "p", usage: canonical } },
+      { type: "message_end", message: { role: "toolResult" } }, { type: "turn_end", message: {}, toolResults: [{}] },
+      { type: "agent_end", messages: [{}] }, { type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "text", partial: {} } },
+      { type: "entry_appended", entry: { type: "compaction" } }, { type: "compaction_end", result: {} },
+      { toolName: "read", toolCallId: "read-1", args: { path: "example" }, type: "tool_execution_update",
+        partialResult: { content: [{ type: "text", text: "tool output" }] } },
+      { toolName: "read", toolCallId: "read-1", args: { path: "example" }, type: "tool_execution_end", durationMs: 55, isError: false,
+        result: { content: [{ type: "text", text: "tool output" }] } }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("preload rejects invalid reported models without falling back to the requested model", () => {
+  const root = temporaryRoot();
+  try {
+    const { run } = fixture(root);
+    const usage = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10,
+      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 } };
+    const cases = [
+      ...["x".repeat(257), "\ud800", "   ", 123, false, 0].map(responseModel => ({ model: "alias", responseModel })),
+      { model: "alias" }, { model: "alias", responseModel: null }, { model: "alias", responseModel: "" },
+      { model: "x".repeat(257), responseModel: "reported" },
+    ];
+    const child = run(String.raw`
+      for (const text of ['short', 'x'.repeat(${limit + 1})]) {
+        for (const identity of ${JSON.stringify(cases)}) {
+          const message = { role: 'assistant', provider: 'p', usage: ${JSON.stringify(usage)}, ...identity, content: [{ type: 'text', text }] };
+          process.stdout.write(JSON.stringify({ type: 'message_end', message }) + '\n');
+        }
+      }
+    `);
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    const frames = child.stdout.trimEnd().split("\n").map(line => {
+      assert.ok(Buffer.byteLength(line) <= limit);
+      const { type, message: { content, ...attribution } } = JSON.parse(line);
+      return { type, attribution, text: content[0].text };
+    });
+    const expected = [...Array.from({ length: 6 }, () => ({})), { model: "alias" }, { model: "alias" },
+      { model: "alias", responseModel: "" }, { responseModel: "reported" }];
+    assert.deepEqual(frames, ["short", "x".repeat(1000)].flatMap(text => expected.map(identity => ({
+      type: "message_end", attribution: { role: "assistant", provider: "p", usage, ...identity }, text,
+    }))));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("preload preserves model identities and usage at the byte limit, including expanding projections", () => {
+  const root = temporaryRoot();
+  try {
+    const { run } = fixture(root);
+    const usage = { input: 100000, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 100009,
+      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 } };
+    const message = { role: "assistant", provider: "openai", model: "gpt-4o", responseModel: "gpt-4o-2024-08-06", usage };
+    const child = run(String.raw`
+      import assert from 'node:assert/strict';
+      const frame = { type: 'message_end', message: { ...${JSON.stringify(message)}, content: [{ type: 'text', text: '' }] } };
+      for (const mode of ['native', 'projection', 'transform']) {
+        if (mode === 'transform') {
+          const bridge = globalThis[Symbol.for('larva.pi.child-rpc-frame-preload.v1')];
+          bridge.configure(frame => [{ ...frame, transformed: true }]);
+        }
+        for (const size of [${limit - 1}, ${limit}, ${limit + 1}]) {
+          // A valid equivalent JSON number grows when the native parser and
+          // canonical usage projection re-encode it.
+          const encode = () => mode === 'projection' ? JSON.stringify(frame).replace('"input":100000', '"input":1e5') : JSON.stringify(frame);
+          frame.message.content[0].text = '';
+          frame.message.content[0].text = 'x'.repeat(size - Buffer.byteLength(encode()));
+          const record = encode();
+          assert.equal(Buffer.byteLength(record), size);
+          process.stdout.write(record + '\n');
+        }
+      }
+    `);
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    const lines = child.stdout.trimEnd().split("\n");
+    assert.equal(lines.length, 9);
+    for (const [i, line] of lines.entries()) {
+      assert.ok(Buffer.byteLength(line) <= limit);
+      const { type, transformed, message: projected } = JSON.parse(line);
+      assert.equal(type, "message_end"); // No larva_rpc_frame_error at any boundary.
+      const { content, ...identityAndUsage } = projected;
+      assert.deepEqual(identityAndUsage, message);
+      assert.equal(transformed, i >= 6 ? true : undefined);
+      if (i < 2) assert.equal(Buffer.byteLength(line), limit - 1 + i);
+      else assert.deepEqual(content, [{ type: "text", text: "x".repeat(1000) }]);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 function packageBin(directory: string, pkg: unknown): string {
   mkdirSync(join(directory, "dist"), { recursive: true });
   writeFileSync(join(directory, "package.json"), JSON.stringify(pkg));

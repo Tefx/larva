@@ -2,12 +2,33 @@ import assert from "node:assert/strict";
 import { appendFile, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { fixture, tool } from "./fixture.ts";
 
 const identity = (persona_id: string | null, switch_mode: string) => ({ persona_id, switch_mode });
 const switchTool = (persona_id: string, continue_task = true) => tool("larva_persona_switch", {
   persona_id, reason: "Exercise the native persona transition", continue_task,
 });
+
+test("Pi RPC transports dismissed and closed outcomes under larva-outcome", { timeout: 15_000 }, () => fixture(async f => {
+  const extension = join(f.host, "rpc-outcomes.mjs");
+  const reporter = fileURLToPath(new URL("../../src/surfaces/pi-commands.ts", import.meta.url));
+  // RPC commands do not open TUI overlays. Exercise the production outcome
+  // reporter in a real RPC host; the interactive exits are covered in the TUI suite.
+  await build({ stdin: { resolveDir: dirname(reporter), contents: `import { reportPiOutcome } from ${JSON.stringify(reporter)};
+    export default pi => pi.registerCommand('fixture-exit', { handler: (status, ctx) => {
+      reportPiOutcome(ctx, status === 'dismissed' ? 'larva-persona' : 'larva-subagent', { status });
+    } });` }, platform: "node", bundle: true, format: "esm", external: ["@earendil-works/pi-tui"], outfile: extension });
+  const pi = f.pi(["-e", extension]);
+  for (const [status, action] of [["dismissed", "larva-persona"], ["closed", "larva-subagent"]]) {
+    const from = await pi.prompt(`/fixture-exit ${status}`, "handled");
+    const event = await pi.frame(from, "extension_ui_request", e => e.method === "setStatus" && e.statusKey === "larva-outcome"
+      && JSON.parse(e.statusText).action === action);
+    assert.deepEqual(JSON.parse(event.statusText), { action, data: { status } });
+  }
+  assert.equal(f.requests.length, 0);
+}));
 
 test("Pi RPC startup: explicit flags, restored branch, config, and fail-closed identity", { timeout: 30_000 }, () => fixture(async f => {
   await f.config({ default_persona: "parent", switch_mode: "manual" });

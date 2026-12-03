@@ -222,9 +222,10 @@ test("doctor checks the selected profile against the real Pi catalog and stays r
     await writeJson(installed, literal);
     await registry(agent);
     const initial = await success<DoctorReport>(["doctor"], env);
+    const { version } = JSON.parse(await readFile(new URL("../../node_modules/@earendil-works/pi-coding-agent/package.json", import.meta.url), "utf8"));
     assert.deepEqual(initial, {
       ok: true, larva_home: home, profile: "default", personas_checked: 1, diagnostics: [],
-      pi: { path: await realpath(join(npmBin, "pi")), version: "1.7.0" },
+      pi: { path: await realpath(join(npmBin, "pi")), version },
     });
 
     const human = await invoke(["doctor"], env);

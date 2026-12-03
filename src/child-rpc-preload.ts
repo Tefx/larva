@@ -1,5 +1,6 @@
 import { clipCodePoints, isRecord } from "./core/predicates.ts";
 import { isCredentialKey, redactCredentials } from "./core/redact.ts";
+import { boundedUsageIdentity, canonicalUsage, sanitizeUsageNote, selectAssistantModel } from "./runtime/child-rpc-client.ts";
 import { childSettlementBarrier, PARENT_UPLINK_STATUS_KEY } from "./runtime/settlement-barrier.ts";
 
 const BRIDGE = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
@@ -42,8 +43,56 @@ function messageSummary(value: unknown) {
     errorMessage: excerpt(value.errorMessage), content: textParts(value.content) };
 }
 
-function project(frame: Frame): Frame | undefined {
+function assistantUsage(message: Frame) {
+  // Dropping only an invalid responseModel would make the reader fall back to model.
+  const valid = Boolean(boundedUsageIdentity(selectAssistantModel(message))?.trim());
+  return { provider: boundedUsageIdentity(message.provider), model: valid ? boundedUsageIdentity(message.model) : undefined,
+    responseModel: valid ? boundedUsageIdentity(message.responseModel) : undefined, usage: canonicalUsage(message.usage) };
+}
+
+function withoutUsage(value: unknown) {
+  return isRecord(value) && Object.hasOwn(value, "usage") ? { ...value, usage: undefined } : value;
+}
+
+function project(frame: Frame, oversized: boolean): Frame | undefined {
   const { type } = frame;
+  switch (type) {
+    case "message_end": {
+      const { message } = frame;
+      if (isRecord(message) && message.role === "assistant") {
+        return { ...(oversized ? { type } : frame), message: {
+          ...(oversized ? messageSummary(message) : message), ...assistantUsage(message),
+        } };
+      }
+      return oversized ? { type, message: messageSummary(message) } : { ...frame, message: withoutUsage(message) };
+    }
+    case "entry_appended": {
+      const { entry } = frame;
+      if (isRecord(entry) && entry.type === "usage") {
+        return { type, entry: { type: "usage", id: boundedUsageIdentity(entry.id), kind: boundedUsageIdentity(entry.kind),
+          provider: boundedUsageIdentity(entry.provider), model: boundedUsageIdentity(entry.model), usage: canonicalUsage(entry.usage),
+          note: typeof entry.note === "string" ? sanitizeUsageNote(entry.note) : undefined } };
+      }
+      return oversized ? undefined : { ...frame, entry: withoutUsage(entry) };
+    }
+  }
+  if (!oversized) {
+    switch (type) {
+      case "agent_end": return { ...frame, messages: Array.isArray(frame.messages) ? frame.messages.map(withoutUsage) : frame.messages };
+      case "turn_end": return { ...frame, message: withoutUsage(frame.message),
+        toolResults: Array.isArray(frame.toolResults) ? frame.toolResults.map(withoutUsage) : frame.toolResults };
+      case "message_start": return { ...frame, message: withoutUsage(frame.message) };
+      case "message_update": {
+        const event = frame.assistantMessageEvent;
+        return { ...frame, usage: undefined, message: withoutUsage(frame.message), assistantMessageEvent: isRecord(event)
+          ? { ...event, partial: withoutUsage(event.partial), message: withoutUsage(event.message) } : event };
+      }
+      case "tool_execution_update": return { ...frame, usage: undefined, partialResult: withoutUsage(frame.partialResult) };
+      case "tool_execution_end":
+      case "compaction_end": return { ...frame, usage: undefined, result: withoutUsage(frame.result) };
+      default: return frame;
+    }
+  }
   switch (type) {
     case "agent_end": {
       const assistant = messageSummary(Array.isArray(frame.messages) ? frame.messages.findLast(m => isRecord(m) && m.role === "assistant") : undefined);
@@ -54,7 +103,6 @@ function project(frame: Frame): Frame | undefined {
       return { type, turnIndex: typeof frame.turnIndex === "number" ? frame.turnIndex : undefined,
         outcome: excerpt(frame.outcome), message: messageSummary(frame.message),
         toolResults: Array.isArray(frame.toolResults) ? frame.toolResults.slice(0, 4).map(messageSummary) : undefined };
-    case "message_end":
     case "message_start":
       return { type, message: messageSummary(frame.message) };
     case "extension_error":
@@ -90,17 +138,18 @@ function install(): void {
   process.stdin.once("end", armOrphanGuard);
   process.stdin.once("close", armOrphanGuard);
 
-  function writeRecord(frame: Frame): boolean {
-    const record = JSON.stringify(frame);
-    return nativeWrite(`${Buffer.byteLength(record) > MAX_RECORD_BYTES ? OVERSIZED : record}\n`, "utf8");
+  const exceedsLimit = (record: string) => Buffer.byteLength(record) > MAX_RECORD_BYTES;
+  function writeRecord(record: string): boolean {
+    return nativeWrite(`${exceedsLimit(record) ? OVERSIZED : record}\n`, "utf8");
+  }
+  function emit(frames: readonly Frame[]) {
+    for (const frame of frames) writeRecord(JSON.stringify(frame));
   }
 
-  childSettlementBarrier().bind({
-    configure(next) { transform = next; },
-    emit(frames) { for (const frame of frames) writeRecord(frame); },
-  }, () => []);
+  childSettlementBarrier().bind({ configure(next) { transform = next; }, emit }, () => []);
 
-  function writeFrame(frame: Frame, oversized: boolean): boolean {
+  function writeFrame(rawFrame: Frame, oversized: boolean): boolean {
+    let frame = rawFrame;
     // Pi's native reply owns last-assistant selection. Admit it only if this
     // prompt produced an eligible reply, rather than leaking resumed history.
     if (frame.type === "response" && frame.success === true) {
@@ -120,10 +169,10 @@ function install(): void {
             // Worst-case JSON escaping is six bytes per UTF-16 unit.
             let end = Math.min(start + 160_000, text.length);
             if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-            ready = writeRecord({ type: "larva_assistant_text_chunk", id, text: text.slice(start, end) }) && ready;
+            ready = writeRecord(JSON.stringify({ type: "larva_assistant_text_chunk", id, text: text.slice(start, end) })) && ready;
             start = end;
           }
-          return writeRecord({ ...frame, data: { chunked: true } }) && ready;
+          return writeRecord(JSON.stringify({ ...frame, data: { chunked: true } })) && ready;
         }
       }
     } else if (frame.type === "agent_settled") {
@@ -135,18 +184,23 @@ function install(): void {
         currentAssistant ||= message.stopReason === "stop" || (Array.isArray(message.content)
           && message.content.some(p => isRecord(p) && p.type === "text" && typeof p.text === "string" && p.text.trim()));
       }
-      if (oversized) {
-        const summary = project(frame);
-        if (!summary) {
-          if (typeof frame.type === "string" && !["response", "larva_rpc_frame_error"].includes(frame.type)
-            && !(frame.type === "extension_ui_request" && frame.statusKey === PARENT_UPLINK_STATUS_KEY)) return true;
-          return nativeWrite(`${OVERSIZED}\n`, "utf8");
-        }
-        frame = summary;
+      const summary = project(frame, oversized);
+      if (!summary) {
+        if (typeof frame.type === "string" && !["response", "larva_rpc_frame_error"].includes(frame.type)
+          && !(frame.type === "extension_ui_request" && frame.statusKey === PARENT_UPLINK_STATUS_KEY)) return true;
+        return nativeWrite(`${OVERSIZED}\n`, "utf8");
       }
+      frame = summary;
+    }
+    let records = transform(frame).map(output => JSON.stringify(output));
+    // Decide before writing any part of the batch. Retry from the native event
+    // so the compact projection still has the authoritative usage fields.
+    if (!oversized && records.some(exceedsLimit)) {
+      const compact = project(rawFrame, true);
+      if (compact) records = transform(compact).map(output => JSON.stringify(output));
     }
     let ready = true;
-    for (const output of transform(frame)) ready = writeRecord(output) && ready;
+    for (const record of records) ready = writeRecord(record) && ready;
     return ready;
   }
 
@@ -155,7 +209,7 @@ function install(): void {
     capability: CAPABILITY.capability,
     maxRecordBytes: MAX_RECORD_BYTES,
     configure(next: (frame: Frame) => readonly Frame[]) { transform = next; },
-    emit(frames: readonly Frame[]) { for (const frame of frames) writeRecord(frame); },
+    emit,
   }) });
 
   process.stdout.write = (

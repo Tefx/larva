@@ -2,6 +2,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+import type { Usage } from "@earendil-works/pi-ai";
 import { ALL_LARVA_ERROR_CODES, isLarvaError, LarvaError } from "../core/errors.ts";
 import { BASE_PI_AGENT_DIR_ENV } from "../core/paths.ts";
 import { clipCodePoints, isRecord } from "../core/predicates.ts";
@@ -17,6 +19,39 @@ const STDERR_LIMIT = 8192;
 export function sanitizeRpcError(raw: string): string {
   const clean = redactCredentials(raw.replace(/\s+/g, " ").trim());
   return clipCodePoints(clean, 300);
+}
+
+export function selectAssistantModel(message: Record<string, unknown>): unknown {
+  const { responseModel } = message;
+  return responseModel !== undefined && responseModel !== null && responseModel !== "" ? responseModel : message.model;
+}
+
+export function boundedUsageIdentity(value: unknown): string | undefined {
+  return typeof value === "string" && value.length <= 256 && value.isWellFormed() && Buffer.byteLength(value) <= 256 ? value : undefined;
+}
+
+export function sanitizeUsageNote(value: string): string {
+  // Node strips CSI and ordinary OSC. Also strip OSC in its C1 form,
+  // and opaque control strings whose payload is not human-readable text.
+  const text = value.replace(/\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)/g, "");
+  const plain = stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+  return clipCodePoints(redactCredentials(plain).trim(), 160).trimEnd().toWellFormed();
+}
+
+function usageNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Closed Pi Usage projection. Never enumerate unknown producer keys. */
+export function canonicalUsage(value: unknown): Usage | undefined {
+  if (!isRecord(value) || !isRecord(value.cost)) return;
+  const { input, output, cacheRead, cacheWrite, totalTokens, cacheWrite1h, reasoning, imageOutput, cost } = value;
+  if (!usageNumber(input) || !usageNumber(output) || !usageNumber(cacheRead) || !usageNumber(cacheWrite) || !usageNumber(totalTokens)
+    || !usageNumber(cost.input) || !usageNumber(cost.output) || !usageNumber(cost.cacheRead) || !usageNumber(cost.cacheWrite) || !usageNumber(cost.total)) return;
+  return { input, output, cacheRead, cacheWrite, totalTokens,
+    ...(usageNumber(cacheWrite1h) && { cacheWrite1h }), ...(usageNumber(reasoning) && { reasoning }), ...(usageNumber(imageOutput) && { imageOutput }),
+    cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total,
+      ...(typeof cost.totalFromProvider === "boolean" && { totalFromProvider: cost.totalFromProvider }) } };
 }
 
 export function previewToolArgs(args: unknown): string | undefined {
@@ -48,7 +83,7 @@ export type ChildLaunch = {
 };
 
 /** Synchronous spawn: caller must already have published lease state 'spawning'. */
-export function launchChild(options: ChildLaunch, progress: () => void, telemetry: (frame: Frame) => void): ChildRpcClient {
+export function launchChild(options: ChildLaunch, progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void): ChildRpcClient {
   const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
   const child = spawn(process.execPath, [piScript, "--mode", "rpc", "--no-extensions", "-e", extension,
     ...extensionSources.flatMap(source => ["-e", source]), "--larva-persona", persona, "--larva-mode", "manual",
@@ -58,7 +93,7 @@ export function launchChild(options: ChildLaunch, progress: () => void, telemetr
       [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir, PI_CODING_AGENT_DIR: agentDir,
       LARVA_PI_SUBAGENT_DEPTH: String(depth), LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors) },
   });
-  return new ChildRpcClient(child, progress, telemetry);
+  return new ChildRpcClient(child, progress, telemetry, usage);
 }
 
 export class ChildRpcClient {
@@ -71,13 +106,18 @@ export class ChildRpcClient {
   #shutdown?: Promise<boolean>;
   #sequence = 0;
   #promptSent = false;
+  #usageOpen = false;
+  #stopError?: Error;
+  readonly #drain: Promise<void>;
+  #stdoutDrained = false;
+  get stdoutDrained() { return this.#stdoutDrained; }
   #settlement: "open" | "parked" | "closed" = "open";
   #ready = false;
   get pid() { return this.#child.pid; }
   get exited() { return this.#child.exitCode !== null || this.#child.signalCode !== null; }
   get settled() { return this.#terminal.promise; }
 
-  constructor(child: ChildProcessWithoutNullStreams, progress: () => void, telemetry: (frame: Frame) => void) {
+  constructor(child: ChildProcessWithoutNullStreams, progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void) {
     this.#child = child;
     this.settled.catch(() => {}); // May fail during startup, before a collector attaches.
     let stderr = Buffer.alloc(0), discarding = false;
@@ -95,15 +135,20 @@ export class ChildRpcClient {
     });
     child.on("error", () => this.#fail(new LarvaError("LARVA_CHILD_START_FAILED", "Could not launch the Pi child.")));
     // Startup can close stdin/stdout before the diagnostic on stderr arrives.
-    child.stdin.on("error", () => { if (this.#ready) this.#fail(protocol("Child RPC input closed.")); });
+    child.stdin.on("error", () => { if (this.#ready && !this.#stopError) this.#fail(protocol("Child RPC input closed.")); });
     child.once("exit", () => this.#exit.resolve());
-    const read = this.#read(progress, telemetry).catch(error => {
-      readError = isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
-      if (this.#ready) this.#fail(readError);
+    const fault = (error: unknown) => {
+      readError ??= isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
+      if (this.#ready && !this.#stopError) this.#fail(readError);
+    };
+    this.#drain = this.#read(progress, telemetry, usage, fault).catch(fault).finally(() => {
+      this.#stdoutDrained = true;
+      this.#usageOpen = false;
+      if (this.#ready || this.#stopError) this.#fail(this.#stopError ?? readError ?? protocol("Child RPC stream closed."));
     });
     child.once("close", (code: number | null) => {
       this.#exit.resolve();
-      void read.then(() => {
+      void this.#drain.then(() => {
         const startup = !this.#ready && code !== null && code !== 0
           ? diagnostic ?? (!discarding ? startupError(stderr) : undefined) : undefined;
         this.#fail(startup ?? readError ?? protocol("Child exited before RPC completed."));
@@ -124,10 +169,11 @@ export class ChildRpcClient {
     this.#terminal.resolve();
   }
 
-  async #read(progress: () => void, telemetry: (frame: Frame) => void) {
+  async #read(progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void, fault: (error: unknown) => void) {
     const buffer = Buffer.allocUnsafe(MAX_RECORD);
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    let used = 0;
+    let used = 0, discarding = false, faulted = false;
+    const reportFault = (error: unknown) => { faulted = true; fault(error); };
     let assistantEnd: { stopReason: unknown; errorMessage?: string } | undefined;
     const captureAssistantEnd = (message: Frame, previous?: typeof assistantEnd) => {
       const stopReason = message.stopReason ?? previous?.stopReason;
@@ -135,88 +181,97 @@ export class ChildRpcClient {
         : stopReason === previous?.stopReason ? previous?.errorMessage : undefined;
       assistantEnd = { stopReason, errorMessage };
     };
+    const consume = (line: Buffer) => {
+      const frame: unknown = JSON.parse(decoder.decode(line));
+      if (!isRecord(frame) || typeof frame.type !== "string") throw protocol("Invalid frame.");
+      // Independent of RPC ACK, UI status, and settlement/stop state.
+      if (this.#usageOpen) usage(frame);
+      if (this.#stopError || this.#error || faulted) return;
+      if (frame.type === "larva_rpc_frame_error") {
+        throw protocol(isRecord(frame.error) && typeof frame.error.message === "string" ? sanitizeRpcError(frame.error.message) : "Invalid frame.");
+      }
+      if (frame.type === "larva_assistant_text_chunk") {
+        const request = typeof frame.id === "string" && this.#requests.get(frame.id);
+        if (!request) return;
+        if (!request.chunks || typeof frame.text !== "string") throw protocol("Invalid assistant text chunk.");
+        request.chunks.push(frame.text);
+        return;
+      }
+      if (frame.type === "response") {
+        if (typeof frame.id !== "string") return;
+        const request = this.#requests.get(frame.id);
+        if (!request) return;
+        if (frame.command !== request.type || typeof frame.success !== "boolean") throw protocol("Invalid response.");
+        if (frame.success && frame.data != null && !isRecord(frame.data)) throw protocol("Invalid response data.");
+        this.#requests.delete(frame.id);
+        if (!frame.success) {
+          const raw = typeof frame.error === "string" ? frame.error : "";
+          const compacting = request.type === "prompt" && /while\s+compaction\s+is\s+in\s+progress/i.test(raw);
+          const detail = sanitizeRpcError(raw);
+          request.reject(compacting ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.")
+            : protocol(detail ? `Child rejected ${request.type}: ${detail}` : `Child rejected ${request.type}.`));
+        } else {
+          const data = isRecord(frame.data) ? frame.data : {};
+          if (request.type === "prompt" && data.disposition !== "handled") this.#promptSent = true;
+          if (data.disposition === "started" && request.accepted) {
+            this.#settlement = "open";
+            assistantEnd = undefined;
+          }
+          if (data.disposition === "started" || data.disposition === "queued") request.accepted?.(data.disposition);
+          if (request.chunks && data.chunked === true && request.chunks.length) request.resolve({ text: request.chunks.join("") });
+          else if (request.chunks && (data.chunked === true || request.chunks.length)) request.reject(protocol("Incomplete assistant text response."));
+          else request.resolve(data);
+        }
+        this.#releaseSettlement();
+        return;
+      }
+      if (!this.#promptSent || this.#settlement === "closed") return; // Session-switch events cannot settle a new prompt.
+      telemetry(frame);
+      if (frame.type === "agent_settled") {
+        if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
+        if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
+        else if (assistantEnd?.stopReason === "error") {
+          const detail = assistantEnd.errorMessage;
+          this.#fail(new LarvaError("LARVA_CHILD_RUNTIME_FAILED", detail ? `Child assistant turn failed: ${detail}` : "Child assistant turn failed."));
+        } else {
+          // A directive already on the wire may have started the next cycle.
+          // Its ACK, not the previous clean settlement, owns that decision.
+          this.#settlement = "parked";
+          this.#releaseSettlement();
+        }
+      } else if (frame.type === "agent_start") assistantEnd = undefined;
+      else if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") captureAssistantEnd(frame.message);
+      else if (frame.type === "agent_end") {
+        const message: unknown = Array.isArray(frame.messages) && frame.messages.findLast(m => isRecord(m) && m.role === "assistant");
+        if (isRecord(message)) captureAssistantEnd(message, assistantEnd);
+        progress();
+      } else if (["tool_execution_start", "tool_execution_update", "tool_execution_end", "larva_descendant_progress"].includes(frame.type)) progress();
+      else if (frame.type === "message_update" && isRecord(frame.assistantMessageEvent)) {
+        const e = frame.assistantMessageEvent;
+        if (e.type === "thinking_start" || e.type === "thinking_end" ||
+            (["text_delta", "thinking_delta", "toolcall_delta"].includes(String(e.type)) && typeof e.delta === "string" && e.delta.trim())) progress();
+      }
+    };
     for await (const chunk of this.#child.stdout as AsyncIterable<Buffer>) {
       for (let start = 0; start < chunk.length;) {
-        const lf = chunk.indexOf(10, start);
-        const end = lf === -1 ? chunk.length : lf;
-        if (end - start > MAX_RECORD - used) throw protocol("Oversized frame.");
-        used += chunk.copy(buffer, used, start, end);
+        const lf = chunk.indexOf(10, start), end = lf === -1 ? chunk.length : lf;
+        if (!discarding && end - start > MAX_RECORD - used) {
+          discarding = true;
+          reportFault(protocol("Oversized frame."));
+        }
+        if (!discarding) used += chunk.copy(buffer, used, start, end);
         if (lf === -1) break;
         start = lf + 1;
-        const frame: unknown = JSON.parse(decoder.decode(buffer.subarray(0, used)));
+        const line = buffer.subarray(0, used);
         used = 0;
-        if (!isRecord(frame) || typeof frame.type !== "string") throw protocol("Invalid frame.");
-        if (frame.type === "larva_rpc_frame_error") {
-          throw protocol(isRecord(frame.error) && typeof frame.error.message === "string" ? sanitizeRpcError(frame.error.message) : "Invalid frame.");
-        }
-        if (frame.type === "larva_assistant_text_chunk") {
-          const request = typeof frame.id === "string" && this.#requests.get(frame.id);
-          if (!request) continue;
-          if (!request.chunks || typeof frame.text !== "string") throw protocol("Invalid assistant text chunk.");
-          request.chunks.push(frame.text);
-          continue;
-        }
-        if (frame.type === "response") {
-          if (typeof frame.id !== "string") continue;
-          const request = this.#requests.get(frame.id);
-          if (!request) continue;
-          if (frame.command !== request.type || typeof frame.success !== "boolean") throw protocol("Invalid response.");
-          if (frame.success && frame.data != null && !isRecord(frame.data)) throw protocol("Invalid response data.");
-          this.#requests.delete(frame.id);
-          if (!frame.success) {
-            const raw = typeof frame.error === "string" ? frame.error : "";
-            const compacting = request.type === "prompt" && /while\s+compaction\s+is\s+in\s+progress/i.test(raw);
-            const detail = sanitizeRpcError(raw);
-            request.reject(compacting ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.")
-              : protocol(detail ? `Child rejected ${request.type}: ${detail}` : `Child rejected ${request.type}.`));
-          } else {
-            const data = isRecord(frame.data) ? frame.data : {};
-            if (request.type === "prompt" && data.disposition !== "handled") this.#promptSent = true;
-            if (data.disposition === "started" && request.accepted) {
-              this.#settlement = "open";
-              assistantEnd = undefined;
-            }
-            if (data.disposition === "started" || data.disposition === "queued") request.accepted?.(data.disposition);
-            if (request.chunks && data.chunked === true && request.chunks.length) request.resolve({ text: request.chunks.join("") });
-            else if (request.chunks && (data.chunked === true || request.chunks.length)) request.reject(protocol("Incomplete assistant text response."));
-            else request.resolve(data);
-          }
-          this.#releaseSettlement();
-          continue;
-        }
-        if (!this.#promptSent || this.#error || this.#settlement === "closed") continue; // Session-switch events cannot settle a new prompt.
-        telemetry(frame);
-        if (frame.type === "agent_settled") {
-          if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
-          if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
-          else if (assistantEnd?.stopReason === "error") {
-            const detail = assistantEnd.errorMessage;
-            this.#fail(new LarvaError("LARVA_CHILD_RUNTIME_FAILED", detail ? `Child assistant turn failed: ${detail}` : "Child assistant turn failed."));
-          } else {
-            // A directive already on the wire may have started the next cycle.
-            // Its ACK, not the previous clean settlement, owns that decision.
-            this.#settlement = "parked";
-            this.#releaseSettlement();
-          }
-        } else if (frame.type === "agent_start") assistantEnd = undefined;
-        else if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") captureAssistantEnd(frame.message);
-        else if (frame.type === "agent_end") {
-          const message: unknown = Array.isArray(frame.messages) && frame.messages.findLast(m => isRecord(m) && m.role === "assistant");
-          if (isRecord(message)) captureAssistantEnd(message, assistantEnd);
-          progress();
-        } else if (["tool_execution_start", "tool_execution_update", "tool_execution_end", "larva_descendant_progress"].includes(frame.type)) progress();
-        else if (frame.type === "message_update" && isRecord(frame.assistantMessageEvent)) {
-          const e = frame.assistantMessageEvent;
-          if (e.type === "thinking_start" || e.type === "thinking_end" ||
-              (["text_delta", "thinking_delta", "toolcall_delta"].includes(String(e.type)) && typeof e.delta === "string" && e.delta.trim())) progress();
-        }
+        if (discarding) { discarding = false; continue; }
+        try { consume(line); } catch (error) { reportFault(error); }
       }
     }
-    if (this.#ready) this.#fail(protocol("Child RPC stream closed."));
   }
 
   async #command(type: string, fields: Frame = {}, timeoutMs = 30_000, accepted?: (status: "queued" | "started") => void): Promise<Frame> {
-    if (this.#error) throw this.#error;
+    if (this.#error || this.#stopError) throw this.#error ?? this.#stopError;
     if (accepted && this.#settlement === "closed") throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     if (timeoutMs <= 0) throw protocol(`Child ${type} timed out.`);
     const id = String(++this.#sequence);
@@ -227,6 +282,7 @@ export class ChildRpcClient {
     const timer = setTimeout(() => response.reject(protocol(`Child ${type} timed out.`)), timeoutMs);
     try {
       this.#child.stdin.write(`${line}\n`);
+      if (type === "prompt") this.#usageOpen = true;
       return await response.promise;
     } finally { clearTimeout(timer); this.#requests.delete(id); this.#releaseSettlement(); }
   }
@@ -276,22 +332,27 @@ export class ChildRpcClient {
   }
 
   stop(abort: boolean): Promise<boolean> {
-    this.#fail(abort ? new LarvaError("LARVA_CHILD_CANCELLED", "Child is stopping.") : protocol("Child RPC is closing."));
-    return this.#shutdown ??= this.#stop(abort).catch(() => false);
+    const error = this.#stopError ??= abort ? new LarvaError("LARVA_CHILD_CANCELLED", "Child is stopping.") : protocol("Child RPC is closing.");
+    return this.#shutdown ??= this.#stop(abort).catch(() => false).then(drained => {
+      // Only the unconfirmed-teardown fallback can reach here before reading EOF.
+      if (!drained) this.#fail(error);
+      return drained;
+    });
   }
 
   async #stop(abort: boolean): Promise<boolean> {
     const child = this.#child;
     if (abort && child.stdin.writable) child.stdin.write('{"type":"abort"}\n');
     child.stdin.end();
-    const exited = async () => {
-      if (this.exited) return true;
+    const withinGrace = async (done: Promise<void>) => {
       let timer: NodeJS.Timeout | undefined;
-      try { return await Promise.race([this.#exit.promise.then(() => true), new Promise<boolean>(r => { timer = setTimeout(() => r(false), GRACE_MS); })]); }
+      try { return await Promise.race([done.then(() => true), new Promise<boolean>(r => { timer = setTimeout(() => r(false), GRACE_MS); })]); }
       finally { clearTimeout(timer); }
     };
-    if (await exited()) return true;
-    child.kill("SIGKILL");
-    return exited();
+    if (!this.exited && !await withinGrace(this.#exit.promise)) {
+      child.kill("SIGKILL");
+      if (!await withinGrace(this.#exit.promise)) return false;
+    }
+    return this.#stdoutDrained || withinGrace(this.#drain);
   }
 }

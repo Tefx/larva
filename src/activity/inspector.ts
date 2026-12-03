@@ -6,6 +6,7 @@ import { LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { getLarvaHomePaths, isCanonicalSessionPathSyntax } from "../core/paths.ts";
 import { isRecord } from "../core/predicates.ts";
 import type { ActivityCallDetail, ActivityCallItem, ActivityLocation, ActivityReadQuery, ActivityResponse } from "../core/types.ts";
+import { personaCommit } from "../runtime/session-context.ts";
 import { canonicalPath, isErrno, requireStateDirectory } from "../store/bounded-read.ts";
 import { MAX_SESSION_NAME_BYTES } from "../store/session-index.ts";
 
@@ -118,6 +119,8 @@ type Call = Provenance & Action & { location: ActivityLocation & { content_index
 type Result = Provenance & { preview: Omit<ActivityCallItem, "call_id" | "action"> };
 type Matches = { only?: Call | null; byEntry: Map<string, Call | null>; unresolved: Result[]; lastInRange: number };
 type Diagnostics = NonNullable<ActivityResponse["diagnostics"]>;
+type ListingMetadata = { tool_name: string; call_timestamp?: string; duration_ms?: number };
+type ActivityDisplay = { session_persona_id?: string; items?: ListingMetadata[] };
 
 function record(bytes: Buffer): { value: unknown } | { kind: string; message: string } {
   let text: string;
@@ -184,7 +187,7 @@ function callMatches(call: Call, q: Query): boolean {
 }
 
 // Keep projections and at most one saved payload, all from the same sequential scan.
-async function readSnapshot(file: FileHandle, size: number, q: Query, prior?: Source) {
+async function readSnapshot(file: FileHandle, size: number, q: Query, prior?: Source, display?: ActivityDisplay, displayEnd = size) {
   const base = q.page?.base ?? 0;
   const byId = new Map<string, { count: number; calls: Call[]; byName: Map<string, Matches> }>();
   const diagnostics: Diagnostics = [];
@@ -198,8 +201,13 @@ async function readSnapshot(file: FileHandle, size: number, q: Query, prior?: So
     || (time !== undefined && (q.since === undefined || time >= q.since) && (q.until === undefined || time <= q.until));
   let sessionId: string | undefined, selectedCall: Call | undefined, argsValue: unknown;
   let selectedResult: { result: Result; message?: Record<string, unknown> } | undefined;
-  const accept = (parts: Buffer[], location: ActivityLocation) => {
-    const bytes = parts.length === 1 ? parts[0] : parts.length > 1 ? Buffer.concat(parts, location.line_byte_length) : undefined;
+  const capturePersona = (row: unknown) => {
+    if (display && isRecord(row) && row.type === "custom") {
+      const commit = personaCommit(row);
+      if (commit) display.session_persona_id = typeof commit.persona_id === "string" ? commit.persona_id : undefined;
+    }
+  };
+  const accept = (bytes: Buffer | undefined, location: ActivityLocation) => {
     const parsed = bytes ? record(bytes) : { kind: "oversized_record", message: "Record exceeds the inspection byte limit." };
     if (!("value" in parsed)) {
       if (location.line_number === 1) invalidSession("Invalid Pi session header.");
@@ -214,7 +222,10 @@ async function readSnapshot(file: FileHandle, size: number, q: Query, prior?: So
       return;
     }
     if (!isRecord(row)) { diagnose("malformed_record", "Record must be an object.", location); return; }
-    if (row.type !== "message") return;
+    if (row.type !== "message") {
+      capturePersona(row);
+      return;
+    }
     const m = row.message;
     if (!isRecord(m)) { diagnose("malformed_record", "Missing message payload.", location); return; }
     if (m.role !== "assistant" && m.role !== "toolResult") return;
@@ -276,40 +287,61 @@ async function readSnapshot(file: FileHandle, size: number, q: Query, prior?: So
       }
     } else diagnose("malformed_record", "Tool result requires an ID, name, content and an optional boolean error marker.", location);
   };
-  let pos = 0, end = 0, line = 0, pending = 0, sawPrior = !prior, sawBase = base === 0;
-  let parts: Buffer[] = [];
-  q.signal?.throwIfAborted();
-  while (pos < size) {
-    const buffer = Buffer.allocUnsafe(Math.min(READ_BYTES, size - pos));
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, pos);
+  let end = 0, line = 0, sawPrior = !prior, sawBase = base === 0;
+  const scan = async (start: number, limit: number, displayOnly: boolean) => {
+    let pending = 0;
+    let parts: Buffer[] = [];
     q.signal?.throwIfAborted();
-    if (bytesRead === 0) stale();
-    const chunk = buffer.subarray(0, bytesRead);
-    for (let from = 0; from < bytesRead;) {
-      const nl = chunk.indexOf(10, from);
-      const next = nl === -1 ? bytesRead : nl + 1;
-      const piece = chunk.subarray(from, next);
-      pending += piece.length;
-      if (pending <= (line === 0 ? HEADER_BYTES + 1 : RECORD_BYTES)) parts.push(piece);
-      else parts = [];
-      if (nl !== -1) {
-        const location = { byte_offset: end, line_number: ++line, line_byte_length: pending };
-        end = pos + next;
-        if (end === base) sawBase = true;
-        if (end === prior?.end) sawPrior = true;
-        accept(parts, location);
-        pending = 0;
-        parts = [];
+    for (let pos = start; pos < limit;) {
+      const buffer = Buffer.allocUnsafe(Math.min(READ_BYTES, limit - pos));
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, pos).catch(error => {
+        if (!displayOnly) throw error;
+        return { bytesRead: 0 };
+      });
+      q.signal?.throwIfAborted();
+      if (bytesRead === 0) {
+        if (displayOnly) break;
+        stale();
       }
-      from = next;
+      const chunk = buffer.subarray(0, bytesRead);
+      for (let from = 0; from < bytesRead;) {
+        const nl = chunk.indexOf(10, from);
+        const next = nl === -1 ? bytesRead : nl + 1;
+        const piece = chunk.subarray(from, next);
+        pending += piece.length;
+        if (pending <= (line === 0 ? HEADER_BYTES + 1 : RECORD_BYTES)) parts.push(piece);
+        else parts = [];
+        if (nl !== -1) {
+          const bytes = parts.length === 1 ? parts[0] : parts.length > 1 ? Buffer.concat(parts, pending) : undefined;
+          if (displayOnly) {
+            if (bytes) {
+              const parsed = record(bytes);
+              if ("value" in parsed) capturePersona(parsed.value);
+            }
+          } else {
+            const location = { byte_offset: end, line_number: ++line, line_byte_length: pending };
+            end = pos + next;
+            if (end === base) sawBase = true;
+            if (end === prior?.end) sawPrior = true;
+            accept(bytes, location);
+          }
+          pending = 0;
+          parts = [];
+        }
+        from = next;
+      }
+      pos += bytesRead;
     }
-    pos += bytesRead;
-  }
+    return pending;
+  };
+  const pending = await scan(0, size, false);
   if (!sawPrior) stale();
   if (!sawBase) badInput("Cursor base is not a recorded line boundary.");
   if (!sessionId) invalidSession("No complete Pi session header.");
   if (pending) diagnose("unterminated_tail", "Pending tail has no terminating newline.",
     { byte_offset: end, line_number: line + 1, line_byte_length: pending });
+  // Frozen pages keep the original evidence boundary; only the display follows later commits.
+  if (display && size < displayEnd) await scan(size, displayEnd, true);
   return { sessionId, end, byId, argsValue, selectedResult, diagnosticCount, diagnostics };
 }
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -321,8 +353,20 @@ function diagnosticsFor(snapshot: Snapshot) {
 }
 
 function missingResult(snapshot: Snapshot) { return snapshot.diagnosticCount ? "incomplete" : "not_observed"; }
-export function piActivityResult(details: ActivityResponse) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details, isError: "error" in details };
+export function piActivityResult(response: ActivityResponse, display?: ActivityDisplay) {
+  const session = display?.session_persona_id;
+  const items = display?.items;
+  const details = {
+    ...response, ...(session !== undefined && { session_persona_id: session }),
+    ...("items" in response && items && { items: response.items.map((item, index) => ({ ...item, ...items[index] })) }),
+  };
+  return { content: [{ type: "text" as const, text: JSON.stringify(response) }], details, isError: "error" in response };
+}
+
+export async function inspectPiSubagentActivity(larvaHome: string, input: unknown) {
+  const display: ActivityDisplay = {};
+  const response = await inspectActivity(larvaHome, input, display);
+  return piActivityResult(response, "error" in response && response.status === "failed" ? undefined : display);
 }
 
 export function mcpActivityResult(response: ActivityResponse) {
@@ -402,7 +446,7 @@ function detail(snapshot: Snapshot, source: Source, q: Query): ActivityResponse 
   return response;
 }
 
-function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse {
+function listing(snapshot: Snapshot, source: Source, q: Query, display?: ActivityDisplay): ActivityResponse {
   const base = q.page?.base ?? 0, after = q.page?.after;
   let eligible = 0, sawAfter = !after;
   const selected: { position: Position; call: Call; count: number }[] = [];
@@ -421,6 +465,7 @@ function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse
   }
   if (!sawAfter) badInput("Cursor position does not identify a matching recorded call.");
   const more = q.page !== undefined && eligible > selected.length;
+  if (display) display.items = [];
   const items = selected.map(({ call, count }): ActivityCallItem => {
     const item: ActivityCallItem = { call_id: call.id, action: call.action, action_truncated: call.action_truncated,
       disambiguation_index: count > 1 ? call.index : undefined };
@@ -431,6 +476,14 @@ function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse
       item.result_selection = "Use exact call lookup with result_index.";
     } else if (resultCandidates === 0) item.result_state = missingResult(snapshot);
     else Object.assign(item, call.results[0].preview);
+    if (display?.items) {
+      const callTime = call.messageTime;
+      const resultTime = resultCandidates === 1 ? call.results[0]?.messageTime : undefined;
+      const elapsed = callTime !== undefined && resultTime !== undefined ? resultTime - callTime : NaN;
+      display.items.push({ tool_name: call.name,
+        ...(call.timestamp !== undefined && { call_timestamp: call.timestamp }),
+        ...(Number.isFinite(elapsed) && elapsed >= 0 && { duration_ms: elapsed }) });
+    }
     return item;
   });
   return { status: "success", items, has_more: more, cursor: encode({ ...source, filter: q.filter,
@@ -438,7 +491,11 @@ function listing(snapshot: Snapshot, source: Source, q: Query): ActivityResponse
 }
 
 /** Read-only recorded evidence. The internal signal rejects with its abort reason. */
-export async function inspectSubagentActivity(larvaHome: string, input: unknown): Promise<ActivityResponse> {
+export function inspectSubagentActivity(larvaHome: string, input: unknown): Promise<ActivityResponse> {
+  return inspectActivity(larvaHome, input);
+}
+
+async function inspectActivity(larvaHome: string, input: unknown, display?: ActivityDisplay): Promise<ActivityResponse> {
   let signal: AbortSignal | undefined;
   try {
     const q = parse(input);
@@ -463,12 +520,13 @@ export async function inspectSubagentActivity(larvaHome: string, input: unknown)
       const identity = hash(JSON.stringify([target, String(initial.dev), String(initial.ino)]));
       const prior = q.version ?? q.page;
       if (prior && (prior.file !== identity || BigInt(prior.end) > initial.size)) stale();
-      const size = q.version?.end ?? (q.page?.after ? q.page.end : Number(initial.size));
+      const displayEnd = Number(initial.size);
+      const size = q.version?.end ?? (q.page?.after ? q.page.end : displayEnd);
       if (!uint(size)) invalidSession("Session size exceeds the supported byte offset range.");
-      const snapshot = await readSnapshot(file, size, q, prior);
+      const snapshot = await readSnapshot(file, size, q, prior, display, uint(displayEnd) ? displayEnd : size);
       const source = { file: identity, end: snapshot.end };
       signal?.throwIfAborted();
-      response = q.callId !== undefined ? detail(snapshot, source, q) : listing(snapshot, source, q);
+      response = q.callId !== undefined ? detail(snapshot, source, q) : listing(snapshot, source, q, display);
     } finally { await file.close(); }
     signal?.throwIfAborted();
     return response;

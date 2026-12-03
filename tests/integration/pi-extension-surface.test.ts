@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { createServer as createRpcServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,14 +11,18 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { compile } from "@earendil-works/pi-schema";
 import { getCurrentSystemPrompt, type SystemMessage } from "@earendil-works/pi-ai";
-import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { Theme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { CustomMessageComponent, initTheme, Theme, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import larvaExtension, { formatSubagentMessage } from "../../src/pi-extension.ts";
+import { LarvaError } from "../../src/core/errors.ts";
 import { SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
-import { registerPiCommands } from "../../src/surfaces/pi-commands.ts";
+import { registerPiCommands, reportPiOutcome } from "../../src/surfaces/pi-commands.ts";
 import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
-import { selectOption } from "../../src/ui/pi-selector-tui.ts";
-import { modalFrame, truncatePlain } from "../../src/ui/pi-tui-chrome.ts";
+import { confirmSwitch } from "../../src/runtime/persona-lease.ts";
+import { registerSubagentMessageRenderers } from "../../src/ui/pi-message-views.ts";
+import { confirmPersonaSwitch, selectOption } from "../../src/ui/pi-selector-tui.ts";
+import { expandNotice, modalFrame, paintBoxLine, paintSurface, shortTaskId, subagentIdentities, subagentIdentity, terminalLines, truncatePlain } from "../../src/ui/pi-tui-chrome.ts";
+import { PersonaStore } from "../../src/store/persona-store.ts";
 import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentCancelToolInput, SubagentWaitOutput, SubagentWaitToolInput } from "../../src/core/types.ts";
 
@@ -90,6 +94,8 @@ function tuiHost(workspace: string) {
   let rejectBaseline = false;
   let idle = true;
   let dialog: any;
+  let blocked: unknown;
+  let autoPaint = true;
   let mouseMode: "fullscreen" | "regular" = "fullscreen";
   const writes: string[] = [];
   let height = 15;
@@ -118,8 +124,9 @@ function tuiHost(workspace: string) {
       },
       custom: (factory: Function, options: any) => new Promise(resolve => {
         assert.equal(options.overlay, true);
+        blocked = options.blocked;
         assert.deepEqual(options.overlayOptions, { anchor: "center", width: "90%", maxHeight: "90%", margin: 1 });
-        dialog = factory({ mode: mouseMode, terminal, requestRender: () => events.emit("paint", render()) },
+        dialog = factory({ mode: mouseMode, terminal, requestRender: () => { if (autoPaint) events.emit("paint", render()); } },
           tuiTheme, {}, (value: unknown) => resolve(value));
         let focused = false;
         options.onHandle?.({ focus: () => { focused = true; if ("focused" in dialog) dialog.focused = true; } });
@@ -151,7 +158,9 @@ function tuiHost(workspace: string) {
     return output.at(-1);
   };
   return { pi, ctx, commands, shortcuts, tools, renderers, events, emit, entries, notifications, statuses, writes, render,
-    setHeight: (value: number) => { height = value; }, dialog: () => dialog, autocomplete: () => autocomplete, autocompleteInstalls: () => autocompleteInstalls,
+    setHeight: (value: number) => { height = value; }, setAutoPaint: (value: boolean) => { autoPaint = value; },
+    dialog: () => dialog, blocked: () => blocked,
+    autocomplete: () => autocomplete, autocompleteInstalls: () => autocompleteInstalls,
     setIdle: (next: boolean) => { idle = next; }, setMouseMode: (mode: typeof mouseMode) => { mouseMode = mode; },
     aborts: () => aborts, refuseBaselineWrites: () => { rejectBaseline = true; } };
 }
@@ -217,9 +226,14 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.equal((await aborted).details.error.details.denial, "cancelled");
     assert.equal(f.statuses.get("larva"), "🎭 alice");
     const { result: borrowed } = await openConfirmation();
+    assert.match(plain(f.render().join("\n")), /› Borrow once/);
     f.dialog().handleInput("\r");
     const switchResult = await borrowed;
     assert.equal(switchResult.terminate, true);
+    assert.equal(switchResult.details.from_persona_id, "alice");
+    assert.match(nativeTool(f, "larva_persona_switch", input, switchResult).collapsed, /Borrowed: alice -> bob \[continuing\]/);
+    const { from_persona_id, ...wire } = switchResult.details;
+    assert.equal(switchResult.content[0].text, JSON.stringify(wire));
     assert.equal(f.statuses.get("larva"), "🎭 bob ↩ alice");
     assert.deepEqual(await f.emit("turn_end", { outcome: "completed", toolResults: [{ toolName: "larva_persona_switch", details: switchResult.details }] }), { continue: true });
     const continued = await f.emit("context_with_system", { messages: [{ role: "system", content: "base", timestamp: 0 }] }) as { messages: SystemMessage[] };
@@ -233,6 +247,10 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.equal(f.statuses.get("larva"), "🎭 bob ↩ alice");
     await f.emit("agent_settled");
     assert.equal(f.statuses.get("larva"), "🎭 alice");
+    const same = { ...input, persona_id: "alice" };
+    const noOp = nativeTool(f, "larva_persona_switch", same, await execute("larva_persona_switch", same));
+    assert.match(noOp.expanded, /Already active: alice/);
+    assert.doesNotMatch(noOp.expanded, /\[continuing\]/);
     await f.commands.get("larva-mode").handler("manual", f.ctx);
     assert.ok(!f.pi.getActiveTools().includes("larva_persona_switch"));
     assert.equal((await execute("larva_persona_switch", input)).details.error.code, "LARVA_TOOL_DENIED");
@@ -294,6 +312,12 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.equal(f.statuses.get("larva"), "🎭 alice");
     assert.equal(f.ctx.model?.id, "chosen");
     assert.equal(f.pi.getThinkingLevel(), "high");
+    await f.commands.get("larva-mode").handler("free", f.ctx);
+    const persistent = { persona_id: "bob", reason: "First\n界👩🏽‍💻 second\nFinal rationale" };
+    const view = nativeTool(f, "larva_persona_switch", persistent, await execute("larva_persona_switch", persistent));
+    assert.match(view.collapsed, /Switched: alice -> bob/);
+    assert.doesNotMatch(view.collapsed, /Final rationale|\[continuing\]/);
+    assert.match(view.expanded, /Final rationale[\s\S]*Switched: alice -> bob/);
   } finally {
     await f.emit("session_shutdown", { reason: "quit" });
   }
@@ -310,10 +334,16 @@ test("Pi activity inspection honors a pre-aborted tool signal", async t => {
   try {
     await f.emit("session_start", { reason: "startup" });
     await f.commands.get("larva-persona").handler("alice", f.ctx);
+    const commits = f.entries.filter(entry => entry.customType === "larva-active-persona-commit");
+    assert.ok(commits.length > 0);
+    const header = await readFile(task_id, "utf8");
+    await writeFile(task_id, header + commits.map(entry => JSON.stringify(entry) + "\n").join(""));
     const tool = f.tools.get("larva_subagent_activity");
     const input = tool.prepareArguments({ task_id });
     const result = await tool.execute("inspect", input, new AbortController().signal, undefined, f.ctx);
+    assert.equal(result.details.session_persona_id, "alice");
     assert.deepEqual(result.details.items, [], JSON.stringify(result.details));
+    assert.equal(Object.hasOwn(JSON.parse(result.content[0].text), "session_persona_id"), false);
 
     const aborted = await tool.execute("abort", input, AbortSignal.abort(), undefined, f.ctx);
     assert.equal(aborted.isError, true, "a pre-aborted inspection must not return recorded activity");
@@ -404,7 +434,7 @@ test("autocomplete remains single-wrapped across session starts and supports per
     assert.match(plain(f.render().join("\n")), /Detail[\s\S]*Mode:\s+confirm/);
     f.dialog().handleInput("\x1b");
     await modePending;
-    assert.match(f.notifications.at(-1)!, /dismissed/);
+    assert.ok(!f.notifications.some(note => /larva-mode: dismissed/.test(note)));
     assert.deepEqual((await f.autocomplete().getSuggestions(["/larva-mode co"], 0, 14, { force: true, signal: AbortSignal.timeout(1000) })).items,
       [{ value: "confirm", label: "confirm" }]);
     await writeFile(join(home, "model-map.team.json"), "{}");
@@ -517,8 +547,9 @@ test("Pi callback cards and root tool views render structured display data", t =
     customType: type, content: modelOnly, details: { status, persona_id: "bob", result_text: output, task_id: "/tmp/task.jsonl" },
   }, { expanded, outputPad: 2 }, tuiTheme).render(80) as string[];
   const collapsed = render("success", false);
-  assert.equal(collapsed.length, 11, "padding and header + eight presentation rows");
-  assert.match(collapsed.join("\n"), /\[truncated\]/);
+  assert.equal(collapsed.length, 12, "padding, header, eight presentation rows and a separate notice");
+  assert.match(plain(collapsed.join("\n")), /Larva subagent success · bob #task[\s\S]*ctrl\+o to expand/);
+  assert.doesNotMatch(plain(collapsed.join("\n")), /\[truncated\]|Session:/);
   assert.match(collapsed.join("\n"), /\x1b\[96m[^\n]*Report/);
   assert.match(collapsed.join("\n"), /\x1b\[93minline/);
   for (const [status, bg] of [["success", 22], ["failed", 52], ["cancelled", 58], ["running", 58]] as const) {
@@ -538,30 +569,14 @@ test("Pi callback cards and root tool views render structured display data", t =
   }
   const structured = render("success", true, '{"answer":42}').map(plain).join("\n");
   assert.match(structured, /^ +\{"answer":42\} +$/m);
-  const cases = {
-    larva_personas: [[{ id: "bob" }], /1 matching persona\b/, /"id": "bob"/],
-    larva_persona_switch: [{ ok: true, persona_id: "bob", persistent: false }, /Borrowed: bob/, /"persistent": false/],
-    larva_subagent: [{ status: "accepted", task_id: "/tmp/task.jsonl", run_epoch: "id" }, /Accepted.*callback/, /"run_epoch": "id"/],
-    larva_subagent_send: [{ status: "queued", delivery: "follow_up", task_id: "/tmp/task.jsonl" }, /Follow-up queued/, /"delivery": "follow_up"/],
-    larva_subagent_wait: [{ ready: false, timed_out: true }, /Wait timed out/, /"timed_out": true/],
-    larva_subagent_status: [{ runs: [], startup_failures: [] }, /0 sessions/, /"startup_failures": \[\]/],
-    larva_subagent_activity: [{ status: "success", items: [] }, /0 recorded calls/, /"items": \[\]/],
-    larva_subagent_cancel: [{ results: [{ outcome: "cleanup_unconfirmed" }] }, /cleanup unconfirmed/, /"outcome": "cleanup_unconfirmed"/],
-  } as const;
-  assert.deepEqual([...f.tools.keys()], Object.keys(cases));
-  for (const [name, [details, summary, payload]] of Object.entries(cases)) {
-    const tool = f.tools.get(name);
-    const render = (expanded: boolean) => tool.renderResult({ details, content: [{ type: "text", text: modelOnly }] },
-      { expanded }, tuiTheme).render(80).join("\n") as string;
-    assert.match(plain(render(false)), summary);
-    assert.doesNotMatch(plain(render(false)), payload);
-    const summaryColor = name === "larva_subagent" || name === "larva_subagent_wait" ? "warning" : "accent";
-    assert.ok(render(true).startsWith(`\x1b[${fgColors[summaryColor]}m`), `${name} summary uses ${summaryColor}`);
-    assert.match(plain(render(true)), payload);
-    assert.ok(!plain(render(true)).includes(modelOnly));
-  }
-  const resume = f.tools.get("larva_subagent").renderCall({ persona_id: "bob", task_id: "/tmp/task.jsonl", task: "review\nagain" }, tuiTheme);
-  assert.match(plain(resume.render(80).join("\n")), /larva_subagent -> bob \[resume\] review again *\ntask_id: \/tmp\/task\.jsonl/);
+  const type = "larva-subagent-result";
+  const details = { status: "success", persona_id: "bob", task_id: "/tmp/notes…….jsonl", output_state: "artifactized",
+    result_preview: Array.from({ length: 10 }, (_, i) => `Line ${i + 1}`).join("\n\n"), full_output_artifact: { path: "/tmp/output.txt", bytes: 40000 } };
+  const card = nativeCard(f, { customType: type, display: true, content: modelOnly, details });
+  for (const frame of [card.collapsed, card.expanded]) assert.match(frame, /Larva subagent success · bob #notes…… *$/m);
+  assert.match(card.collapsed, /Preview — full output saved to artifact/);
+  assert.doesNotMatch(card.collapsed, /Artifact:|Session:/);
+  assert.match(card.expanded, /Line 10[\s\S]*Artifact: \/tmp\/output.txt[\s\S]*Session: \/tmp\/notes……\.jsonl/);
 });
 
 const boxTheme = new Theme({ ...fgColors, text: 15, thinkingXhigh: 13 } as ConstructorParameters<typeof Theme>[0],
@@ -584,81 +599,309 @@ const toolRun: RunSnapshot = { task_id: toolTask, run_epoch: "bound", cwd: "/tmp
   status: "running", phase: "waiting_for_child", output_state: "pending", started_at: "2026-02-01T12:00:00Z",
   updated_at: "2026-02-01T12:00:05Z", tool_call_count: 2, active_tool: { tool_call_id: "first", name: "bash", status: "running" } };
 
-test("Pi tool cards fit the live Box width without resetting its background", () => {
-  const f = tuiHost("/tmp");
-  larvaExtension(f.pi);
-  const task_ids = [toolTask, "/tmp/other.jsonl", "/tmp/third.jsonl"];
-  const reason = "決定👩🏽‍💻".repeat(30) + "\x1b[0m\x1b[2J";
-  const calls = [
-    ["larva_subagent", { persona_id: "bob", task_id: toolTask, task: reason }, /bob \[resume\] 決定/],
-    ["larva_subagent_wait", { task_ids, timeout_ms: 60_000 }, /wait \[all · 60s\] · 3 tasks: …worke…ijklmnop, …other, \+1/],
-    ["larva_subagent_wait", { task_ids: [toolTask], return_when: "any", timeout_ms: 0 }, /\[any · 0ms snapshot\] · 1 task \(…worke…ijklmnop\)/],
-    ["larva_subagent_wait", { task_ids, return_when: "first_error", timeout_ms: 300_000 }, /\[first_error · 5m\]/],
-    ["larva_subagent_status", { task_id: toolTask }, /status · …worke…ijklmnop/],
-    ["larva_subagent_status", { scope: "disk", limit: 3 }, /status · disk · limit 3/],
-    ["larva_subagent_activity", { task_id: toolTask, tool_name: "read" }, /activity · …worke…ijklmnop · read/],
-    ["larva_subagent_activity", { task_id: toolTask, tool_call_id: "call-1", segment_part: "args", offset: 50 }, /call-1 \(args\) · offset 50/],
-    ["larva_subagent_cancel", { task_ids, reason }, /cancel · 3 tasks: …worke…ijklmnop, …other, \+1 決定/],
-    ["larva_personas", { query: "review" }, /personas · "review"/],
-    ["larva_persona_switch", { persona_id: "bob", continue_task: true, reason }, /Switch persona: bob \[continue\] 決定/],
-  ] as const;
-  for (const [name, args, expected] of calls) {
-    const component = f.tools.get(name).renderCall(args, boxTheme);
-    assert.match(plain(boxed(component, 92).join("\n")), expected);
-    assert.match(plain(boxed(component, 12)[0]), /…/);
-  }
-  const resume = f.tools.get("larva_subagent").renderCall({ persona_id: "bob", task_id: toolTask }, boxTheme);
-  assert.match(plain(boxed(resume, 27)[1]), /task_id: …worke…ijklmnop/);
-  assert.match(plain(boxed(resume, 92)[1]), /task_id: \/tmp\/parent\/worker-abcdefghijklmnop\.jsonl/);
-  assert.equal(truncatePlain("\x1b[31m界👩🏽‍💻e\u0301A\x1b[m", 5), "界👩🏽‍💻…");
-  assert.equal(truncatePlain("界界", 1, ""), "");
+function nativeTool(host: ReturnType<typeof tuiHost>, name: string, args: object,
+  result: Parameters<ToolExecutionComponent["updateResult"]>[0], partial = false) {
+  initTheme("dark");
+  let invalidations = 0;
+  const tool = new ToolExecutionComponent(name, "render-test", args, {}, host.tools.get(name),
+    { requestRender: () => { invalidations++; } } as ConstructorParameters<typeof ToolExecutionComponent>[5], host.ctx.cwd);
+  tool.updateResult(result, partial);
+  const frame = (width: number) => {
+    const lines = tool.render(width);
+    assert.ok(lines.length > 3, name);
+    for (const line of lines.slice(1)) {
+      assert.equal(visibleWidth(line), width, name);
+      assert.doesNotMatch(line, /\x1b\[0?m|\x1b\[2J/, name);
+      assert.ok(line.isWellFormed(), name);
+    }
+    assert.equal(invalidations, 0, `${name} must not invalidate when replaying a result or rendering a new width`);
+    return lines.slice(1).map(line => plain(line).slice(1, -1)).join("\n");
+  };
+  const collapsed = frame(92), collapsedNarrow = frame(12);
+  frame(3);
+  tool.setExpanded(true);
+  const expanded = frame(92), expandedNarrow = frame(12);
+  frame(3);
+  return { collapsed, expanded, collapsedNarrow, expandedNarrow };
+}
 
-  const success: RunSnapshot = { ...toolRun, status: "success", phase: "success" };
-  const results = [
-    ["larva_subagent", { status: "accepted", task_id: toolTask }, /Accepted \(…worke…ijklmnop\) — result will arrive by callback/],
-    ["larva_subagent_status", { runs: [toolRun], startup_failures: [] }, /bob \(…worke…ijklmnop\) · running \(bash\)\/waiting_for_child · 2 calls/],
-    ["larva_subagent_status", { runs: [], disk_sessions: [{}], startup_failures: [] }, /1 session *$/],
-    ["larva_subagent_status", { runs: [{}, {}], startup_failures: [{}] }, /2 sessions · 1 startup failure/],
-    ["larva_subagent_activity", { status: "ambiguous", total_candidates_count: 7, candidates: [{}] }, /7 matching calls — select candidate/],
-    ["larva_subagent_activity", { items: [{}, {}], has_more: true }, /2 recorded calls · more available/],
-    ["larva_subagent_activity", { call: { tool_name: "read", segment: { part: "result" }, is_error: true, result_state: "not_observed" } }, /read · result · error · not observed/],
-  ] as const;
-  for (const [name, details, expected] of results) {
-    const component = f.tools.get(name).renderResult({ details }, { expanded: false }, boxTheme);
-    assert.match(plain(boxed(component, 92)[0]), expected);
-    boxed(component, 12);
+type NativeMessage = ConstructorParameters<typeof CustomMessageComponent>[0];
+function nativeCard(host: ReturnType<typeof tuiHost>, message: Pick<NativeMessage, "customType" | "content" | "display" | "details">) {
+  initTheme("dark");
+  const render = host.renderers.get(message.customType) as ConstructorParameters<typeof CustomMessageComponent>[1];
+  assert.ok(render);
+  const card = new CustomMessageComponent({ ...message, role: "custom", timestamp: 0 }, render);
+  const frame = (width: number) => card.render(width).map(line => {
+    assert.ok(visibleWidth(line) <= width && line.isWellFormed());
+    return plain(line);
+  }).join("\n");
+  const collapsed = frame(92), collapsedNarrow = frame(12);
+  frame(3);
+  card.setExpanded(true);
+  const expanded = frame(92), expandedNarrow = frame(12);
+  frame(3);
+  return { collapsed, expanded, collapsedNarrow, expandedNarrow };
+}
+
+test("Native Pi renders recorded activity variants, persona listings and child uplinks on cold replay", async t => {
+  const { home, workspace } = await fixture(t);
+  const f = tuiHost(workspace);
+  const priorKeys = getKeybindings(), keys = new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+o" } });
+  setKeybindings(keys);
+  t.after(() => setKeybindings(priorKeys));
+  const supervisor = new SubagentSupervisor({ home });
+  const personas = new PersonaStore(home);
+  registerPiTools(f.pi, { authorize: async name => {
+    if (name === "write") throw new LarvaError("LARVA_TOOL_DENIED", "Policy rejected the write");
+  }, current: () => ({ supervisor, personas } as ReturnType<Parameters<typeof registerPiTools>[1]["current"]>) }, true);
+  const run = async (name: string, args: object) => {
+    const handler = f.tools.get(name);
+    const result = await handler.execute("record", handler.prepareArguments(args), undefined, undefined, f.ctx);
+    return { ...nativeTool(f, name, args, result), result };
+  };
+  const prose = { mode: "report", message: "界👩🏽‍💻 first\nsecond\nlast" };
+  for (const chord of ["ctrl+o", "ctrl+g", ""] as const) {
+    keys.setUserBindings({ "app.tools.expand": chord || [] });
+    const view = await run("larva_parent", prose);
+    assert.match(view.collapsed, /parent \[report\][\s\S]*界👩🏽‍💻 first[\s\S]*second[\s\S]*Report sent to parent/);
+    assert.doesNotMatch(view.collapsed, /last/);
+    assert.ok(view.collapsed.includes(chord ? `${chord} to expand` : "… (details)"));
+    if (!chord) assert.doesNotMatch(view.collapsed, /to expand/);
+    assert.match(view.expanded, /last[\s\S]*Report sent to parent/);
+    assert.doesNotMatch(view.expanded, /details\)/);
   }
-  const wait = f.tools.get("larva_subagent_wait");
-  const pendingRuns = [success, toolRun, { ...toolRun, status: "failed" }, { ...toolRun, phase: "stall_suspected" }, toolRun, toolRun];
-  for (const [partial, ready, timed_out, runs, label, color] of [
-    [true, false, false, pendingRuns, "Waiting… (2/6 ready)", "warning"],
-    [false, false, true, [toolRun, success], "Wait timed out (1/2 ready)", "warning"],
-    [false, true, false, [success], "Wait ready (1/1)", "accent"],
-    [false, false, false, [toolRun], "Wait not ready (0/1)", "accent"],
+  assert.doesNotMatch((await run("larva_parent", { ...prose, message: "short" })).collapsed, /details\)/);
+  const listing = await run("larva_personas", {});
+  assert.match(listing.collapsed, /2 matching personas[\s\S]*alice, bob/);
+  assert.match(listing.expanded, /bob · surface\/bob \(off\) · spawn: true[\s\S]*Persona bob/);
+  assert.doesNotMatch(listing.expanded, /spec_digest/);
+  const block = await f.emit("tool_call", { toolName: "write" }) as { reason: string };
+  const rejected = nativeTool(f, "larva_subagent_send", { task_id: toolTask }, { details: {}, isError: true, content: [{ type: "text", text: block.reason }] });
+  assert.match(rejected.collapsed, /Policy rejected the write/);
+  assert.doesNotMatch(rejected.expanded, /"error"|"ok"/);
+
+  const task_id = join(home, "state", "sessions", "notes…….jsonl");
+  await mkdir(dirname(task_id), { recursive: true });
+  const timestamp = "2026-02-01T12:00:00.000Z";
+  await writeFile(task_id, [
+    { type: "session", id: "fixture", version: 3, cwd: workspace },
+    { type: "message", id: "call", parentId: null, timestamp, message: { role: "assistant", timestamp: 1000, content: [
+      { type: "toolCall", id: "saved-read", name: "read", arguments: { path: "界👩🏽‍💻  repeated  spaces.ts" } },
+      { type: "toolCall", id: "duplicate", name: "read", arguments: {} },
+      { type: "toolCall", id: "duplicate", name: "read", arguments: {} },
+    ] } },
+    { type: "message", id: "result", parentId: "call", timestamp, message: { role: "toolResult", toolCallId: "saved-read",
+      toolName: "read", isError: false, timestamp: 1200, content: [{ type: "text", text: "saved widget contents" }] } },
+  ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+  const activity = (args: object) => run("larva_subagent_activity", { task_id, ...args });
+  const list = await activity({});
+  assert.match(list.collapsed, /3 recorded calls/);
+  assert.match(list.expanded, /read · Call ID: saved-read · .*200ms[\s\S]*Result: saved widget contents/);
+  assert.doesNotMatch(list.expanded, /source_version|cursor/);
+  const exact = await activity({ tool_call_id: "saved-read" });
+  assert.match(exact.expanded, /saved widget contents[\s\S]*Call line 2[\s\S]*Result line 3/);
+  const chunks = await activity({ tool_call_id: "saved-read", segment_part: "args", length: 32 });
+  assert.match(chunks.expanded, /\[UTF-16 0 \.\. 32 \/ \d+\]\s*\n\{"path":"界👩🏽‍💻  repeated  spa/);
+  const segment = chunks.result.details.call.segment;
+  const tail = await activity({ tool_call_id: "saved-read", segment_part: "args", offset: segment.continuation_offset, source_version: segment.source_version });
+  assert.match(tail.expanded, /\[UTF-16 32 \.\./);
+  const disk = await run("larva_subagent_status", { task_id });
+  for (const frame of [disk.collapsed, disk.expanded]) assert.match(frame, /#notes…… · unlocked/);
+  assert.match(disk.expanded, /Workspace:[\s\S]*Updated:[\s\S]*Task ID:/);
+  assert.match((await activity({ tool_call_id: "duplicate" })).expanded, /2 matching calls — select index or entry_id[\s\S]*Index 0[\s\S]*Index 1/);
+  assert.match((await activity({ tool_call_id: "unknown" })).collapsed, /Call ID not found in recorded session\. · 0 diagnostics/);
+});
+
+test("native Pi disk status and console distinguish colliding candidate handles", { timeout: 5000 }, async t => {
+  const { home, workspace, onCleanup } = await fixture(t);
+  const f = tuiHost(workspace), supervisor = new SubagentSupervisor({ home });
+  onCleanup(async () => { await supervisor.shutdown(); });
+  const root = join(home, "state", "sessions");
+  await mkdir(root, { recursive: true });
+  const stems = ["deadbeef-0000-0000-0000-000000000001", "deadbeef-0000-0000-0000-000000000002", "deadbeef·1"];
+  for (const [i, id] of stems.entries()) {
+    const task = join(root, `${id}.jsonl`);
+    await writeFile(task, JSON.stringify({ type: "session", version: 3, cwd: workspace, id }) + "\n");
+    const updated = new Date(Date.UTC(2026, 1, 1, 0, 0, 3 - i));
+    await utimes(task, updated, updated);
+  }
+  const current = () => ({ supervisor, key: "test-session" } as ReturnType<Parameters<typeof registerPiCommands>[1]> & { key: string });
+  registerPiCommands(f.pi, current, async () => assert.fail("unexpected profile request"));
+  registerPiTools(f.pi, { authorize: async () => {}, current });
+  const args = { scope: "disk" };
+  const status = f.tools.get("larva_subagent_status");
+  const result = await status.execute("record", status.prepareArguments(args), undefined, undefined, f.ctx);
+  const { collapsed } = nativeTool(f, "larva_subagent_status", args, result);
+  const handles = (view: string, joiner: string) => Array.from(view.matchAll(new RegExp(`(#deadbeef[^ \\n]*)${joiner}unlocked`, "g")), m => m[1]);
+  const toolHandles = handles(collapsed, " · ");
+  assert.equal(toolHandles.length, 3, collapsed);
+  assert.equal(new Set(toolHandles).size, 3, collapsed);
+  assert.ok(toolHandles.includes("#deadbeef·1") && toolHandles.includes("#deadbeef·2"));
+  const command = f.commands.get("larva-subagent").handler;
+  const opened = command("", f.ctx);
+  try {
+    f.dialog().handleInput("]");
+    const screen = () => plain(f.render(92).join("\n"));
+    const signal = AbortSignal.timeout(2000);
+    while (handles(screen(), " ").length < 3) await once(f.events, "paint", { signal });
+    assert.match(screen(), /● Disk/);
+    assert.deepEqual(handles(screen(), " "), toolHandles);
+  } finally { f.dialog().handleInput("\x1b"); await opened; }
+});
+
+test("native Pi narrow status and result cards advertise the effective expand key without consuming body rows", () => {
+  const f = tuiHost("/tmp");
+  const keys = new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+o" } });
+  const priorKeys = getKeybindings();
+  setKeybindings(keys);
+  try {
+    registerPiTools(f.pi, { authorize: async () => {}, current: () => assert.fail("render-only fixture") });
+    registerSubagentMessageRenderers(f.pi);
+    for (const chord of ["ctrl+g", "", undefined] as const) {
+      keys.setUserBindings(chord === undefined ? {} : { "app.tools.expand": chord || [] });
+      const tool = nativeTool(f, "larva_subagent_status", {}, { content: [], isError: false,
+        details: { runs: [{ ...toolRun, model: "extra" }], startup_failures: [] } });
+      const card = nativeCard(f, { customType: "larva-subagent-result", content: "", display: true,
+        details: { status: "success", result_text: ["[", ...Array.from({ length: 10 }, (_, i) => `line-${i + 1}`), "]"].join("\n") } });
+      const assertHint = (view: string) => {
+        if (chord === "") {
+          assert.match(view, /… \(/);
+          assert.doesNotMatch(view, /ctrl\+|to expand/);
+        } else assert.match(view, chord === "ctrl+g" ? /… \(ctrl\+g\)/ : /… \(ctrl\+o\)/);
+      };
+      assertHint(tool.collapsedNarrow);
+      assert.doesNotMatch(tool.collapsedNarrow, /extra/);
+      assert.match(tool.expandedNarrow, /extra/);
+      assertHint(card.collapsedNarrow);
+      assert.equal(card.collapsedNarrow.match(/line-\d+/g)?.length, 7, "the opening bracket plus seven lines occupy L0's eight body rows");
+      assert.match(card.collapsedNarrow, /line-7[^\n]*\n[^\n]*…/);
+      assert.doesNotMatch(card.collapsedNarrow, /line-8/);
+      assert.match(card.expandedNarrow, /line-10/);
+      for (const { expandedNarrow } of [tool, card]) assert.doesNotMatch(expandedNarrow, /ctrl\+|to expand/);
+    }
+  } finally { setKeybindings(priorKeys); }
+});
+
+test("shared Pi chrome gives handles one cell budget, preserves suffixes, and honors host expand bindings", () => {
+  const uuid = "A1B2C3D4-1234-ABCD-9876-FEDCBA987654";
+  const row = { persona_id: "bob", task_id: `/tmp/${uuid}.jsonl`, run_epoch: "abcd-first" };
+  assert.equal(subagentIdentity(row), "bob #a1b2c3d4");
+  assert.equal(subagentIdentity({ task_id: "/tmp/\x1b[31mA\x1b]8;;https://example.com/a\x07B\x9b0m\x01\x9fhidden\x9c.jsonl" }), "#AB");
+  assert.equal(subagentIdentity({ persona_id: "bob" }), "bob");
+  for (const [stem, short, minWidth] of [
+    ["notes……", "notes……", 8],
+    ["123456789……", "123456789……", 12],
+    ["123456789……extra", "123456789…", 12],
+    ["123456789……extra…", "123456789…", 12],
   ] as const) {
-    const component = wait.renderResult({ details: { runs, ready, timed_out } }, { expanded: false, isPartial: partial }, boxTheme);
-    const rows = boxed(component, 100);
-    assert.ok(rows[0].includes(boxTheme.fg(color, label)));
-    assert.equal(rows.length, 1 + Math.min(5, runs.length) + Number(runs.length > 5));
-    if (runs.includes(success)) assert.match(plain(rows.join("\n")), /✓ bob \(…worke…ijklmnop\) · success · 2 calls · 5s/);
-    if (runs.includes(toolRun)) assert.match(plain(rows.join("\n")), /● bob.*running \(bash\).*2 calls/);
-    if (partial) assert.match(plain(rows.join("\n")), /✗ bob[\s\S]*⚠ bob[\s\S]*… \+1 more/);
-    boxed(component, 12);
-  }
-  for (const return_when of ["all", "any", "first_error"] as const) {
-    for (const [status, terminal, error] of [
-      ["success", 1, 0], ["failed", 1, 1], ["cancelled", 1, 1],
-      ["running", 0, 0], ["accepted", 0, 0], ["cancelling", 0, 0],
-    ] as const) {
-      const runs = [{ ...toolRun, status }, toolRun];
-      const component = wait.renderResult({ details: { runs, ready: false, timed_out: false } },
-        { expanded: false, isPartial: true }, boxTheme, { args: { return_when } });
-      assert.match(plain(boxed(component, 92)[0]), new RegExp(`\\(${return_when === "first_error" ? error : terminal}/2 ready\\)`),
-        `${return_when}: ${status}`);
+    const session = { task_id: `/tmp/${stem}.jsonl` };
+    assert.equal(shortTaskId(session.task_id), short);
+    for (const width of [minWidth, 92]) {
+      assert.equal(subagentIdentity(session, width), `#${short}`);
+      assert.deepEqual(subagentIdentities([session], width), [`#${short}`]);
     }
   }
-  const error = wait.renderResult({ isError: true, details: { error: { message: "Unknown wait target" } } }, { expanded: false }, boxTheme);
-  assert.ok(boxed(error, 40)[0].includes(boxTheme.fg("error", "Unknown wait target")));
+  const secondOrder = ["deadbeef-0000-0000-0000-000000000001", "deadbeef-0000-0000-0000-000000000002", "deadbeef·1"]
+    .map(stem => ({ task_id: `/tmp/${stem}.jsonl` }));
+  assert.deepEqual(subagentIdentities([...secondOrder, secondOrder[2]], 12), ["#deadbeef·1", "#deadbeef·2", "#deadbeef…·1", "#deadbeef…·1"]);
+  const notes = { ...row, task_id: "/tmp/notes…….jsonl" };
+  assert.deepEqual(subagentIdentities([notes, { ...notes, run_epoch: "abcd-second" }], 12), ["bob #n…@abcd", "bob …@abcd·2"]);
+  assert.deepEqual(subagentIdentities([notes, { ...notes, task_id: "/other/notes…….jsonl" }], 12), ["bob #note…·1", "bob #note…·2"]);
+  const grapheme = "👩🏽‍💻";
+  assert.equal(subagentIdentity({ task_id: `/tmp/${grapheme.repeat(5)}e\u0301.jsonl` }), `#${grapheme.repeat(5)}e\u0301`);
+  assert.equal(subagentIdentity({ task_id: `/tmp/${grapheme.repeat(6)}.jsonl` }), `#${grapheme.repeat(5)}…`);
+  const epochRows = [row, { ...row, run_epoch: "abcd-second" }, { ...row, run_epoch: "wxyz-third" }, row];
+  assert.deepEqual(subagentIdentities(epochRows), ["bob #a1b2c3d4@abcd", "bob #a1b2c3d4@abcd·2", "bob #a1b2c3d4@wxyz", "bob #a1b2c3d4@abcd"]);
+  assert.deepEqual(subagentIdentities(epochRows, 7), ["b…@abcd", "@abcd·2", "b…@wxyz", "b…@abcd"]);
+  const other = { ...row, task_id: `/other/${uuid}.jsonl` };
+  assert.deepEqual(subagentIdentities([other, row, other]), ["bob #a1b2c3d4·1", "bob #a1b2c3d4·2", "bob #a1b2c3d4·1"]);
+  assert.deepEqual(subagentIdentities([other, row], 3), ["…·1", "…·2"]);
+  assert.deepEqual(subagentIdentities([other, row], 1), ["1", "2"]);
+  assert.deepEqual(subagentIdentities([other, row, epochRows[1]]), ["bob #a1b2c3d4·1", "bob #a1b2c3d4@abcd", "bob #a1b2c3d4@abcd·2"]);
+  assert.deepEqual(terminalLines(`\x1b[?25l界${grapheme}\x7f\x00`, 1), ["…", "…"]);
+  for (const width of [1, 2, 3, 10, 12]) {
+    for (const line of [...terminalLines(`界${grapheme} e\u0301 A`, width), ...subagentIdentities(epochRows, width)]) {
+      assert.ok(visibleWidth(line) <= width && line.isWellFormed());
+    }
+  }
+  for (const chord of [undefined, "ctrl+o", "ctrl+g", ""]) {
+    const line = expandNotice("4 more lines", 80, boxTheme, chord === undefined ? undefined : { keyText(key) {
+      assert.equal(key, "app.tools.expand");
+      return chord;
+    } });
+    const expected = chord ?? "ctrl+o";
+    assert.equal(line, boxTheme.fg("muted", `… (4 more lines${expected ? `, ${expected} to expand` : ""})`));
+  }
+  assert.equal(plain(expandNotice("details", 10, boxTheme)), "… (ctrl+o)");
+  assert.equal(plain(expandNotice("details", 8, boxTheme, { keyText: () => "ctrl+g" })), "… ctrl+g");
+  const [boxLine] = boxed({ render: width => [paintBoxLine(`界${grapheme}\x1b[0m`, width, boxTheme, "muted", true)], invalidate() {} }, 3);
+  assert.equal(plain(boxLine).trim(), "…");
+  const surface = paintSurface("a\x1b[mB\x1b[0mC", 6);
+  assert.equal(plain(surface), "aBC   ");
+  for (const segment of surface.split("\x1b[0m").slice(0, -1)) assert.ok(segment.startsWith("\x1b[48;5;235m"));
+});
+
+test("only persona approval advertises a permission block; hidden choices require an explicit shortcut", { timeout: 2000 }, async t => {
+  const f = tuiHost("/tmp");
+  f.setHeight(5);
+  const picked: unknown[] = [];
+  const open = (timeout = 0, signal = new AbortController().signal) => confirmSwitch({ mode: "tui", confirm: confirmPersonaSwitch(f.ctx, "alice\x1b[2J") },
+    { persona_id: "bob", reason: "Private rationale\nKeep scrolling" }, timeout, signal).then(choice => { picked.push(choice); return choice; });
+  const pending = open();
+  assert.deepEqual(f.blocked(), { kind: "permission", message: "Approve persona switch: alice -> bob" });
+  const screen = () => plain(f.render().join("\n"));
+  const press = (key: string) => f.dialog().handleInput(key);
+  assert.match(screen(), /› Borrow once/);
+  press("\x1b[6~"); press("\x1b[6~");
+  assert.match(screen(), /Private rationale/);
+  press("\x1b[C"); press("\x1b[D"); press("\x1b[A");
+  assert.doesNotMatch(screen(), /Borrow once|› Deny/);
+  press("\x1b[B");
+  f.setAutoPaint(false);
+  // Pi can deliver several keypresses before the scheduled repaint.
+  press("\x1b[A"); press("\x1b[A"); press("\x1b[C"); press("\r");
+  await Promise.resolve();
+  assert.deepEqual(picked, []);
+  assert.match(screen(), /› Borrow once/);
+  press("\r");
+  await pending;
+  assert.deepEqual(picked, ["borrow_once"]);
+  const hide = () => {
+    screen(); press("\x1b[6~");
+    assert.doesNotMatch(screen(), /› Borrow once/);
+    assert.equal(f.render().length, 3, "one visible body row");
+  };
+  for (const [key, choice] of [["1", "borrow_once"], ["2", "deny"], ["3", "auto_borrow"], ["4", "switch_persistently"],
+    ["\x1b[57403;1u", "switch_persistently"]]) {
+    const shortcut = open();
+    hide(); press(key);
+    assert.equal(await shortcut, choice);
+  }
+  const dismissed = open();
+  hide(); press("\x1b");
+  assert.equal(await dismissed, "dismissed");
+  const abort = new AbortController();
+  const cancelled = open(0, abort.signal);
+  hide(); abort.abort(); press("4");
+  assert.equal(await cancelled, "cancelled");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timed = open(1000);
+  hide(); t.mock.timers.tick(1000); press("4");
+  assert.equal(await timed, "timeout");
+});
+
+test("Pi command outcomes are silent only on clean TUI overlay exits", () => {
+  const f = tuiHost("/tmp");
+  for (const status of ["dismissed", "closed"]) {
+    reportPiOutcome(f.ctx, "overlay", { status });
+    assert.deepEqual(f.notifications, []);
+    reportPiOutcome({ ...f.ctx, mode: "rpc" }, "overlay", { status });
+    assert.deepEqual(JSON.parse(f.statuses.get("larva-outcome")!), { action: "overlay", data: { status } });
+  }
+  reportPiOutcome(f.ctx, "overlay", { status: "dismissed", warning: { message: "State uncertain" } });
+  reportPiOutcome(f.ctx, "overlay", { status: "closed", error: { message: "Read failed" } });
+  reportPiOutcome(f.ctx, "overlay", { status: "closed", isError: true });
+  assert.deepEqual(f.notifications, ["overlay: State uncertain", "overlay: Read failed", "overlay: closed"]);
 });
 
 test("selector styling and narrow modal border survive native truncation", async () => {
@@ -685,12 +928,14 @@ test("Pi wait projects, deduplicates and renders partial snapshots and historica
   const signal = new AbortController().signal;
   let row = toolRun;
   const sibling = { ...toolRun, task_id: "/tmp/parent/sibling.jsonl", run_epoch: "sibling", persona_id: "alice" };
+  const others = Array.from({ length: 4 }, (_, index) => ({ ...sibling, task_id: `/tmp/parent/extra-${index}.jsonl`, run_epoch: `extra-${index}` }));
+  const batch = () => [row, sibling, ...others];
   let publish: ((runs: RunSnapshot[]) => void) | undefined;
   const supervisor = {
     wait: async (input: SubagentWaitToolInput, surface: string, signal: AbortSignal | undefined, onProgress: (runs: RunSnapshot[]) => void) => {
       calls.push({ input, surface, signal });
       publish = onProgress;
-      publish([row, sibling]);
+      publish(batch());
       return final.promise;
     },
   } as unknown as SubagentSupervisor;
@@ -698,49 +943,84 @@ test("Pi wait projects, deduplicates and renders partial snapshots and historica
   const wait = f.tools.get("larva_subagent_wait");
   const received: unknown[] = [];
   const update = (result: unknown) => { received.push(result); events.emit("updated", result); };
-  const input = { task_ids: [toolTask, sibling.task_id], timeout_ms: 60_000 };
+  const input = { task_ids: batch().map(run => run.task_id), timeout_ms: 60_000 };
   const first = once(events, "updated");
   const pending = wait.execute("wait", input, signal, update, f.ctx);
   const [initial] = await first;
   assert.deepEqual({ ...initial.details, runs: initial.details.runs.length },
-    { runs: 2, ready: false, timed_out: false, observed_at: new Date(observed).toISOString() });
-  assert.deepEqual(initial.details.runs.map((run: RunSnapshot) => run.output_state), ["pending", "pending"]);
+    { runs: 6, ready: false, timed_out: false, observed_at: new Date(observed).toISOString() });
+  assert.ok(initial.details.runs.every((run: RunSnapshot) => run.output_state === "pending"));
   assert.deepEqual(initial.content, []);
   const view = (result: unknown, isPartial = true) => wait.renderResult(result, { isPartial, expanded: false }, boxTheme, { args: input });
   const render = (component: Component) => plain(boxed(component, 100).join("\n"));
-  assert.match(render(view(initial)), /Waiting… \(0\/2 ready\)[\s\S]*running \(bash\).*2 calls/);
+  assert.match(render(view(initial)), /Waiting… · 0\/6 ready[\s\S]*running \(bash\).*2 calls/);
   assert.deepEqual(calls, [{ input, surface: "pi", signal }]);
   const emitProgress = publish;
   assert.ok(emitProgress);
   const transition = async (next: RunSnapshot) => {
     const updated = once(events, "updated");
     row = next;
-    emitProgress([row, sibling]);
+    emitProgress(batch());
     return (await updated)[0];
   };
   const changed = await transition({ ...row, tool_call_count: 3, active_tool: { tool_call_id: "second", name: "read", status: "running" } });
   assert.match(render(view(changed)), /running \(read\).*3 calls/);
   const done = await transition({ ...row, status: "success", phase: "success", active_tool: null });
-  assert.match(render(view(done)), /Waiting… \(1\/2 ready\)[\s\S]*✓ bob.*success[\s\S]*● alice.*running/);
+  assert.match(render(view(done)), /Waiting… · 1\/6 ready[\s\S]*✓ bob.*success[\s\S]*● alice.*running/);
   assert.equal(done.details.runs[0].output_state, "pending", "execution can finish before output is delivered");
   const published = await transition({ ...row, output_state: "inline", result_text: "full child output" });
   assert.deepEqual(published, { content: [], details: { ...done.details, runs: [
-    { ...done.details.runs[0], output_state: "inline" }, done.details.runs[1],
+    { ...done.details.runs[0], output_state: "inline" }, ...done.details.runs.slice(1),
   ] } }, "output-state-only change emits, without full output or a telemetry timestamp change");
   t.mock.timers.tick(1000);
-  emitProgress([row, sibling]);
+  emitProgress(batch());
   assert.equal(received.length, 4, "clock changes alone do not emit");
-  const settled = { runs: [row, sibling], ready: false, timed_out: true };
+  const error = { code: "LARVA_CHILD_RUNTIME_FAILED", message: "😀".repeat(601), details: { notForDisplay: true } };
+  const output_diagnostic = { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver output." };
+  const updated = once(events, "updated");
+  others[2] = { ...others[2], status: "failed", error };
+  others[3] = { ...others[3], status: "success", output_state: "delivery_failed", output_diagnostic };
+  emitProgress(batch());
+  const [withDiagnostics] = await updated;
+  const boundedError = { code: error.code, message: "😀".repeat(600) };
+  assert.deepEqual(withDiagnostics.details.runs[4].error, boundedError);
+  assert.deepEqual(withDiagnostics.details.runs[5].output_diagnostic, output_diagnostic);
+  const paused = { ...others[3], status: "awaiting_input", phase: "awaiting_input", pending_input: { message: "界👩🏽‍💻 question\nFull question", uplink_id: "ask", created_at: toolRun.updated_at } } as const;
+  others[3] = paused;
+  const pauseFrame = once(events, "updated");
+  emitProgress(batch());
+  const [partial] = await pauseFrame;
+  const pauseView = nativeTool(f, "larva_subagent_wait", input, partial, true);
+  assert.match(pauseView.collapsed, /Waiting… · Awaiting input · 2\/6 ready[\s\S]*\? alice #extra-3[\s\S]*Pending input: 界👩🏽‍💻 question[\s\S]*details/);
+  assert.doesNotMatch(pauseView.collapsed, /Full question/);
+  assert.match(pauseView.expanded, /Full question[\s\S]*Output diagnostic: Could not deliver output\.[\s\S]*Error:\s+😀/);
+  assert.match(pauseView.expanded, /#extra-2/);
+  others[3] = { ...paused, status: "success", phase: "success", pending_input: undefined };
+  const settled = { runs: batch(), ready: true, timed_out: true };
   final.resolve(settled);
   const result = await pending;
-  assert.deepEqual(result.details, { ...settled, observed_at: new Date(observed + 1000).toISOString() });
+  assert.deepEqual(result.details, { ...settled, runs: settled.runs.map((run, index) => index === 4 ? { ...run, error: boundedError } : run),
+    observed_at: new Date(observed + 1000).toISOString() });
   assert.equal(result.content[0].text, JSON.stringify(settled));
   const historical = view(result, false);
   const atTimeout = render(historical);
-  assert.match(atTimeout, /Wait timed out \(1\/2 ready\)[\s\S]*✓ bob.*5s[\s\S]*● alice.*11s/);
+  assert.match(atTimeout, /Ready · Timed out · 3\/6 ready[\s\S]*✓ bob.*5s[\s\S]*● alice.*11s/);
+  assert.match(nativeTool(f, "larva_subagent_wait", input, result).expanded, /Ready · Timed out · 3\/6 ready[\s\S]*#extra-3/);
   t.mock.timers.tick(3_600_000);
   assert.equal(render(historical), atTimeout);
   assert.equal(render(view(result, false)), atTimeout, "reopening a historical timeout keeps the original elapsed time");
+  for (const return_when of ["all", "any", "first_error"] as const) {
+    for (const [status, terminal, error] of [
+      ["success", 1, 0], ["failed", 1, 1], ["cancelled", 1, 1],
+      ["running", 0, 0], ["accepted", 0, 0], ["cancelling", 0, 0],
+    ] as const) {
+      const runs = [{ ...toolRun, status }, toolRun];
+      const component = wait.renderResult({ details: { runs, ready: false, timed_out: false } },
+        { expanded: false, isPartial: true }, boxTheme, { args: { return_when } });
+      assert.match(render(component), new RegExp(`Waiting… · ${return_when === "first_error" ? error : terminal}/2 ready`),
+        `${return_when}: ${status}`);
+    }
+  }
 });
 
 test("Pi all waits distinguish an unretained startup failure from actual outbox eviction", { timeout: 30_000 }, async t => {
@@ -1035,7 +1315,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 2, 12) });
   const { home, workspace } = await fixture(t);
   const f = tuiHost(workspace);
-  const task_id = join(home, "state", "sessions", "one.jsonl");
+  const task_id = join(home, "state", "sessions", "notes…….jsonl");
   await mkdir(dirname(task_id), { recursive: true });
   const timestamp = "2026-02-01T12:00:00.000Z";
   await writeFile(task_id, [
@@ -1067,9 +1347,12 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   const updated = async () => { updates.emit("change"); await Promise.resolve(); };
   const settleInput = () => new Promise<void>(resolve => setImmediate(resolve));
   const active = () => ({ task_id, run_epoch: row.run_epoch });
+  let collision = false;
   const supervisor = {
     home, captureFleet: () => row.status === "running" || row.cleanup_unconfirmed ? [active()] : [],
-    status: async () => ({ runs: [{ ...row }], startup_failures: [] }),
+    ownedRun: () => ({ ...active(), status: row.status, persona_id: row.persona_id }),
+    status: async () => ({ runs: [{ ...row }, ...(collision ? [{ ...row, run_epoch: "previous" }] : [])], startup_failures: [] }),
+    pinned: async (_id: string, epoch: string) => { assert.equal(row.run_epoch, epoch); return { ...row }; },
     readRunTextSlice: async ({ source, offset }: { source: string; offset: number }) => source === "prompt"
       ? offset === 22 ? { state: "ok", text: "# Page two\n\n`inline`", offset, length: 19 }
         : { state: "ok", text: "First line\n\nThird line", offset: 0, length: 22, continuation_offset: 22 }
@@ -1082,10 +1365,12 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
       return { results: [{ task_id, outcome: guard?.run_epoch === row.run_epoch && row.status === "running" ? "cancelled" : "already_terminal" }], isError: false };
     },
   } as unknown as SubagentSupervisor;
-  f.ctx.ui.confirm = () => confirm.promise;
+  const confirming = Promise.withResolvers<string>();
+  f.ctx.ui.confirm = (_title, body) => { confirming.resolve(body); return confirm.promise; };
   registerPiCommands(f.pi, () => ({ supervisor } as ReturnType<Parameters<typeof registerPiCommands>[1]>), async () => assert.fail("unexpected profile request"));
   const command = f.commands.get("larva-subagent").handler;
   const pending = command(`--cancel ${task_id}`, f.ctx);
+  assert.equal(await confirming.promise, `alice #notes…… (running)\n${task_id}`);
   row.run_epoch = "replacement";
   confirm.resolve(true);
   await pending;
@@ -1099,16 +1384,16 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   const input = (key: string) => f.dialog().handleInput(key);
   assertChrome(screen());
   assert.match(visible(), /Select subagent.*○ Active \(1\)   ● Recent   ○ Disk/);
-  assert.match(visible(), /› \[Cancel\] ▶ run 03:04:05 alice \[read\] · inspect the widget/);
+  assert.match(visible(), /› \[Cancel\] ▶ run 03:04:05 alice #notes…… \[read\] · inspect the widget/);
   assert.match(screen(), /\x1b\[96m\x1b\[1m› \[Cancel\] /);
   assert.match(screen(), /\x1b\[96m\x1b\[1m▶ run /);
-  assert.match(screen(), /\x1b\[96m\x1b\[1m03:04:05 alice \[read\]/);
+  assert.match(screen(), /\x1b\[96m\x1b\[1m03:04:05 alice #notes…… \[read\]/);
   assert.doesNotMatch(screen(), /\x1b\[31m|\x1b\[2J/, "sanitize selector text before styling");
   assert.doesNotMatch(visible(), /● 1 Summary/);
   row.started_at = new Date(2026, 1, 1, 3, 4, 5).toISOString();
   input("["); await settleInput();
   assert.match(visible(), /Select subagent.*● Active \(1\)   ○ Recent   ○ Disk/);
-  assert.match(visible(), /› \[Cancel\] ▶ run 02-01 03:04 alice \[read\] · inspect the widget/);
+  assert.match(visible(), /› \[Cancel\] ▶ run 02-01 03:04 alice #notes…… \[read\] · inspect the widget/);
   row.started_at = today;
   input("]"); await settleInput();
   input("\r");
@@ -1170,7 +1455,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   row.cleanup_unconfirmed = true;
   await updated();
   input("\x1b[B");
-  assert.match(visible(), /› \[Retry cleanup\] ⚠ cln 03:04:05 alice · inspect the widget/);
+  assert.match(visible(), /› \[Retry cleanup\] ⚠ cln 03:04:05 alice #notes…… · inspect the widget/);
   assert.match(screen(), /\x1b\[93m\x1b\[1m⚠ cln /);
   const retryRow = visible().split("\n").findIndex(line => line.includes("[Retry cleanup]"));
   const retryEnd = visible().split("\n")[retryRow].indexOf("]");
@@ -1184,7 +1469,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   row.output_state = "inline";
   await updated();
   assert.match(visible(), /Select subagent.*○ Active \(0\)   ● Recent   ○ Disk/);
-  assert.match(visible(), /› ✓ ok  03:04:05 alice · inspect the widget/);
+  assert.match(visible(), /› ✓ ok  03:04:05 alice #notes…… · inspect the widget/);
   assert.match(screen(), /\x1b\[92m\x1b\[1m✓ ok  /);
   input("3"); await settleInput();
   assert.match(visible(), /^│ +\{"answer":42\} +│█$/m);
@@ -1201,20 +1486,35 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   input("\r"); await painted(/Recorded args[\s\S]*"path":\s*"saved-widget\.ts"/);
   input("\x1b"); assert.match(visible(), /Recorded tools/);
   input("v"); await painted(/Recorded result[\s\S]*saved widget contents/);
-  input("5"); assert.match(visible(), /─ Metadata ─+[\s\S]*Epoch:\s+replacement-after-press/);
-  for (const tab of ["1", "5"]) {
-    input(tab);
-    assert.ok(plain(f.render(200).join("\n")).includes(`Task ID:        ${task_id}`));
-  }
-  input("]"); await painted(/› 11:22:33 one unlocked · /);
-  assert.ok(plain(f.render(200).join("\n")).includes(`› 11:22:33 one unlocked · ${workspace}`));
+  row.full_output_artifact = { path: join(workspace, "artifact.txt"), bytes: 41_000 };
+  await updated();
+  input("1");
+  assert.match(plain(f.render(92).join("\n")), /Persona:\s+alice #notes…… +│█$/m);
+  assert.doesNotMatch(visible(), /Task ID:|Workspace:|Artifact:/);
+  input("5");
+  const metadata = plain(f.render(200).join("\n"));
+  assert.match(metadata, /─ Metadata ─+[\s\S]*Epoch:\s+replacement-after-press[\s\S]*Started:[\s\S]*Updated:[\s\S]*Artifact:.*artifact\.txt \(41000 bytes\)/);
+  assert.ok(metadata.includes(`Task ID:        ${task_id}`));
+  assert.ok(metadata.includes(`Workspace:      ${workspace}`));
+  input("]"); await painted(/› 11:22:33 #notes…… unlocked · /);
+  assert.ok(plain(f.render(200).join("\n")).includes(`› 11:22:33 #notes…… unlocked · ${workspace}`));
+  input("1"); assert.match(visible(), /Session:\s+#notes…… +│█$/m);
+  input("5"); assert.match(visible(), /Path status:\s+Present[\s\S]*Updated:/);
   input("\x1b");
   await opened;
   assert.equal(updates.listenerCount("change"), 0);
+  assert.ok(!f.notifications.includes("larva-subagent: closed"));
+  assert.equal(f.blocked(), undefined);
   assert.deepEqual(f.writes, [], "never reset native fullscreen mouse reporting");
 
   f.setMouseMode("regular");
+  collision = true;
   const regular = command("", f.ctx);
+  await settleInput();
+  assert.match(plain(f.render(200).join("\n")), /alice #notes……@repl[\s\S]*alice #notes……@prev/);
+  assert.match(plain(f.render(18).join("\n")), /@repl[\s\S]*@prev/);
+  input("\r");
+  assert.match(plain(f.render(200).join("\n")), /Persona:\s+alice #notes……@repl/);
   f.dialog().handleInput("\x1b");
   await regular;
   assert.deepEqual(f.writes, [], "never claim mouse tracking in regular Pi either");
@@ -1222,14 +1522,14 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
 
 type MockCall = { name: string; input: object };
 let toolBatchId = 0;
-function sse(response: ServerResponse, model: string, content: string | MockCall | MockCall[]) {
+function sse(response: ServerResponse, model: string, content: string | MockCall | MockCall[], usage?: object) {
   const batch = ++toolBatchId;
   const calls = typeof content === "string" ? undefined : Array.isArray(content) ? content : [content];
   const delta = calls ? { role: "assistant", tool_calls: calls.map(({ name, input }, index) => ({
     index, id: `surface-${batch}-${index}`, type: "function", function: { name, arguments: JSON.stringify(input) },
   })) } : { role: "assistant", content };
   response.writeHead(200, { "Content-Type": "text/event-stream" });
-  response.end(`data: ${JSON.stringify({ id: "surface-response", object: "chat.completion.chunk", created: 1, model,
+  response.end(`data: ${JSON.stringify({ id: "surface-response", object: "chat.completion.chunk", created: 1, model, usage,
     choices: [{ index: 0, delta, finish_reason: typeof content === "string" ? "stop" : "tool_calls" }] })}\n\ndata: [DONE]\n\n`);
 }
 
@@ -1565,7 +1865,11 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const { workspace, home, agent, onCleanup } = await fixture(t);
   const cli = await realpath(join(root, "node_modules", ".bin", "pi"));
   const oldHost = tuiHost(workspace), firstHost = tuiHost(workspace), nextHost = tuiHost(workspace);
-  const held = new Map(["hold original", "cancel original", "hold candidate", "hold until replacement"].map(task => [task, Promise.withResolvers<ServerResponse>()]));
+  const held = new Map(["hold original", "cancel original", "hold candidate", "hold until replacement", "usage during reload", "usage without recorder"]
+    .map(task => [task, Promise.withResolvers<ServerResponse>()]));
+  const recordUsage: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
+  firstHost.pi.appendUsage = usage => { recordUsage.push(usage); };
+  const billed = { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 };
   const catalogs = new Map<string, string[]>();
   const server = createServer(async (request, response) => {
     try {
@@ -1619,17 +1923,41 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   original(oldHost.pi);
   await oldHost.emit("session_start", { reason: "startup" });
   const originalSupervisor = bridgeHost[supervisorKey];
-  assert.equal(originalSupervisor?.home, home);
-  const { details: retained } = await start(oldHost, "hold original");
+  assert.ok(originalSupervisor);
+  assert.equal(originalSupervisor.home, home);
+  assert.equal(typeof oldHost.pi.appendUsage, "undefined");
+  const bill = async (task: string) => {
+    const { details } = await start(activeHost, task);
+    assert.equal(details.status, "accepted");
+    const response = await held.get(task)!.promise;
+    return { ...details, complete: () => sse(response, "bob", task, billed) };
+  };
+  const noRecorder = await bill("usage without recorder");
+  const legacyResult = once(oldHost.events, "steer");
+  noRecorder.complete();
+  assert.equal((await legacyResult)[0].details.run_epoch, noRecorder.run_epoch);
+  assert.equal((await originalSupervisor.status({ task_id: noRecorder.task_id })).runs[0].status, "success");
+  const childRows = (await readFile(noRecorder.task_id, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.ok(childRows.some(row => row.message?.role === "assistant" && row.message.usage?.totalTokens === 5));
+  const { details: retained, content: spawnContent } = await start(oldHost, "hold original");
   assert.equal(retained.status, "accepted", JSON.stringify(retained));
+  assert.equal(retained.persona_id, "bob");
+  const { guidance, ...spawnWire } = JSON.parse(spawnContent[0].text);
+  assert.match(guidance, /Do not sleep-poll/);
+  assert.deepEqual(spawnWire, { status: "accepted", task_id: retained.task_id, run_epoch: retained.run_epoch, cwd: workspace });
   const response = await held.get("hold original")!.promise;
   const { details: cancellable } = await start(oldHost, "cancel original");
   assert.equal(cancellable.status, "accepted", JSON.stringify(cancellable));
   await held.get("cancel original")!.promise;
   assert.equal(oldHost.statuses.get("larva-subagents"), "🤖 2");
-  assert.deepEqual(originalSupervisor?.captureFleet(), [retained, cancellable].map(({ task_id, run_epoch }) => ({ task_id, run_epoch })));
+  assert.deepEqual(originalSupervisor.captureFleet(), [retained, cancellable].map(({ task_id, run_epoch }) => ({ task_id, run_epoch })));
+  const waitingForReload = await bill("usage during reload");
   await oldHost.emit("session_shutdown", { reason: "reload" });
   assert.equal(bridgeHost[supervisorKey], originalSupervisor);
+  waitingForReload.complete();
+  await originalSupervisor.wait({ task_ids: [waitingForReload.task_id] }, "pi");
+  await originalSupervisor.cancel({ task_ids: [waitingForReload.task_id], reason: "Join completed run cleanup" });
+  assert.equal(recordUsage.length, 0);
 
   const { default: candidate } = await import(`${extensionURL}?epoch=A`);
   activeHost = firstHost;
@@ -1643,6 +1971,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.deepEqual(new Set(bridgeRuns.map(run => run.run_epoch)), new Set([retained.run_epoch, cancellable.run_epoch]));
   assert.equal(firstHost.statuses.get("larva-subagents"), "🤖 2");
   assert.equal(firstHost.statuses.get("larva"), "🎭 alice");
+  assert.deepEqual(recordUsage.map(r => [r.kind, r.provider, r.model, r.note, r.usage.totalTokens]), [["subagent", "surface", "bob", "bob", 5]]);
   await firstHost.commands.get("larva-mode").handler("auto", firstHost.ctx);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { details: concurrent } = await runTool(firstHost, "", { persona_id: "bob", task: "hold candidate", no_progress_timeout_ms: 120000, stall_alert_ms: 60000 });
@@ -1664,13 +1993,16 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   await nextHost.commands.get("larva-mode").handler("--status", nextHost.ctx);
   assert.ok(nextHost.notifications.includes("larva-mode: Switch mode: auto"), JSON.stringify(nextHost.notifications));
   assert.equal(await readFile(join(lock, "lease.json"), "utf8"), lease);
-  const alerts: string[] = [];
-  nextHost.events.on("steer", message => { if (message.customType === "larva-subagent-alert") alerts.push(message.details.run_epoch); });
+  const alerts: any[] = [];
+  nextHost.events.on("steer", message => { if (message.customType === "larva-subagent-alert") alerts.push(message); });
   t.mock.timers.tick(1);
-  assert.deepEqual(alerts, [concurrent.run_epoch]);
+  assert.deepEqual(alerts.map(message => message.details.run_epoch), [concurrent.run_epoch]);
+  assert.match(nativeCard(nextHost, alerts[0]).collapsed, /Larva subagent stall suspected · bob #\S+[\s\S]*No recognized progress/);
   t.mock.timers.reset();
-  const { details: statusB } = await runTool(nextHost, "_status", { task_id: concurrent.task_id });
-  assert.deepEqual(statusB.runs.map((r: RunSnapshot) => [r.task_id, r.run_epoch, r.status]), [[concurrent.task_id, concurrent.run_epoch, "running"]]);
+  const statusArgs = { task_id: concurrent.task_id };
+  const statusB = await runTool(nextHost, "_status", statusArgs);
+  assert.deepEqual(statusB.details.runs.map((r: RunSnapshot) => [r.task_id, r.run_epoch, r.status]), [[concurrent.task_id, concurrent.run_epoch, "running"]]);
+  assert.match(nativeTool(nextHost, "larva_subagent_status", statusArgs, statusB).expanded, /bob #\S+ · running\/stall suspected · 0 calls[\s\S]*Route: surface\/bob \(off\)/);
   const missing = join(home, "state", "sessions", "missing.jsonl");
   assert.equal((await runTool(nextHost, "_send", { task_id: missing, message: "Unknown task" })).details.error.code, "LARVA_SESSION_NOT_FOUND");
   assert.equal((await runTool(nextHost, "_wait", { task_ids: [missing], timeout_ms: 0 })).details.error.code, "LARVA_BAD_INPUT");
@@ -1691,9 +2023,37 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     if (message.customType === "larva-subagent-uplink") candidateReported.resolve();
   });
   const { task_id, run_epoch } = cancellable;
-  const cancellation = await runTool(nextHost, "_cancel", { task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }], reason: "Cancel original run after reload" });
-  assert.equal(cancellation.details.results[0].outcome, "cancelled");
+  const transcriptDir = dirname(task_id);
+  const deniedByMode = process.getuid?.() !== 0;
+  const moved = `${task_id}.saved`;
+  if (deniedByMode) await chmod(transcriptDir, 0o600);
+  else {
+    await rename(task_id, moved).catch(error => { if (error.code !== "ENOENT") throw error; });
+    await symlink(workspace, task_id);
+  }
+  nextHost.ctx.ui.confirm = async (_title, body) => {
+    assert.equal(body, `${subagentIdentity(cancellable)} (running)\n${task_id}`);
+    if (deniedByMode) {
+      await assert.rejects(lstat(task_id), { code: "EACCES" });
+      await chmod(transcriptDir, 0o700);
+    } else {
+      await rm(task_id);
+      await rename(moved, task_id).catch(error => { if (error.code !== "ENOENT") throw error; });
+    }
+    return true;
+  };
+  try {
+    await nextHost.commands.get("larva-subagent").handler(`--cancel ${task_id}`, nextHost.ctx);
+    assert.equal(nextHost.notifications.at(-1), "larva-subagent: cancelled");
+  } finally {
+    if (deniedByMode) await chmod(transcriptDir, 0o700);
+    else if ((await lstat(task_id).catch(() => undefined))?.isSymbolicLink()) {
+      await rm(task_id);
+      await rename(moved, task_id).catch(error => { if (error.code !== "ENOENT") throw error; });
+    }
+  }
   await cancelled.promise;
+  assert.equal((await nextSupervisor.pinned(task_id, run_epoch)).output_state, "inline");
   await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
   assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 · 1 ⚠");
   const mixedWait = runTool(nextHost, "_wait", { task_ids: [retained.task_id, concurrent.task_id], return_when: "any", timeout_ms: 5000 });
@@ -1712,7 +2072,11 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal(fresh.status, "accepted", JSON.stringify(fresh));
   await candidateReported.promise;
   assert.ok(catalogs.get("report after reload")?.includes("larva_parent"));
-  assert.equal(callbacks.find(message => message.customType === "larva-subagent-uplink").details.run_epoch, fresh.run_epoch);
+  const report = callbacks.find(message => message.customType === "larva-subagent-uplink");
+  assert.equal(report.details.run_epoch, fresh.run_epoch);
+  assert.match(nativeCard(nextHost, report).expanded, /Larva subagent report · bob #\S+[\s\S]*Candidate child can report[\s\S]*Session:/);
+  const success = callbacks.find(message => message.customType === "larva-subagent-result" && message.details.run_epoch === retained.run_epoch);
+  assert.match(nativeCard(nextHost, success).expanded, /Larva subagent success · bob #\S+[\s\S]*original done[\s\S]*Session:/);
   const finished = once(nextHost.events, "candidate-finished");
   nextHost.events.on("steer", message => {
     if (message.customType === "larva-subagent-result" && message.details.run_epoch === concurrent.run_epoch) nextHost.events.emit("candidate-finished", message.details);
@@ -1735,6 +2099,15 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal(paused.status, "accepted", JSON.stringify(paused));
   await asked.promise;
   nextHost.events.off(badgeEvent, observeAsk);
+  const sendArgs = { task_id: paused.task_id, expected_run_epoch: paused.run_epoch, message: "Continue" };
+  const reply = await runTool(nextHost, "_send", sendArgs);
+  const delivery = nativeTool(nextHost, "larva_subagent_send", sendArgs, reply);
+  assert.match(delivery.collapsed, /send \[steer\] -> bob #\S+[\s\S]*Steer started · bob #\S+/);
+  assert.doesNotMatch(delivery.collapsed, /details\)/);
+  const sendWire = { status: "started", task_id: paused.task_id, run_epoch: paused.run_epoch, delivery: "steer" };
+  assert.deepEqual(reply.details, { ...sendWire, persona_id: "bob" });
+  assert.equal(reply.content[0].text, JSON.stringify(sendWire));
+  assert.equal((await runTool(nextHost, "_wait", { task_ids: [paused.task_id] })).details.awaiting_input, true);
   const { capsule_root } = JSON.parse(await readFile(`${paused.task_id}.lock/lease.json`, "utf8"));
   const evidence = join(capsule_root, "descendants", "unconfirmed.json");
   const cancelBadges: (string | undefined)[] = [];
@@ -1743,7 +2116,13 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   await writeFile(evidence, JSON.stringify({ pid: process.pid }));
   const cancelPaused = () => runTool(nextHost, "_cancel", { task_ids: [paused.task_id], reason: "Cancel paused run" });
   try {
-    assert.equal((await cancelPaused()).details.results[0].outcome, "cleanup_unconfirmed");
+    const args = { task_ids: [paused.task_id, missing], reason: "Cancel paused run\n界👩🏽‍💻 Context\nFinal line" };
+    const cancelled = await runTool(nextHost, "_cancel", args);
+    assert.equal(cancelled.details.results[0].outcome, "cleanup_unconfirmed");
+    const view = nativeTool(nextHost, "larva_subagent_cancel", args, cancelled);
+    assert.match(view.collapsed, /1 cleanup unconfirmed[\s\S]*1 not found/);
+    assert.doesNotMatch(view.collapsed, /Final line/);
+    assert.match(view.expanded, /Final line[\s\S]*bob #\S+ · cleanup unconfirmed[\s\S]*#missing · not found/);
     assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 ❗");
   } finally { await rm(evidence, { force: true }); }
   assert.equal((await cancelPaused()).details.results[0].outcome, "already_terminal");
@@ -1752,10 +2131,17 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   nextHost.events.off(badgeEvent, observeCancel);
   assert.equal(nextHost.statuses.get("larva-subagents"), undefined);
 
-  const { details: retiring } = await start(nextHost, "hold until replacement");
-  assert.equal(retiring.status, "accepted");
-  await nextHost.emit("session_shutdown", { reason: "new" });
-  assert.equal(Object.hasOwn(process, supervisorKey), false);
+  const retiring = await bill("hold until replacement");
+  await nextHost.emit("session_shutdown", { reason: "reload" });
+  retiring.complete();
+  await nextSupervisor.wait({ task_ids: [retiring.task_id] }, "pi");
+  activeHost = tuiHost(workspace);
+  activeHost.ctx.sessionManager.getSessionId = () => "replacement-session";
+  activeHost.pi.appendUsage = usage => { recordUsage.push(usage); };
+  candidateB.default(activeHost.pi);
+  await activeHost.emit("session_start", { reason: "new" });
+  assert.notEqual(bridgeHost[supervisorKey], nextSupervisor);
+  assert.equal(recordUsage.length, 1, "new session must not receive the pending usage");
   await assert.rejects(access(`${retiring.task_id}.lock`), { code: "ENOENT" });
   for (const epoch of [retained.run_epoch, concurrent.run_epoch]) assert.equal(callbacks.filter(message =>
     message.customType === "larva-subagent-result" && message.details.run_epoch === epoch).length, 1);
@@ -2084,13 +2470,18 @@ export default function(pi) {
   larvaExtension(tui.pi);
   const tool = tui.tools.get("larva_subagent");
   const theme = tuiTheme;
-  assert.match(plain(tool.renderCall({ persona_id: "bob", task: "inspect the widget" }, theme).render(90).join("\n")), /^larva_subagent -> bob \[spawn\] inspect the widget\s*$/);
+  const replayArgs = { persona_id: "bob", task: "inspect the widget\n界👩🏽‍💻 More context\nFinal line", cwd: workspace, stall_alert_ms: 0 };
+  const replay = nativeTool(tui, "larva_subagent", replayArgs, receipt.result);
+  assert.match(replay.collapsed, /Accepted · bob #\S+ — result arrives by callback[\s\S]*details/);
+  assert.doesNotMatch(replay.collapsed, /Final line|cwd:/);
+  assert.match(replay.expanded, /Final line[\s\S]*cwd:[\s\S]*Stall alert \(ms\): 0/);
+  assert.match(plain(tool.renderCall({ persona_id: "bob", task: "inspect the widget" }, theme).render(90).join("\n")), /^subagent -> bob \[spawn\]\ninspect the widget\s*$/);
   const compact = tool.renderResult(receipt.result, { expanded: false }, theme).render(90).join("\n");
   assert.match(compact, /Accepted.*callback/);
   assert.ok(!compact.includes(task_id));
-  // A nested hermetic TMPDIR can make the canonical handle wider than a fixed viewport.
-  const expanded = tool.renderResult(receipt.result, { expanded: true }, theme).render(Math.max(160, visibleWidth(task_id))).join("\n");
-  assert.ok(expanded.includes(task_id));
+  const expanded = tool.renderResult(receipt.result, { expanded: true }, theme).render(90).join("\n");
+  assert.match(plain(expanded), /Accepted · bob #\S+ — result arrives by callback/);
+  assert.ok(!expanded.includes(task_id));
   await waitFor(() => events.slice(spawnIndex).find(event => event.type === "agent_settled"));
   const { response, payload } = await waitFor(() => held);
   assert.match(JSON.stringify(payload.messages[0]), /private prompt bob/);
@@ -2200,7 +2591,7 @@ export default function(pi) {
   assert.ok(Number.isFinite(Date.parse(partial.details.observed_at)));
   assert.deepEqual([partial.details.ready, partial.details.timed_out], [false, false]);
   const waitView = tui.tools.get(waitName).renderResult(partial, { isPartial: true }, boxTheme);
-  assert.match(plain(boxed(waitView, 92).join("\n")), /Waiting… \(0\/1 ready\)[\s\S]*● bob.*running/);
+  assert.match(plain(boxed(waitView, 92).join("\n")), /Waiting… · 0\/1 ready[\s\S]*● bob.*running/);
   const { observed_at, ...waitData } = waitEnd.result.details;
   assert.equal(waitData.timed_out, true);
   assert.ok(Date.parse(observed_at) >= Date.parse(partial.details.observed_at));

@@ -9356,6 +9356,7 @@ var PersonaStore = class {
 import { spawn } from "node:child_process";
 import { dirname as dirname8 } from "node:path";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 var MAX_RECORD = 1048576;
 var GRACE_MS = 1500;
 var protocol = (message) => new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", message);
@@ -9363,6 +9364,44 @@ var STDERR_LIMIT = 8192;
 function sanitizeRpcError(raw) {
   const clean = redactCredentials(raw.replace(/\s+/g, " ").trim());
   return clipCodePoints(clean, 300);
+}
+function selectAssistantModel(message) {
+  const { responseModel } = message;
+  return responseModel !== void 0 && responseModel !== null && responseModel !== "" ? responseModel : message.model;
+}
+function boundedUsageIdentity(value) {
+  return typeof value === "string" && value.length <= 256 && value.isWellFormed() && Buffer.byteLength(value) <= 256 ? value : void 0;
+}
+function sanitizeUsageNote(value) {
+  const text2 = value.replace(/\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)/g, "");
+  const plain = stripVTControlCharacters(text2).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+  return clipCodePoints(redactCredentials(plain).trim(), 160).trimEnd().toWellFormed();
+}
+function usageNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function canonicalUsage(value) {
+  if (!isRecord(value) || !isRecord(value.cost)) return;
+  const { input, output, cacheRead, cacheWrite, totalTokens, cacheWrite1h, reasoning, imageOutput, cost } = value;
+  if (!usageNumber(input) || !usageNumber(output) || !usageNumber(cacheRead) || !usageNumber(cacheWrite) || !usageNumber(totalTokens) || !usageNumber(cost.input) || !usageNumber(cost.output) || !usageNumber(cost.cacheRead) || !usageNumber(cost.cacheWrite) || !usageNumber(cost.total)) return;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens,
+    ...usageNumber(cacheWrite1h) && { cacheWrite1h },
+    ...usageNumber(reasoning) && { reasoning },
+    ...usageNumber(imageOutput) && { imageOutput },
+    cost: {
+      input: cost.input,
+      output: cost.output,
+      cacheRead: cost.cacheRead,
+      cacheWrite: cost.cacheWrite,
+      total: cost.total,
+      ...typeof cost.totalFromProvider === "boolean" && { totalFromProvider: cost.totalFromProvider }
+    }
+  };
 }
 function previewToolArgs(args) {
   try {
@@ -9387,7 +9426,7 @@ function startupError(line) {
 function fitsPrompt(message) {
   return message.length < MAX_RECORD && Buffer.byteLength(JSON.stringify({ type: "prompt", id: "0".repeat(24), message })) <= MAX_RECORD;
 }
-function launchChild(options, progress, telemetry) {
+function launchChild(options, progress, telemetry, usage) {
   const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId: taskId2, depth, ancestors, persona, route, thinking } = options;
   const child = spawn(process.execPath, [
     piScript,
@@ -9427,7 +9466,7 @@ function launchChild(options, progress, telemetry) {
       LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors)
     }
   });
-  return new ChildRpcClient(child, progress, telemetry);
+  return new ChildRpcClient(child, progress, telemetry, usage);
 }
 var ChildRpcClient = class {
   #child;
@@ -9439,6 +9478,13 @@ var ChildRpcClient = class {
   #shutdown;
   #sequence = 0;
   #promptSent = false;
+  #usageOpen = false;
+  #stopError;
+  #drain;
+  #stdoutDrained = false;
+  get stdoutDrained() {
+    return this.#stdoutDrained;
+  }
   #settlement = "open";
   #ready = false;
   get pid() {
@@ -9450,7 +9496,7 @@ var ChildRpcClient = class {
   get settled() {
     return this.#terminal.promise;
   }
-  constructor(child, progress, telemetry) {
+  constructor(child, progress, telemetry, usage) {
     this.#child = child;
     this.settled.catch(() => {
     });
@@ -9471,16 +9517,21 @@ var ChildRpcClient = class {
     });
     child.on("error", () => this.#fail(new LarvaError("LARVA_CHILD_START_FAILED", "Could not launch the Pi child.")));
     child.stdin.on("error", () => {
-      if (this.#ready) this.#fail(protocol("Child RPC input closed."));
+      if (this.#ready && !this.#stopError) this.#fail(protocol("Child RPC input closed."));
     });
     child.once("exit", () => this.#exit.resolve());
-    const read = this.#read(progress, telemetry).catch((error) => {
-      readError = isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
-      if (this.#ready) this.#fail(readError);
+    const fault = (error) => {
+      readError ??= isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
+      if (this.#ready && !this.#stopError) this.#fail(readError);
+    };
+    this.#drain = this.#read(progress, telemetry, usage, fault).catch(fault).finally(() => {
+      this.#stdoutDrained = true;
+      this.#usageOpen = false;
+      if (this.#ready || this.#stopError) this.#fail(this.#stopError ?? readError ?? protocol("Child RPC stream closed."));
     });
     child.once("close", (code) => {
       this.#exit.resolve();
-      void read.then(() => {
+      void this.#drain.then(() => {
         const startup = !this.#ready && code !== null && code !== 0 ? diagnostic ?? (!discarding ? startupError(stderr) : void 0) : void 0;
         this.#fail(startup ?? readError ?? protocol("Child exited before RPC completed."));
       });
@@ -9497,93 +9548,112 @@ var ChildRpcClient = class {
     this.#settlement = "closed";
     this.#terminal.resolve();
   }
-  async #read(progress, telemetry) {
+  async #read(progress, telemetry, usage, fault) {
     const buffer = Buffer.allocUnsafe(MAX_RECORD);
     const decoder5 = new TextDecoder("utf-8", { fatal: true });
-    let used = 0;
+    let used = 0, discarding = false, faulted = false;
+    const reportFault = (error) => {
+      faulted = true;
+      fault(error);
+    };
     let assistantEnd;
     const captureAssistantEnd = (message, previous) => {
       const stopReason = message.stopReason ?? previous?.stopReason;
       const errorMessage = typeof message.errorMessage === "string" ? sanitizeRpcError(message.errorMessage) : stopReason === previous?.stopReason ? previous?.errorMessage : void 0;
       assistantEnd = { stopReason, errorMessage };
     };
+    const consume = (line) => {
+      const frame = JSON.parse(decoder5.decode(line));
+      if (!isRecord(frame) || typeof frame.type !== "string") throw protocol("Invalid frame.");
+      if (this.#usageOpen) usage(frame);
+      if (this.#stopError || this.#error || faulted) return;
+      if (frame.type === "larva_rpc_frame_error") {
+        throw protocol(isRecord(frame.error) && typeof frame.error.message === "string" ? sanitizeRpcError(frame.error.message) : "Invalid frame.");
+      }
+      if (frame.type === "larva_assistant_text_chunk") {
+        const request = typeof frame.id === "string" && this.#requests.get(frame.id);
+        if (!request) return;
+        if (!request.chunks || typeof frame.text !== "string") throw protocol("Invalid assistant text chunk.");
+        request.chunks.push(frame.text);
+        return;
+      }
+      if (frame.type === "response") {
+        if (typeof frame.id !== "string") return;
+        const request = this.#requests.get(frame.id);
+        if (!request) return;
+        if (frame.command !== request.type || typeof frame.success !== "boolean") throw protocol("Invalid response.");
+        if (frame.success && frame.data != null && !isRecord(frame.data)) throw protocol("Invalid response data.");
+        this.#requests.delete(frame.id);
+        if (!frame.success) {
+          const raw = typeof frame.error === "string" ? frame.error : "";
+          const compacting = request.type === "prompt" && /while\s+compaction\s+is\s+in\s+progress/i.test(raw);
+          const detail2 = sanitizeRpcError(raw);
+          request.reject(compacting ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.") : protocol(detail2 ? `Child rejected ${request.type}: ${detail2}` : `Child rejected ${request.type}.`));
+        } else {
+          const data = isRecord(frame.data) ? frame.data : {};
+          if (request.type === "prompt" && data.disposition !== "handled") this.#promptSent = true;
+          if (data.disposition === "started" && request.accepted) {
+            this.#settlement = "open";
+            assistantEnd = void 0;
+          }
+          if (data.disposition === "started" || data.disposition === "queued") request.accepted?.(data.disposition);
+          if (request.chunks && data.chunked === true && request.chunks.length) request.resolve({ text: request.chunks.join("") });
+          else if (request.chunks && (data.chunked === true || request.chunks.length)) request.reject(protocol("Incomplete assistant text response."));
+          else request.resolve(data);
+        }
+        this.#releaseSettlement();
+        return;
+      }
+      if (!this.#promptSent || this.#settlement === "closed") return;
+      telemetry(frame);
+      if (frame.type === "agent_settled") {
+        if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
+        if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
+        else if (assistantEnd?.stopReason === "error") {
+          const detail2 = assistantEnd.errorMessage;
+          this.#fail(new LarvaError("LARVA_CHILD_RUNTIME_FAILED", detail2 ? `Child assistant turn failed: ${detail2}` : "Child assistant turn failed."));
+        } else {
+          this.#settlement = "parked";
+          this.#releaseSettlement();
+        }
+      } else if (frame.type === "agent_start") assistantEnd = void 0;
+      else if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") captureAssistantEnd(frame.message);
+      else if (frame.type === "agent_end") {
+        const message = Array.isArray(frame.messages) && frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
+        if (isRecord(message)) captureAssistantEnd(message, assistantEnd);
+        progress();
+      } else if (["tool_execution_start", "tool_execution_update", "tool_execution_end", "larva_descendant_progress"].includes(frame.type)) progress();
+      else if (frame.type === "message_update" && isRecord(frame.assistantMessageEvent)) {
+        const e = frame.assistantMessageEvent;
+        if (e.type === "thinking_start" || e.type === "thinking_end" || ["text_delta", "thinking_delta", "toolcall_delta"].includes(String(e.type)) && typeof e.delta === "string" && e.delta.trim()) progress();
+      }
+    };
     for await (const chunk of this.#child.stdout) {
       for (let start = 0; start < chunk.length; ) {
-        const lf = chunk.indexOf(10, start);
-        const end = lf === -1 ? chunk.length : lf;
-        if (end - start > MAX_RECORD - used) throw protocol("Oversized frame.");
-        used += chunk.copy(buffer, used, start, end);
+        const lf = chunk.indexOf(10, start), end = lf === -1 ? chunk.length : lf;
+        if (!discarding && end - start > MAX_RECORD - used) {
+          discarding = true;
+          reportFault(protocol("Oversized frame."));
+        }
+        if (!discarding) used += chunk.copy(buffer, used, start, end);
         if (lf === -1) break;
         start = lf + 1;
-        const frame = JSON.parse(decoder5.decode(buffer.subarray(0, used)));
+        const line = buffer.subarray(0, used);
         used = 0;
-        if (!isRecord(frame) || typeof frame.type !== "string") throw protocol("Invalid frame.");
-        if (frame.type === "larva_rpc_frame_error") {
-          throw protocol(isRecord(frame.error) && typeof frame.error.message === "string" ? sanitizeRpcError(frame.error.message) : "Invalid frame.");
-        }
-        if (frame.type === "larva_assistant_text_chunk") {
-          const request = typeof frame.id === "string" && this.#requests.get(frame.id);
-          if (!request) continue;
-          if (!request.chunks || typeof frame.text !== "string") throw protocol("Invalid assistant text chunk.");
-          request.chunks.push(frame.text);
+        if (discarding) {
+          discarding = false;
           continue;
         }
-        if (frame.type === "response") {
-          if (typeof frame.id !== "string") continue;
-          const request = this.#requests.get(frame.id);
-          if (!request) continue;
-          if (frame.command !== request.type || typeof frame.success !== "boolean") throw protocol("Invalid response.");
-          if (frame.success && frame.data != null && !isRecord(frame.data)) throw protocol("Invalid response data.");
-          this.#requests.delete(frame.id);
-          if (!frame.success) {
-            const raw = typeof frame.error === "string" ? frame.error : "";
-            const compacting = request.type === "prompt" && /while\s+compaction\s+is\s+in\s+progress/i.test(raw);
-            const detail2 = sanitizeRpcError(raw);
-            request.reject(compacting ? new LarvaError("LARVA_SESSION_BUSY", "Child is compacting.") : protocol(detail2 ? `Child rejected ${request.type}: ${detail2}` : `Child rejected ${request.type}.`));
-          } else {
-            const data = isRecord(frame.data) ? frame.data : {};
-            if (request.type === "prompt" && data.disposition !== "handled") this.#promptSent = true;
-            if (data.disposition === "started" && request.accepted) {
-              this.#settlement = "open";
-              assistantEnd = void 0;
-            }
-            if (data.disposition === "started" || data.disposition === "queued") request.accepted?.(data.disposition);
-            if (request.chunks && data.chunked === true && request.chunks.length) request.resolve({ text: request.chunks.join("") });
-            else if (request.chunks && (data.chunked === true || request.chunks.length)) request.reject(protocol("Incomplete assistant text response."));
-            else request.resolve(data);
-          }
-          this.#releaseSettlement();
-          continue;
-        }
-        if (!this.#promptSent || this.#error || this.#settlement === "closed") continue;
-        telemetry(frame);
-        if (frame.type === "agent_settled") {
-          if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
-          if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
-          else if (assistantEnd?.stopReason === "error") {
-            const detail2 = assistantEnd.errorMessage;
-            this.#fail(new LarvaError("LARVA_CHILD_RUNTIME_FAILED", detail2 ? `Child assistant turn failed: ${detail2}` : "Child assistant turn failed."));
-          } else {
-            this.#settlement = "parked";
-            this.#releaseSettlement();
-          }
-        } else if (frame.type === "agent_start") assistantEnd = void 0;
-        else if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") captureAssistantEnd(frame.message);
-        else if (frame.type === "agent_end") {
-          const message = Array.isArray(frame.messages) && frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
-          if (isRecord(message)) captureAssistantEnd(message, assistantEnd);
-          progress();
-        } else if (["tool_execution_start", "tool_execution_update", "tool_execution_end", "larva_descendant_progress"].includes(frame.type)) progress();
-        else if (frame.type === "message_update" && isRecord(frame.assistantMessageEvent)) {
-          const e = frame.assistantMessageEvent;
-          if (e.type === "thinking_start" || e.type === "thinking_end" || ["text_delta", "thinking_delta", "toolcall_delta"].includes(String(e.type)) && typeof e.delta === "string" && e.delta.trim()) progress();
+        try {
+          consume(line);
+        } catch (error) {
+          reportFault(error);
         }
       }
     }
-    if (this.#ready) this.#fail(protocol("Child RPC stream closed."));
   }
   async #command(type, fields = {}, timeoutMs = 3e4, accepted) {
-    if (this.#error) throw this.#error;
+    if (this.#error || this.#stopError) throw this.#error ?? this.#stopError;
     if (accepted && this.#settlement === "closed") throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     if (timeoutMs <= 0) throw protocol(`Child ${type} timed out.`);
     const id = String(++this.#sequence);
@@ -9595,6 +9665,7 @@ var ChildRpcClient = class {
     try {
       this.#child.stdin.write(`${line}
 `);
+      if (type === "prompt") this.#usageOpen = true;
       return await response.promise;
     } finally {
       clearTimeout(timer);
@@ -9639,27 +9710,31 @@ var ChildRpcClient = class {
     return text2;
   }
   stop(abort) {
-    this.#fail(abort ? new LarvaError("LARVA_CHILD_CANCELLED", "Child is stopping.") : protocol("Child RPC is closing."));
-    return this.#shutdown ??= this.#stop(abort).catch(() => false);
+    const error = this.#stopError ??= abort ? new LarvaError("LARVA_CHILD_CANCELLED", "Child is stopping.") : protocol("Child RPC is closing.");
+    return this.#shutdown ??= this.#stop(abort).catch(() => false).then((drained) => {
+      if (!drained) this.#fail(error);
+      return drained;
+    });
   }
   async #stop(abort) {
     const child = this.#child;
     if (abort && child.stdin.writable) child.stdin.write('{"type":"abort"}\n');
     child.stdin.end();
-    const exited = async () => {
-      if (this.exited) return true;
+    const withinGrace = async (done) => {
       let timer;
       try {
-        return await Promise.race([this.#exit.promise.then(() => true), new Promise((r) => {
+        return await Promise.race([done.then(() => true), new Promise((r) => {
           timer = setTimeout(() => r(false), GRACE_MS);
         })]);
       } finally {
         clearTimeout(timer);
       }
     };
-    if (await exited()) return true;
-    child.kill("SIGKILL");
-    return exited();
+    if (!this.exited && !await withinGrace(this.#exit.promise)) {
+      child.kill("SIGKILL");
+      if (!await withinGrace(this.#exit.promise)) return false;
+    }
+    return this.#stdoutDrained || withinGrace(this.#drain);
   }
 };
 
@@ -10233,6 +10308,37 @@ function applyTelemetry(run, frame) {
       return false;
   }
 }
+var USAGE_IDS = 4096;
+var RELOAD_USAGE_LIMIT = 1024;
+function appendUsage(binding, record2) {
+  try {
+    binding.appendUsage?.(record2);
+  } catch {
+  }
+}
+function mergedUsage(a, b) {
+  const optionalSum = (x, y) => x === void 0 && y === void 0 ? void 0 : (x ?? 0) + (y ?? 0);
+  const cacheWrite1h = optionalSum(a.cacheWrite1h, b.cacheWrite1h), reasoning = optionalSum(a.reasoning, b.reasoning), imageOutput = optionalSum(a.imageOutput, b.imageOutput);
+  if ([cacheWrite1h, reasoning, imageOutput].some((n) => n !== void 0 && !Number.isFinite(n))) return;
+  return canonicalUsage({
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    totalTokens: a.totalTokens + b.totalTokens,
+    cacheWrite1h,
+    reasoning,
+    imageOutput,
+    cost: {
+      input: a.cost.input + b.cost.input,
+      output: a.cost.output + b.cost.output,
+      cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+      cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+      total: a.cost.total + b.cost.total,
+      totalFromProvider: a.cost.totalFromProvider
+    }
+  });
+}
 var reloadFleet = /* @__PURE__ */ Symbol.for("pi-larva.reload-fleet.v1");
 var Fleet = class {
   active = /* @__PURE__ */ new Map();
@@ -10240,6 +10346,7 @@ var Fleet = class {
   failures = [];
   observers = /* @__PURE__ */ new Set();
   callbacks = /* @__PURE__ */ new Map();
+  usageQueue = [];
   activity = /* @__PURE__ */ new WeakMap();
   sequence = 0;
   binding;
@@ -10268,6 +10375,7 @@ var SubagentSupervisor = class {
   }
   adoptReloadSource(source) {
     const fleet = source[reloadFleet]();
+    fleet.usageQueue ??= [];
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
@@ -10310,6 +10418,9 @@ var SubagentSupervisor = class {
     fleet.reloading = false;
     const session = binding.childSession;
     if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
+    for (const { sessionKey, record: record2 } of fleet.usageQueue.splice(0)) {
+      if (!fleet.closing && fleet.binding === binding && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record2);
+    }
     this.#deliver();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
@@ -10500,6 +10611,62 @@ var SubagentSupervisor = class {
       abort?.[Symbol.dispose]();
     }
   }
+  #attributeUsage(run, frame) {
+    const fleet = this.#fleet, sessionKey = run.parent;
+    if (fleet.closing || sessionKey === void 0 || sessionKey !== fleet.sessionKey) return;
+    const persona = run.s.persona_id;
+    let source, note = persona, id;
+    let rawModel;
+    if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") {
+      source = frame.message;
+      rawModel = selectAssistantModel(source);
+    } else if (frame.type === "entry_appended" && isRecord(frame.entry) && frame.entry.type === "usage") {
+      source = frame.entry;
+      id = boundedUsageIdentity(source.id);
+      const kind = boundedUsageIdentity(source.kind);
+      if (!id?.trim() || !kind?.trim() || run.usageIds?.has(id)) return;
+      const childNote = typeof source.note === "string" ? sanitizeUsageNote(source.note) : "";
+      note = kind === "subagent" ? childNote ? `${persona}/${childNote}` : persona : `${persona} (${sanitizeUsageNote(kind)})`;
+      rawModel = source.model;
+    } else return;
+    const provider = boundedUsageIdentity(source.provider)?.trim(), model = boundedUsageIdentity(rawModel)?.trim();
+    const usage = canonicalUsage(source.usage);
+    if (!provider || !model || !usage || ![
+      usage.input,
+      usage.output,
+      usage.cacheRead,
+      usage.cacheWrite,
+      usage.totalTokens,
+      usage.cacheWrite1h,
+      usage.reasoning,
+      usage.imageOutput,
+      usage.cost.total
+    ].some((n) => n !== void 0 && n > 0)) return;
+    if (id !== void 0) {
+      const ids = run.usageIds ??= /* @__PURE__ */ new Set();
+      if (ids.size === USAGE_IDS) ids.delete(ids.values().next().value);
+      ids.add(id);
+    }
+    const record2 = { kind: "subagent", provider, model, usage, note: sanitizeUsageNote(note) };
+    if (!fleet.reloading) {
+      if (fleet.binding?.sessionKey === sessionKey) appendUsage(fleet.binding, record2);
+      return;
+    }
+    const queue = fleet.usageQueue;
+    if (queue.length === RELOAD_USAGE_LIMIT) {
+      const tail = queue[queue.length - 1];
+      const previous = tail.record;
+      if (tail.sessionKey === sessionKey && previous.provider === provider && previous.model === model && previous.note === record2.note && previous.usage.cost.totalFromProvider === usage.cost.totalFromProvider) {
+        const combined = mergedUsage(previous.usage, usage);
+        if (combined) {
+          tail.record = { ...previous, usage: combined };
+          return;
+        }
+      }
+      queue.shift();
+    }
+    queue.push({ sessionKey, record: record2 });
+  }
   #interaction(s, direction, kind, redacted, created_at, uplink_id) {
     const entries = s.interactions ?? [];
     s.interactions = [...entries.slice(-24), {
@@ -10542,7 +10709,7 @@ var SubagentSupervisor = class {
     await this.#observe(() => (result2 = completionOutput(run.s, previous)) !== void 0, void 0, signal);
     return result2;
   }
-  async send(input, surface = "mcp", signal) {
+  async send(input, surface = "mcp", signal, capturePersona) {
     keys(input, ["task_id", "message", "expected_run_epoch", "delivery", ...surface === "mcp" ? ["wait_for_completion"] : []]);
     const { task_id, message, expected_run_epoch, delivery = "steer", wait_for_completion } = input;
     this.#taskSyntax(task_id);
@@ -10561,6 +10728,7 @@ var SubagentSupervisor = class {
       }
     };
     check();
+    capturePersona?.(run.s.persona_id);
     const submit = async () => {
       check();
       const previous = run.s.pending_input?.uplink_id;
@@ -10680,24 +10848,29 @@ var SubagentSupervisor = class {
       }
       await lease.markSpawning(box.root);
       check();
-      const rpc = run.rpc = launchChild({
-        piScript: installation.path,
-        extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
-        preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)),
-        extensionSources: box.extension_sources,
-        env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile },
-        home,
-        basePiAgentDir,
-        capsule: box.root,
-        agentDir: box.agent_dir,
-        cwd: s.cwd,
-        taskId: id,
-        depth: chain.depth + 1,
-        ancestors: chain.ancestors,
-        persona: spec.id,
-        route,
-        thinking: spec.thinking
-      }, progress, telemetry);
+      const rpc = run.rpc = launchChild(
+        {
+          piScript: installation.path,
+          extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
+          preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)),
+          extensionSources: box.extension_sources,
+          env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile },
+          home,
+          basePiAgentDir,
+          capsule: box.root,
+          agentDir: box.agent_dir,
+          cwd: s.cwd,
+          taskId: id,
+          depth: chain.depth + 1,
+          ancestors: chain.ancestors,
+          persona: spec.id,
+          route,
+          thinking: spec.thinking
+        },
+        progress,
+        telemetry,
+        (frame) => this.#attributeUsage(run, frame)
+      );
       if (rpc.pid === void 0) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
       const child = await captureProcessIdentity(rpc.pid);
       await lease.markRunning(child ?? rpc.pid);
@@ -10751,6 +10924,8 @@ var SubagentSupervisor = class {
             const rpc = run.rpc;
             if (box && rpc && stopping && (failure || run.abort)) await terminateDescendants(home, box.root, rpc, stopping);
             if (stopping && !await stopping && !rpc?.exited) throw new Error("Unconfirmed child exit.");
+            if (rpc && !rpc.stdoutDrained) throw new Error("Unconfirmed child stdout drain.");
+            run.usageIds = void 0;
             if (box && !(await inspectCapsule(home, box.root, rpc?.pid, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
             exitConfirmed = true;
           }
@@ -10863,8 +11038,9 @@ var SubagentSupervisor = class {
     this.#touch(run.s);
     this.#notify();
   }
-  #lookup(id) {
-    return this.#fleet.active.get(id)?.s ?? this.#fleet.outbox.lookup(id);
+  #lookup(id, epoch) {
+    const active = this.#fleet.active.get(id)?.s;
+    return active && (epoch === void 0 || active.run_epoch === epoch) ? active : this.#fleet.outbox.lookup(id, epoch);
   }
   async #admitExactHandle(id) {
     this.#taskSyntax(id);
@@ -10878,8 +11054,7 @@ var SubagentSupervisor = class {
   }
   async pinned(taskId2, epoch) {
     await this.#admitExactHandle(taskId2);
-    const s = this.#fleet.active.get(taskId2)?.s;
-    const row = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId2, epoch);
+    const row = this.#lookup(taskId2, epoch);
     return row ? structuredClone(row) : { task_id: taskId2, run_epoch: epoch, output_state: "evicted" };
   }
   readRunTextSlice = async (query) => {
@@ -10976,7 +11151,7 @@ var SubagentSupervisor = class {
     const result2 = { runs, ready, timed_out: !captured, ...paused && { awaiting_input: true } };
     return surface === "pi" ? result2 : mcpWaitOutput(result2);
   }
-  async cancel(input) {
+  async cancel(input, capturePersona) {
     keys(input, ["task_ids", "reason", "expected_run_epochs"]);
     this.#ids(input.task_ids);
     if (typeof input.reason !== "string" || !input.reason.trim() || [...input.reason].length > 500) bad("Invalid cancel reason.");
@@ -10994,6 +11169,10 @@ var SubagentSupervisor = class {
     const results = await Promise.all(input.task_ids.map(async (task_id) => {
       const run = this.#fleet.active.get(task_id), s = this.#lookup(task_id);
       const epoch = guards.get(task_id);
+      if (capturePersona) {
+        const matched = epoch === void 0 ? s : this.#lookup(task_id, epoch);
+        if (matched) capturePersona(task_id, matched.persona_id);
+      }
       if (!s) return { task_id, outcome: "not_found" };
       if (!run || epoch !== void 0 && epoch !== s.run_epoch) return { task_id, outcome: "already_terminal" };
       const terminal = isTerminal(s.status);
@@ -11031,6 +11210,11 @@ var SubagentSupervisor = class {
     }
     return counts;
   }
+  /** Capture the exact owned target for confirmation without consulting its transcript. */
+  ownedRun(taskId2) {
+    const s = this.#fleet.active.get(taskId2)?.s;
+    if (s) return { task_id: s.task_id, run_epoch: s.run_epoch, persona_id: s.persona_id, status: s.status };
+  }
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
   captureFleet() {
     return [...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch }));
@@ -11061,6 +11245,7 @@ var SubagentSupervisor = class {
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown() {
     this.#fleet.closing = true;
+    this.#fleet.usageQueue.length = 0;
     const owned = [...this.#fleet.active.values()];
     const cleanup = owned.map(async (run) => {
       const wasClosingNormally = run.s.status === "success" && !run.abort;
@@ -11102,6 +11287,18 @@ import { createHash as createHash4 } from "node:crypto";
 import { constants as constants10 } from "node:fs";
 import { lstat as lstat10, open as open7, realpath as realpath7 } from "node:fs/promises";
 import { basename as basename12, dirname as dirname12, isAbsolute as isAbsolute5 } from "node:path";
+
+// src/runtime/session-context.ts
+var PERSONA_COMMIT = "larva-active-persona-commit";
+function entryData(entry, customType) {
+  if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isPlainObject(entry.data)) return entry.data;
+}
+function personaCommit(entry) {
+  const data = entryData(entry, PERSONA_COMMIT);
+  if (data?.schema_version === 1 && Object.keys(data).length === 4 && (data.source === "user" || data.source === "tool" || data.source === "startup") && (data.persona_id === null ? data.spec_digest === null : isValidPersonaId(data.persona_id) && typeof data.spec_digest === "string" && /^sha256:[0-9a-f]{64}$/.test(data.spec_digest))) return data;
+}
+
+// src/activity/inspector.ts
 var READ_BYTES = 64 * 1024;
 var HEADER_BYTES = 1024 * 1024;
 var RECORD_BYTES = 8 * 1024 * 1024;
@@ -11306,7 +11503,7 @@ function resultPreview(content, details, isError) {
 function callMatches(call, q) {
   return (q.callIndex === void 0 || q.callIndex === call.index) && (q.entryId === void 0 || q.entryId === call.location.entry_id);
 }
-async function readSnapshot(file, size, q, prior) {
+async function readSnapshot(file, size, q, prior, display, displayEnd = size) {
   const base = q.page?.base ?? 0;
   const byId = /* @__PURE__ */ new Map();
   const diagnostics = [];
@@ -11325,8 +11522,13 @@ async function readSnapshot(file, size, q, prior) {
   const inRange = (time) => q.since === void 0 && q.until === void 0 || time !== void 0 && (q.since === void 0 || time >= q.since) && (q.until === void 0 || time <= q.until);
   let sessionId, selectedCall, argsValue;
   let selectedResult;
-  const accept = (parts2, location) => {
-    const bytes = parts2.length === 1 ? parts2[0] : parts2.length > 1 ? Buffer.concat(parts2, location.line_byte_length) : void 0;
+  const capturePersona = (row) => {
+    if (display && isRecord(row) && row.type === "custom") {
+      const commit = personaCommit(row);
+      if (commit) display.session_persona_id = typeof commit.persona_id === "string" ? commit.persona_id : void 0;
+    }
+  };
+  const accept = (bytes, location) => {
     const parsed = bytes ? record(bytes) : { kind: "oversized_record", message: "Record exceeds the inspection byte limit." };
     if (!("value" in parsed)) {
       if (location.line_number === 1) invalidSession("Invalid Pi session header.");
@@ -11343,7 +11545,10 @@ async function readSnapshot(file, size, q, prior) {
       diagnose("malformed_record", "Record must be an object.", location);
       return;
     }
-    if (row.type !== "message") return;
+    if (row.type !== "message") {
+      capturePersona(row);
+      return;
+    }
     const m = row.message;
     if (!isRecord(m)) {
       diagnose("malformed_record", "Missing message payload.", location);
@@ -11418,35 +11623,54 @@ async function readSnapshot(file, size, q, prior) {
       }
     } else diagnose("malformed_record", "Tool result requires an ID, name, content and an optional boolean error marker.", location);
   };
-  let pos = 0, end = 0, line = 0, pending = 0, sawPrior = !prior, sawBase = base === 0;
-  let parts = [];
-  q.signal?.throwIfAborted();
-  while (pos < size) {
-    const buffer = Buffer.allocUnsafe(Math.min(READ_BYTES, size - pos));
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, pos);
+  let end = 0, line = 0, sawPrior = !prior, sawBase = base === 0;
+  const scan = async (start, limit, displayOnly) => {
+    let pending2 = 0;
+    let parts = [];
     q.signal?.throwIfAborted();
-    if (bytesRead === 0) stale();
-    const chunk = buffer.subarray(0, bytesRead);
-    for (let from = 0; from < bytesRead; ) {
-      const nl = chunk.indexOf(10, from);
-      const next = nl === -1 ? bytesRead : nl + 1;
-      const piece = chunk.subarray(from, next);
-      pending += piece.length;
-      if (pending <= (line === 0 ? HEADER_BYTES + 1 : RECORD_BYTES)) parts.push(piece);
-      else parts = [];
-      if (nl !== -1) {
-        const location = { byte_offset: end, line_number: ++line, line_byte_length: pending };
-        end = pos + next;
-        if (end === base) sawBase = true;
-        if (end === prior?.end) sawPrior = true;
-        accept(parts, location);
-        pending = 0;
-        parts = [];
+    for (let pos = start; pos < limit; ) {
+      const buffer = Buffer.allocUnsafe(Math.min(READ_BYTES, limit - pos));
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, pos).catch((error) => {
+        if (!displayOnly) throw error;
+        return { bytesRead: 0 };
+      });
+      q.signal?.throwIfAborted();
+      if (bytesRead === 0) {
+        if (displayOnly) break;
+        stale();
       }
-      from = next;
+      const chunk = buffer.subarray(0, bytesRead);
+      for (let from = 0; from < bytesRead; ) {
+        const nl = chunk.indexOf(10, from);
+        const next = nl === -1 ? bytesRead : nl + 1;
+        const piece = chunk.subarray(from, next);
+        pending2 += piece.length;
+        if (pending2 <= (line === 0 ? HEADER_BYTES + 1 : RECORD_BYTES)) parts.push(piece);
+        else parts = [];
+        if (nl !== -1) {
+          const bytes = parts.length === 1 ? parts[0] : parts.length > 1 ? Buffer.concat(parts, pending2) : void 0;
+          if (displayOnly) {
+            if (bytes) {
+              const parsed = record(bytes);
+              if ("value" in parsed) capturePersona(parsed.value);
+            }
+          } else {
+            const location = { byte_offset: end, line_number: ++line, line_byte_length: pending2 };
+            end = pos + next;
+            if (end === base) sawBase = true;
+            if (end === prior?.end) sawPrior = true;
+            accept(bytes, location);
+          }
+          pending2 = 0;
+          parts = [];
+        }
+        from = next;
+      }
+      pos += bytesRead;
     }
-    pos += bytesRead;
-  }
+    return pending2;
+  };
+  const pending = await scan(0, size, false);
   if (!sawPrior) stale();
   if (!sawBase) badInput("Cursor base is not a recorded line boundary.");
   if (!sessionId) invalidSession("No complete Pi session header.");
@@ -11455,6 +11679,7 @@ async function readSnapshot(file, size, q, prior) {
     "Pending tail has no terminating newline.",
     { byte_offset: end, line_number: line + 1, line_byte_length: pending }
   );
+  if (display && size < displayEnd) await scan(size, displayEnd, true);
   return { sessionId, end, byId, argsValue, selectedResult, diagnosticCount, diagnostics };
 }
 function diagnosticsFor(snapshot) {
@@ -11572,7 +11797,7 @@ function detail(snapshot, source, q) {
   };
   return response;
 }
-function listing(snapshot, source, q) {
+function listing(snapshot, source, q, display) {
   const base = q.page?.base ?? 0, after = q.page?.after;
   let eligible = 0, sawAfter = !after;
   const selected = [];
@@ -11591,6 +11816,7 @@ function listing(snapshot, source, q) {
   }
   if (!sawAfter) badInput("Cursor position does not identify a matching recorded call.");
   const more = q.page !== void 0 && eligible > selected.length;
+  if (display) display.items = [];
   const items = selected.map(({ call, count }) => {
     const item = {
       call_id: call.id,
@@ -11605,6 +11831,16 @@ function listing(snapshot, source, q) {
       item.result_selection = "Use exact call lookup with result_index.";
     } else if (resultCandidates === 0) item.result_state = missingResult(snapshot);
     else Object.assign(item, call.results[0].preview);
+    if (display?.items) {
+      const callTime = call.messageTime;
+      const resultTime = resultCandidates === 1 ? call.results[0]?.messageTime : void 0;
+      const elapsed = callTime !== void 0 && resultTime !== void 0 ? resultTime - callTime : NaN;
+      display.items.push({
+        tool_name: call.name,
+        ...call.timestamp !== void 0 && { call_timestamp: call.timestamp },
+        ...Number.isFinite(elapsed) && elapsed >= 0 && { duration_ms: elapsed }
+      });
+    }
     return item;
   });
   return { status: "success", items, has_more: more, cursor: encode({
@@ -11614,7 +11850,10 @@ function listing(snapshot, source, q) {
     after: more ? selected.at(-1)?.position : void 0
   }), ...diagnosticsFor(snapshot) };
 }
-async function inspectSubagentActivity(larvaHome, input) {
+function inspectSubagentActivity(larvaHome, input) {
+  return inspectActivity(larvaHome, input);
+}
+async function inspectActivity(larvaHome, input, display) {
   let signal;
   try {
     const q = parse2(input);
@@ -11638,12 +11877,13 @@ async function inspectSubagentActivity(larvaHome, input) {
       const identity = hash(JSON.stringify([target, String(initial.dev), String(initial.ino)]));
       const prior = q.version ?? q.page;
       if (prior && (prior.file !== identity || BigInt(prior.end) > initial.size)) stale();
-      const size = q.version?.end ?? (q.page?.after ? q.page.end : Number(initial.size));
+      const displayEnd = Number(initial.size);
+      const size = q.version?.end ?? (q.page?.after ? q.page.end : displayEnd);
       if (!uint(size)) invalidSession("Session size exceeds the supported byte offset range.");
-      const snapshot = await readSnapshot(file, size, q, prior);
+      const snapshot = await readSnapshot(file, size, q, prior, display, uint(displayEnd) ? displayEnd : size);
       const source = { file: identity, end: snapshot.end };
       signal?.throwIfAborted();
-      response = q.callId !== void 0 ? detail(snapshot, source, q) : listing(snapshot, source, q);
+      response = q.callId !== void 0 ? detail(snapshot, source, q) : listing(snapshot, source, q, display);
     } finally {
       await file.close();
     }
@@ -13136,7 +13376,7 @@ function createMcpTools(supervisor, personas, maxMessageBytes2) {
 }
 
 // src/mcp-server.ts
-var versions = ["2026-07-28", "2025-11-25"];
+var versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 var resourcePageSize = 50;
 var maxMessageBytes = 8 * 1024 * 1024;
 var maxIdBytes = 1024;

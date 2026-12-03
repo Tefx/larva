@@ -7,7 +7,7 @@ import { isTerminal } from "../runtime/outbox.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
-import { centeredOverlay, fieldLines, modalFrame, shortTaskId, terminalLines, terminalText } from "./pi-tui-chrome.ts";
+import { centeredOverlay, fieldLines, modalFrame, subagentIdentities, terminalLines, terminalText } from "./pi-tui-chrome.ts";
 
 type Row = RunSnapshot | DiskSessionSummary;
 const scopes = ["Active", "Recent", "Disk"] as const;
@@ -212,7 +212,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
       };
       const unavailable = () => loadError ?? (!snapshot ? "Loading…" : selected
         ? "Selected run no longer in this scope. Press s to select another." : "No subagent sessions in this scope.");
-      const detailLines = (current: Row, inner: number, compact: boolean) => {
+      const detailLines = (current: Row, identity: string, inner: number, compact: boolean) => {
         const rule = (title: string) => compact ? [] : [accent(`─ ${title} ${"─".repeat(Math.max(0, inner - visibleWidth(title) - 3))}`)];
         const fields = (...pairs: [string, string | undefined][]) => pairs.flatMap(([label, value]) => fieldLines(label, value ?? "—", inner, accent, 16));
         const run = "run_epoch" in current ? current : undefined;
@@ -220,17 +220,19 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         switch (activeTab()) {
           case "Summary": return [
             ...(run?.pending_input ? fieldLines("Pending input", run.pending_input.message, inner, text => theme.fg("warning", theme.bold(text)), 16) : []),
-            ...rule("Run"), ...("run_epoch" in current ? fields(["Status", `${current.status} · ${current.phase}`], ["Persona", current.persona_id],
-              ["Route", `${current.model ?? "unknown"} · thinking: ${current.thinking ?? "unknown"}`]) : fields(["Status", diskStatus(current)])),
+            ...rule("Run"), ...("run_epoch" in current ? fields(["Status", `${current.status} · ${current.phase}`], ["Persona", identity],
+              ["Route", `${current.model ?? "unknown"} · thinking: ${current.thinking ?? "unknown"}`])
+              : fields(["Status", diskStatus(current)], ["Session", identity])),
             ...rule("Prompt"), ...fields(["Task", run?.task_preview ?? "Open the Prompt tab"]),
             ...rule("Result"), ...fields(["Output", run?.output_state.replaceAll("_", " ")], ["Tool calls", run && String(run.tool_call_count)]),
             ...(run?.active_tool ? fields(["Live tool", `${run.active_tool.name} (${run.active_tool.status})`]) : []),
             ...(run?.error ? fields(["Error", run.error.message]) : []),
-            ...rule("Metadata"), ...location(),
           ];
           case "Metadata": return [...rule("Metadata"), ...location(), ...("run_epoch" in current
-            ? fields(["Epoch", current.run_epoch], ["Started", current.started_at], ["Updated", current.updated_at])
-            : fields(["Session", diskStatus(current)], ["Path status", current.cwd_exists ? "Present" : "Missing workspace"]))];
+            ? fields(["Epoch", current.run_epoch], ["Started", current.started_at])
+            : fields(["Path status", current.cwd_exists ? "Present" : "Missing workspace"])),
+            ...fields(["Updated", current.updated_at]), ...(run?.full_output_artifact
+              ? fields(["Artifact", `${run.full_output_artifact.path} (${run.full_output_artifact.bytes} bytes)`]) : [])];
           case "Timeline": {
             if (segment) {
               const page = segment.kind === "page" ? segment.page : undefined;
@@ -284,7 +286,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         render(width) {
           const frame = modalFrame(width, tui.terminal.rows, 90);
           const { inner, room } = frame;
-          const active = row(), list = rows(), index = list.findIndex(item => key(item) === selected);
+          const list = rows(), index = list.findIndex(item => key(item) === selected), active = list[index];
           const tail = mode === "detail" && activeTab() === "Timeline" && !recorded ? following ? "Following tail" : "Tail paused" : "";
           const scopeName = exact ? "Task" : scopes[scope];
           const title = `Larva subagent log · ${scopeName}${room < 4 && mode === "detail" ? ` · ${tail || activeTab()}` : ""}`;
@@ -326,27 +328,36 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           let range = "";
           if (mode === "selector" && list.length && !loadError) {
             const first = Math.max(0, Math.min(index - Math.floor(viewport / 2), list.length - viewport));
-            for (const item of list.slice(first, first + viewport)) {
+            const labels = subagentIdentities(list);
+            // Use the whole batch for collision suffixes, even when only one row is visible.
+            let compactLabels: string[] | undefined;
+            for (const [i, item] of list.slice(first, first + viewport).entries()) {
               const button = actionFor(item);
               const isRun = "run_epoch" in item;
-              const text = isRun ? `${time(item.started_at)} ${terminalText(item.persona_id)}${progressTag(item)} · ${terminalText(item.task_preview || item.phase)}`
-                : `${time(item.updated_at)} ${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} · ${terminalText(item.cwd)}`;
+              const clock = `${time(isRun ? item.started_at : item.updated_at)} `;
+              const tail = isRun ? `${progressTag(item)} · ${terminalText(item.task_preview || item.phase)}`
+                : ` ${terminalText(item.lock_state)} · ${terminalText(item.cwd)}`;
               const selectedRow = item === active;
-              const head = (selectedRow ? "› " : "  ") + (button ? `[${button}] ` : "");
+              const cursor = selectedRow ? "› " : "  ";
+              const head = cursor + (button ? `[${button}] ` : "");
               const badge = isRun ? statusBadge(item) : undefined;
-              const label = (selectedRow ? accent(head) : head)
-                + (badge ? theme.fg(badge.color, selectedRow ? theme.bold(badge.badge) : badge.badge) : "")
+              const handle = labels[first + i];
+              const normal = visibleWidth(head + (badge?.badge ?? "") + clock + handle) <= inner;
+              const text = normal ? clock + handle + tail : (compactLabels ??= subagentIdentities(list, Math.max(1, inner - 2)))[first + i];
+              const prefix = normal ? head : inner > 2 ? cursor : "";
+              const label = (selectedRow ? accent(prefix) : prefix)
+                + (normal && badge ? theme.fg(badge.color, selectedRow ? theme.bold(badge.badge) : badge.badge) : "")
                 + (selectedRow ? accent(text) : text);
               const headWidth = visibleWidth(head);
               hitRows.set(frame.top + lines.length, { row: item, start: frame.inset,
                 end: frame.inset + Math.min(visibleWidth(label), inner),
-                actionEnd: button && headWidth <= inner ? frame.inset + headWidth - 1 : 0 });
+                actionEnd: normal && button ? frame.inset + headWidth - 1 : 0 });
               lines.push(label);
             }
             if (list.length > viewport) range = ` · ${Math.max(0, index + 1)}/${list.length}`;
           } else {
             const content = mode === "failures" ? failures.length ? failureLines() : ["No startup failures."]
-              : mode === "detail" && active && !loadError ? detailLines(active, inner, room < 3)
+              : mode === "detail" && active && !loadError ? detailLines(active, subagentIdentities(list)[index], inner, room < 3)
               : [...terminalLines(unavailable(), inner), ...failureLines()];
             const max = Math.max(0, content.length - viewport);
             const follow = mode === "detail" && active && activeTab() === "Timeline" && following && !recorded && !loadError;

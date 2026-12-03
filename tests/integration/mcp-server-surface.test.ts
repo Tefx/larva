@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
 import { compile } from "@earendil-works/pi-schema";
 import { inspectSubagentActivity, mcpActivityResult } from "../../src/activity/inspector.ts";
 import { LarvaError, toErrorEnvelope } from "../../src/core/errors.ts";
@@ -194,9 +195,17 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
     assert.deepEqual(Buffer.from(initialized.instructions), skill);
     assert.equal(initialized.serverInfo.version, version);
     assert.equal(initialized.protocolVersion, "2025-11-25");
-    for (const protocolVersion of ["2026-07-28", "unsupported"]) {
-      assert.equal((await c.request("initialize", { ...init, protocolVersion })).result.protocolVersion, "2026-07-28");
+    const { protocolVersion: fallback, ...client } = init;
+    for (const protocolVersion of ["2025-06-18", "2025-03-26", "2024-11-05"]) {
+      assert.equal((await c.request("initialize", { ...client, protocolVersion })).result.protocolVersion, protocolVersion);
     }
+    for (const protocolVersion of ["2026-07-28", "2099-01-01", "unsupported", null, undefined]) {
+      // JSON serialization omits the field when undefined.
+      assert.equal((await c.request("initialize", { ...client, protocolVersion })).result.protocolVersion, fallback);
+    }
+    const discover = await c.request("server/discover");
+    assert.deepEqual(discover.error, { code: -32601, message: "Method not found" });
+    assert.equal(discover.result, undefined);
     assert.deepEqual(initialized.capabilities, { tools: {}, resources: {} });
     const { result: { tools } } = await c.request("tools/list");
     const model = ["larva_personas", "larva_subagent", "larva_subagent_send", "larva_subagent_wait", "larva_subagent_status", "larva_subagent_activity", "larva_subagent_cancel"];
@@ -684,6 +693,32 @@ test("MCP roots bridge uses the initiating framing and requires one usable works
     assert.equal((await c.exit).code, 0);
     await disconnected;
   });
+}));
+
+test("Pi MCP client negotiates stateful stdio and spawns in its advertised root", () => fixture(async f => {
+  const protocolVersion = "2024-11-05";
+  const client = new McpClient({
+    name: "larva-test", version: "1", protocolVersion, requestTimeoutMs: 7000,
+    roots: [{ uri: pathToFileURL(f.work).href }],
+  });
+  const transport = new StdioTransport({
+    command: process.execPath, args: [join(repo, "dist", "cli.mjs"), "mcp"], cwd: f.host,
+    inheritEnv: false,
+    env: Object.fromEntries(Object.entries(f.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+  });
+  try {
+    assert.equal((await client.connect(transport)).protocolVersion, protocolVersion);
+    const { isError, structuredContent } = await client.callTool("larva_subagent", {
+      ...input, task: "complete-from-root", wait_for_completion: true,
+    });
+    assert.equal(isError, false, JSON.stringify(structuredContent));
+    assert.ok(isRecord(structuredContent));
+    assert.equal(structuredContent.status, "success");
+    assert.equal(structuredContent.result_text, "result: complete-from-root");
+    assert.ok(typeof structuredContent.task_id === "string");
+    const [header] = (await readFile(structuredContent.task_id, "utf8")).split("\n", 1);
+    assert.equal(JSON.parse(header).cwd, f.work);
+  } finally { await client.close(); }
 }));
 
 test("MCP panel pages disk sessions and merges live epochs into active and recent replies", () => fixture(async f => {

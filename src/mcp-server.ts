@@ -14,7 +14,8 @@ import { CODEX_INITIALIZE_INSTRUCTIONS, CODEX_PERSONA_URI_TEMPLATE, parsePersona
 import { CODEX_PANEL_DISPLAY_MODES, CODEX_PANEL_URI, renderCodexPanelHtml } from "./ui/codex-panel-html.ts";
 import { CODEX_WIDGET_DISPLAY_MODES, CODEX_WIDGET_URI, renderCodexWidgetHtml } from "./ui/codex-widget-html.ts";
 
-const versions = ["2026-07-28", "2025-11-25"];
+// Newest stateful revision first: it is also the initialize fallback.
+const versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const resourcePageSize = 50;
 const maxMessageBytes = 8 * 1024 * 1024;
 const maxIdBytes = 1024;

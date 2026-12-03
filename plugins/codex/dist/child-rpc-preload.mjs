@@ -26,6 +26,60 @@ function redactCredentials(text) {
   return text.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@").replace(SECRET_ASSIGNMENT, "[REDACTED]").replace(/\b(?:Bearer|Basic)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{16,}/gi, "[REDACTED]");
 }
 
+// src/runtime/child-rpc-client.ts
+import { spawn } from "node:child_process";
+import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+
+// src/core/errors.ts
+import { types } from "node:util";
+
+// src/core/paths.ts
+import { Buffer as Buffer2 } from "node:buffer";
+import { homedir } from "node:os";
+import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+
+// src/runtime/child-rpc-client.ts
+function selectAssistantModel(message) {
+  const { responseModel } = message;
+  return responseModel !== void 0 && responseModel !== null && responseModel !== "" ? responseModel : message.model;
+}
+function boundedUsageIdentity(value) {
+  return typeof value === "string" && value.length <= 256 && value.isWellFormed() && Buffer.byteLength(value) <= 256 ? value : void 0;
+}
+function sanitizeUsageNote(value) {
+  const text = value.replace(/\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)/g, "");
+  const plain = stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+  return clipCodePoints(redactCredentials(plain).trim(), 160).trimEnd().toWellFormed();
+}
+function usageNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function canonicalUsage(value) {
+  if (!isRecord(value) || !isRecord(value.cost)) return;
+  const { input, output, cacheRead, cacheWrite, totalTokens, cacheWrite1h, reasoning, imageOutput, cost } = value;
+  if (!usageNumber(input) || !usageNumber(output) || !usageNumber(cacheRead) || !usageNumber(cacheWrite) || !usageNumber(totalTokens) || !usageNumber(cost.input) || !usageNumber(cost.output) || !usageNumber(cost.cacheRead) || !usageNumber(cost.cacheWrite) || !usageNumber(cost.total)) return;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens,
+    ...usageNumber(cacheWrite1h) && { cacheWrite1h },
+    ...usageNumber(reasoning) && { reasoning },
+    ...usageNumber(imageOutput) && { imageOutput },
+    cost: {
+      input: cost.input,
+      output: cost.output,
+      cacheRead: cost.cacheRead,
+      cacheWrite: cost.cacheWrite,
+      total: cost.total,
+      ...typeof cost.totalFromProvider === "boolean" && { totalFromProvider: cost.totalFromProvider }
+    }
+  };
+}
+
 // src/runtime/settlement-barrier.ts
 var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
 function parentStatus(raw) {
@@ -228,8 +282,72 @@ function messageSummary(value) {
     content: textParts(value.content)
   };
 }
-function project(frame) {
+function assistantUsage(message) {
+  const valid = Boolean(boundedUsageIdentity(selectAssistantModel(message))?.trim());
+  return {
+    provider: boundedUsageIdentity(message.provider),
+    model: valid ? boundedUsageIdentity(message.model) : void 0,
+    responseModel: valid ? boundedUsageIdentity(message.responseModel) : void 0,
+    usage: canonicalUsage(message.usage)
+  };
+}
+function withoutUsage(value) {
+  return isRecord(value) && Object.hasOwn(value, "usage") ? { ...value, usage: void 0 } : value;
+}
+function project(frame, oversized) {
   const { type } = frame;
+  switch (type) {
+    case "message_end": {
+      const { message } = frame;
+      if (isRecord(message) && message.role === "assistant") {
+        return { ...oversized ? { type } : frame, message: {
+          ...oversized ? messageSummary(message) : message,
+          ...assistantUsage(message)
+        } };
+      }
+      return oversized ? { type, message: messageSummary(message) } : { ...frame, message: withoutUsage(message) };
+    }
+    case "entry_appended": {
+      const { entry } = frame;
+      if (isRecord(entry) && entry.type === "usage") {
+        return { type, entry: {
+          type: "usage",
+          id: boundedUsageIdentity(entry.id),
+          kind: boundedUsageIdentity(entry.kind),
+          provider: boundedUsageIdentity(entry.provider),
+          model: boundedUsageIdentity(entry.model),
+          usage: canonicalUsage(entry.usage),
+          note: typeof entry.note === "string" ? sanitizeUsageNote(entry.note) : void 0
+        } };
+      }
+      return oversized ? void 0 : { ...frame, entry: withoutUsage(entry) };
+    }
+  }
+  if (!oversized) {
+    switch (type) {
+      case "agent_end":
+        return { ...frame, messages: Array.isArray(frame.messages) ? frame.messages.map(withoutUsage) : frame.messages };
+      case "turn_end":
+        return {
+          ...frame,
+          message: withoutUsage(frame.message),
+          toolResults: Array.isArray(frame.toolResults) ? frame.toolResults.map(withoutUsage) : frame.toolResults
+        };
+      case "message_start":
+        return { ...frame, message: withoutUsage(frame.message) };
+      case "message_update": {
+        const event = frame.assistantMessageEvent;
+        return { ...frame, usage: void 0, message: withoutUsage(frame.message), assistantMessageEvent: isRecord(event) ? { ...event, partial: withoutUsage(event.partial), message: withoutUsage(event.message) } : event };
+      }
+      case "tool_execution_update":
+        return { ...frame, usage: void 0, partialResult: withoutUsage(frame.partialResult) };
+      case "tool_execution_end":
+      case "compaction_end":
+        return { ...frame, usage: void 0, result: withoutUsage(frame.result) };
+      default:
+        return frame;
+    }
+  }
   switch (type) {
     case "agent_end": {
       const assistant = messageSummary(Array.isArray(frame.messages) ? frame.messages.findLast((m) => isRecord(m) && m.role === "assistant") : void 0);
@@ -248,7 +366,6 @@ function project(frame) {
         message: messageSummary(frame.message),
         toolResults: Array.isArray(frame.toolResults) ? frame.toolResults.slice(0, 4).map(messageSummary) : void 0
       };
-    case "message_end":
     case "message_start":
       return { type, message: messageSummary(frame.message) };
     case "extension_error":
@@ -286,20 +403,19 @@ function install() {
   };
   process.stdin.once("end", armOrphanGuard);
   process.stdin.once("close", armOrphanGuard);
-  function writeRecord(frame) {
-    const record = JSON.stringify(frame);
-    return nativeWrite(`${Buffer.byteLength(record) > MAX_RECORD_BYTES ? OVERSIZED : record}
+  const exceedsLimit = (record) => Buffer.byteLength(record) > MAX_RECORD_BYTES;
+  function writeRecord(record) {
+    return nativeWrite(`${exceedsLimit(record) ? OVERSIZED : record}
 `, "utf8");
   }
-  childSettlementBarrier().bind({
-    configure(next) {
-      transform = next;
-    },
-    emit(frames) {
-      for (const frame of frames) writeRecord(frame);
-    }
-  }, () => []);
-  function writeFrame(frame, oversized) {
+  function emit(frames) {
+    for (const frame of frames) writeRecord(JSON.stringify(frame));
+  }
+  childSettlementBarrier().bind({ configure(next) {
+    transform = next;
+  }, emit }, () => []);
+  function writeFrame(rawFrame, oversized) {
+    let frame = rawFrame;
     if (frame.type === "response" && frame.success === true) {
       if (frame.command === "get_state" && isRecord(frame.data)) {
         frame = { ...frame, data: { ...frame.data, larvaChildRpcFrame: CAPABILITY } };
@@ -316,10 +432,10 @@ function install() {
           for (let start = 0; start < text.length; ) {
             let end = Math.min(start + 16e4, text.length);
             if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-            ready2 = writeRecord({ type: "larva_assistant_text_chunk", id, text: text.slice(start, end) }) && ready2;
+            ready2 = writeRecord(JSON.stringify({ type: "larva_assistant_text_chunk", id, text: text.slice(start, end) })) && ready2;
             start = end;
           }
-          return writeRecord({ ...frame, data: { chunked: true } }) && ready2;
+          return writeRecord(JSON.stringify({ ...frame, data: { chunked: true } })) && ready2;
         }
       }
     } else if (frame.type === "agent_settled") {
@@ -331,18 +447,21 @@ function install() {
         const message = frame.message;
         currentAssistant ||= message.stopReason === "stop" || Array.isArray(message.content) && message.content.some((p) => isRecord(p) && p.type === "text" && typeof p.text === "string" && p.text.trim());
       }
-      if (oversized) {
-        const summary = project(frame);
-        if (!summary) {
-          if (typeof frame.type === "string" && !["response", "larva_rpc_frame_error"].includes(frame.type) && !(frame.type === "extension_ui_request" && frame.statusKey === PARENT_UPLINK_STATUS_KEY)) return true;
-          return nativeWrite(`${OVERSIZED}
+      const summary = project(frame, oversized);
+      if (!summary) {
+        if (typeof frame.type === "string" && !["response", "larva_rpc_frame_error"].includes(frame.type) && !(frame.type === "extension_ui_request" && frame.statusKey === PARENT_UPLINK_STATUS_KEY)) return true;
+        return nativeWrite(`${OVERSIZED}
 `, "utf8");
-        }
-        frame = summary;
       }
+      frame = summary;
+    }
+    let records = transform(frame).map((output) => JSON.stringify(output));
+    if (!oversized && records.some(exceedsLimit)) {
+      const compact = project(rawFrame, true);
+      if (compact) records = transform(compact).map((output) => JSON.stringify(output));
     }
     let ready = true;
-    for (const output of transform(frame)) ready = writeRecord(output) && ready;
+    for (const record of records) ready = writeRecord(record) && ready;
     return ready;
   }
   Object.defineProperty(globalThis, BRIDGE, { value: Object.freeze({
@@ -352,9 +471,7 @@ function install() {
     configure(next) {
       transform = next;
     },
-    emit(frames) {
-      for (const frame of frames) writeRecord(frame);
-    }
+    emit
   }) });
   process.stdout.write = (chunk, encodingOrCallback, callback) => {
     const encoding = typeof encodingOrCallback === "string" ? encodingOrCallback : "utf8";

@@ -9,7 +9,7 @@ import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { loadDiskModelMap } from "../store/model-map.ts";
 import type { PersonaStore } from "../store/persona-store.ts";
 import { selectOption, selectPersona } from "../ui/pi-selector-tui.ts";
-import { terminalText } from "../ui/pi-tui-chrome.ts";
+import { subagentIdentity, terminalText } from "../ui/pi-tui-chrome.ts";
 import { openSubagentConsole } from "../ui/pi-subagent-console-tui.ts";
 
 export function reportPiOutcome(ctx: ExtensionContext, action: string, data: unknown): void {
@@ -25,6 +25,7 @@ export function reportPiOutcome(ctx: ExtensionContext, action: string, data: unk
   const d = data as { persona_id?: string | null; mode?: string; profile?: string; generation?: number; status?: string;
     children?: Record<string, number>; child_notification_error?: { message: string };
     results?: { outcome: string }[]; runs?: unknown[]; disk_sessions?: unknown[] };
+  if (ctx.mode === "tui" && !info.error && !info.warning && !info.isError && (d.status === "dismissed" || d.status === "closed")) return;
   const status = d.status?.replaceAll("_", " ");
   const headline = info.error?.message ?? info.warning?.message ?? info.message ?? (d.profile !== undefined
     ? `Profile ${d.profile} (generation ${d.generation})${status === "inspect" ? "" : ` — ${status}`}${d.children ? `; ${Object.entries(d.children).map(([name, count]) => `${count} ${name.replaceAll("_", " ")}`).join(", ")}` : ""}${d.child_notification_error ? `; ${d.child_notification_error.message}` : ""}`
@@ -160,17 +161,20 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
       let data: unknown;
       if (cancel && taskId) {
         // Capture synchronously, before a confirmation or any other awaited work.
-        const pinned = supervisor.captureFleet().find(run => run.task_id === taskId);
-        if (!pinned) {
+        const target = supervisor.ownedRun(taskId);
+        if (!target) {
           const status = await supervisor.status({ task_id: taskId }).catch(error => {
             if (isLarvaError(error) && error.code === "LARVA_SESSION_NOT_FOUND") return undefined;
             throw error;
           });
           data = { results: [{ task_id: taskId, outcome: status?.runs.length ? "already_terminal" : "not_found" }], isError: false };
-        } else if (ctx.mode !== "tui" || await ctx.ui.confirm("Cancel subagent?", terminalText(taskId))) {
-          data = await supervisor.cancel({ task_ids: [taskId], reason: "Cancelled by user command.",
-            expected_run_epochs: [{ task_id: taskId, run_epoch: pinned.run_epoch }] });
-        } else data = { status: "dismissed", task_id: taskId };
+        } else {
+          const pinned = { task_id: target.task_id, run_epoch: target.run_epoch };
+          const approved = ctx.mode !== "tui" || await ctx.ui.confirm("Cancel subagent?",
+            `${subagentIdentity(target)} (${terminalText(target.status)})\n${terminalText(taskId)}`);
+          data = approved ? await supervisor.cancel({ task_ids: [taskId], reason: "Cancelled by user command.",
+            expected_run_epochs: [pinned] }) : { status: "dismissed", task_id: taskId };
+        }
       } else if (ctx.mode === "tui") {
         await openSubagentConsole(ctx, supervisor, taskId);
         data = { status: "closed" };

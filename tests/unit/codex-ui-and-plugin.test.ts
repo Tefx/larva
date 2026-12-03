@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { SessionManager, type ExtensionContext, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -197,7 +197,7 @@ test("Pi strips terminal controls, keeps JSON-like results literal, and renders 
   assert.deepEqual(result.render(70), ["Invalid query", "Use an exact handle."]);
 });
 
-test("Pi console aligns status badges and shows local start times and live progress without task IDs", async t => {
+test("Pi console aligns status badges and shows local start times and short run handles", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 1, 12) });
   const app = overlay(24);
   const tool = { tool_call_id: "read-1", name: "read", status: "running" } as const;
@@ -227,9 +227,9 @@ test("Pi console aligns status badges and shows local start times and live progr
       await turn();
       const screen = app.render(100).join("\n");
       assert.match(screen, heading);
-      assert.doesNotMatch(screen, /run-\d/);
+      assert.doesNotMatch(screen, /\/example\/sessions\/|\.jsonl/);
       for (const [i, [, badge, tag]] of cases.slice(0, count).entries()) {
-        const body = `${badge}${labels[i % labels.length]} reviewer${tag} · Inspect files ${i}`;
+        const body = `${badge}${labels[i % labels.length]} reviewer #run-${i}${tag} · Inspect files ${i}`;
         assert.ok(screen.includes(body), `missing status, local timestamp or progress tag: ${body}`);
         assert.equal(visibleWidth(badge), 6);
       }
@@ -310,7 +310,7 @@ test("Pi console N pages a recorded Disk prompt and rejects a changed transcript
   try {
     app.key("]");
     await see(/unlocked/);
-    assert.ok(view(160).includes(`› 02-02 03:04 ${name.slice(0, 5)}…${name.slice(-8)} unlocked · ${home}`));
+    assert.ok(view(160).includes(`› 02-02 03:04 #${name.slice(0, 10)}… unlocked · ${home}`));
     app.key("2");
     await see(/First disk page/);
     assert.match(view(), /N next/);
@@ -1263,6 +1263,23 @@ test("persona resource links share the store's ranking and do not leak prompts",
   assert.equal((await buildSearchMentionsOutput(personas, { query: "", preload: true })).items.length, 200);
 });
 
+test("the shipped Codex stdio server negotiates only stateful revisions", t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "larva-codex-protocol-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const supported = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+  const revisions = [...supported, "2026-07-28", "2099-01-01", undefined];
+  const requests = [...revisions.map((protocolVersion, id) => ({ jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion } })),
+    { jsonrpc: "2.0", id: revisions.length, method: "server/discover" }];
+  const server = fileURLToPath(new URL("../../plugins/codex/dist/mcp-server.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [server], { cwd: home, env: { HOME: home, LARVA_HOME: home, PI_CODING_AGENT_DIR: home },
+    encoding: "utf8", input: requests.map(request => JSON.stringify(request) + "\n").join(""), timeout: 5000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trimEnd().split("\n").map(line => JSON.parse(line)).sort((a, b) => a.id - b.id);
+  assert.deepEqual(replies.map(r => [r.id, r.result?.protocolVersion ?? r.error?.code]),
+    [...revisions.map((_, id) => [id, supported[id] ?? supported[0]]), [revisions.length, -32601]]);
+});
+
 test("Codex manifests target the 0.9 bundle, forward approved environments, and ship the canonical skill", () => {
   assert.equal(CODEX_PANEL_URI, "ui://larva-pi-subagent/panel-v4");
   assert.equal(CODEX_WIDGET_URI, "ui://larva-pi-subagent/widget-v4");
@@ -1283,6 +1300,10 @@ test("Codex manifests target the 0.9 bundle, forward approved environments, and 
   assert.deepEqual(readdirSync(new URL("../../plugins/codex/dist/", import.meta.url)).sort(), [
     "child-rpc-preload.mjs", "mcp-server.mjs", "package.json", "pi-extension.js",
   ]);
+  for (const file of ["child-rpc-preload.mjs", "mcp-server.mjs", "pi-extension.js"]) {
+    assert.equal(read(`plugins/codex/dist/${file}`), read(`dist/${file}`), `bundle drift: ${file}`);
+  }
+  assert.equal(read("plugins/codex/dist/package.json"), '{"type":"module"}\n');
   const env = new Set<string>(mcp.env_vars);
   for (const name of ["LARVA_HOME", "LARVA_PI_CLI_SCRIPT", "LARVA_MCP_PARENT_PERSONA", "PI_CODING_AGENT_DIR", "PATH", "HOME", "USER",
     "LOGNAME", "SHELL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "HTTP_PROXY",

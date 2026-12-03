@@ -2,11 +2,58 @@ import assert from "node:assert/strict";
 import { access, lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { buildSessionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { probeProcessIdentity } from "../../src/store/process-identity.ts";
 import { fixture, tool } from "./fixture.ts";
 
 const spawn = "larva_subagent";
 const launch = (persona_id: string, task: string, timing: object = {}) => [tool(spawn, { persona_id, task, ...timing })];
+
+const modelCases = [
+  { name: "attributes one real child assistant turn without a context message", attributedModel: "model-a" },
+  { name: "attributes a distinct reported model without a context message", reportedModel: "model-a-versioned", attributedModel: "model-a-versioned" },
+  { name: "settles a billed child turn without attributing an oversized reported model", reportedModel: "x".repeat(257) },
+];
+for (const { name, reportedModel, attributedModel } of modelCases) test(`live Pi ${name}`, { timeout: 20_000 }, () => fixture(async f => {
+  const workerFile = f.personaFile("worker");
+  await writeFile(workerFile, JSON.stringify({ ...JSON.parse(await readFile(workerFile, "utf8")), model: "provider-a/model-a" }));
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const from = await pi.prompt("Start the usage accounting tracer");
+  (await f.provider(0, "Start the usage accounting tracer")).reply(launch("worker", "Complete one billed assistant turn"));
+  const { task_id, run_epoch } = await pi.toolResult(from, spawn);
+  assert.equal(typeof run_epoch, "string");
+  (await f.provider(1, task_id)).reply("Parent is waiting");
+  await pi.settled(from);
+  const worker = await f.provider(1, "Complete one billed assistant turn");
+  assert.equal(worker.payload.model, "model-a");
+  const callback = pi.frames.length;
+  worker.reply("Billed child output", { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, cost: 0.015, is_byok: false }, reportedModel);
+  const consuming = await f.provider(2, "Billed child output");
+  consuming.reply("Parent observed the result");
+  await pi.settled(callback);
+  const { message: { details } } = await pi.frame(callback, "message_end", e => e.message?.customType === "larva-subagent-result");
+  assert.deepEqual([details.callback_id, details.status, details.result_text], [run_epoch, "success", "Billed child output"]);
+  const { sessionFile } = await pi.rpc("get_state");
+  assert.equal((await pi.close()).code, 0);
+
+  const parent = SessionManager.open(sessionFile);
+  const entries = parent.getEntries();
+  const usage = entries.filter(e => e.type === "usage");
+  const child = SessionManager.open(task_id).buildSessionContext().messages.find(m => m.role === "assistant");
+  assert.ok(child?.role === "assistant");
+  assert.deepEqual([child.model, child.responseModel], ["model-a", reportedModel]);
+  assert.deepEqual([child.usage.input, child.usage.output, child.usage.totalTokens, child.usage.cost.total, child.usage.cost.totalFromProvider],
+    [11, 7, 18, 0.015, true]);
+  assert.deepEqual(usage.map(({ kind, provider, model, usage, note }) => ({ kind, provider, model, usage, note })),
+    attributedModel === undefined ? [] : [{ kind: "subagent", provider: "provider-a", model: attributedModel, usage: child.usage, note: "worker" }]);
+  if (attributedModel !== undefined) {
+    const recorded = usage[0];
+    const before = buildSessionContext(entries, recorded.parentId).messages;
+    assert.ok(before.some(m => m.role === "assistant"), "compare populated context at the usage append");
+    assert.deepEqual(buildSessionContext(entries, recorded.id).messages, before);
+  }
+  assert.doesNotMatch(JSON.stringify(consuming.payload.messages), /totalFromProvider|kind[\"']:\s*[\"']subagent/);
+}, { modelsOnly: true, usageRoute: true }));
 
 for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi base (${base}) survives two child hops and reload`, { timeout: 30_000 }, () => fixture(async f => {
   if (base === "relative") await rm(f.sessions, { recursive: true });
@@ -136,6 +183,12 @@ test("native Pi delivers reports, steers a running child, and answers a two-hop 
   assert.ok(!root.payload.tools?.some(t => t.function.name === parentTool));
   root.reply(launch("worker", "Interact with the root"));
   const { task_id, run_epoch } = await pi.toolResult(start, spawn);
+  const sent = async (from: number, status: string, delivery: string) => {
+    const { result } = await pi.frame(from, "tool_execution_end", event => event.toolName === send);
+    const wire = { status, task_id, run_epoch, delivery };
+    assert.deepEqual(JSON.parse(result.content[0].text), wire);
+    assert.deepEqual(result.details, { ...wire, persona_id: "worker" });
+  };
   const leasePath = `${task_id}.lock/lease.json`;
   const lease = await readFile(leasePath, "utf8");
   (await f.provider(1, task_id)).reply("Root is idle");
@@ -152,7 +205,7 @@ test("native Pi delivers reports, steers a running child, and answers a two-hop 
   assert.match(rootReport.last, /progress report[\s\S]*untrusted data/);
   const steering = pi.frames.length;
   rootReport.reply([tool(send, { task_id, expected_run_epoch: run_epoch, message: "Proceed to the leaf" })]);
-  assert.deepEqual(await pi.toolResult(steering, send), { status: "queued", task_id, run_epoch, delivery: "steer" });
+  await sent(steering, "queued", "steer");
   (await f.provider(checkpoint, '"status":"queued"')).reply("Root sent the directive");
   await pi.settled(steering);
 
@@ -186,7 +239,7 @@ test("native Pi delivers reports, steers a running child, and answers a two-hop 
   assert.match(JSON.parse(rootAsk.last)[0].text, /asks for input \(the child is paused\)[\s\S]*`````text\nWhich variant\?/);
   const replying = pi.frames.length;
   rootAsk.reply([tool(send, { task_id, expected_run_epoch: run_epoch, delivery: "follow_up", message: "Use the blue variant" })]);
-  assert.deepEqual(await pi.toolResult(replying, send), { status: "started", task_id, run_epoch, delivery: "follow_up" });
+  await sent(replying, "started", "follow_up");
   const warm = await f.provider(asking, "Use the blue variant");
   assert.equal(warm.payload.model, "worker");
   assert.equal(await readFile(leasePath, "utf8"), lease);

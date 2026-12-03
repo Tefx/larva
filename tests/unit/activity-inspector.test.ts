@@ -5,7 +5,7 @@ import { appendFile, link, mkdir, mkdtemp, realpath, rename, rm, stat, symlink, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { inspectSubagentActivity, mcpActivityResult, piActivityResult } from "../../src/activity/inspector.ts";
+import { inspectPiSubagentActivity, inspectSubagentActivity, mcpActivityResult, piActivityResult } from "../../src/activity/inspector.ts";
 import type { ActivityReadQuery, ActivityResponse, ActivitySegment } from "../../src/core/types.ts";
 
 const day = "2026-08-21";
@@ -118,15 +118,70 @@ test("entry and preview bounds do not depend on envelope bytes or cut surrogate 
   assert.equal(fit.result_truncated, undefined);
 }));
 
+const commit = (persona_id: string | null, spec_digest = persona_id === null ? null : `sha256:${"a".repeat(64)}`) =>
+  line({ type: "custom", customType: "larva-active-persona-commit", data: { schema_version: 1, source: "startup", persona_id, spec_digest } });
+
+test("Pi activity joins display metadata in the canonical scan without changing model or MCP bytes", () => fixture(async (home, path) => {
+  const rows = [
+    ["elapsed", "10", "33", stamp, 23], ["same", "4", "4", stamp, 0], ["reverse", "4", "3", stamp, undefined],
+    ["wrong-type", '"4"', "10", stamp, undefined], ["nonfinite", "1e400", "10", stamp, undefined],
+    ["overflow", "-1.7e308", "1.7e308", stamp, undefined], ["no-provenance", "5", "6", "invalid", 1],
+  ] as const;
+  // Insert each numeric token as recorded JSON, including valid JSON numbers that overflow JS.
+  const timed = (row: string, token: string) => row.replace('"message":{', `"message":{"timestamp":${token},`);
+  await writeFile(path, header + commit("earlier") + rows.map(([id, start, end, at]) =>
+    timed(call(`call-${id}`, [id], {}, at, `tool-${id}`), start) + timed(result(id, "ok", `call-${id}`, later, `tool-${id}`), end)).join("")
+    + commit("recorded") + commit("not-valid", "bad-digest"));
+  const query = { task_id: path, limit: 20 };
+  const observe = async <T>(run: () => Promise<T>) => {
+    let openRequests = 0, readRequests = 0;
+    const hook = createHook({ init(_id, type) {
+      if (type !== "FSREQPROMISE") return;
+      const stack = new Error().stack ?? "";
+      if (stack.includes("at open (")) openRequests++;
+      if (stack.includes("at readSnapshot (")) readRequests++;
+    } }).enable();
+    try { return { value: await run(), openRequests, readRequests }; } finally { hook.disable(); }
+  };
+  const canonical = await observe(() => inspectSubagentActivity(home, query));
+  const pi = await observe(() => inspectPiSubagentActivity(home, query));
+  assert.equal(canonical.openRequests, 1);
+  assert.equal(pi.openRequests, canonical.openRequests);
+  assert.equal(pi.readRequests, canonical.readRequests);
+  assert.equal(pi.value.content[0].text, JSON.stringify(canonical.value));
+  assert.deepEqual(mcpActivityResult(canonical.value).structuredContent, canonical.value);
+  assert.equal(pi.value.details.session_persona_id, "recorded");
+  const items = pi.value.details.items;
+  assert.ok(items);
+  for (const [index, [id, , , at, duration_ms]] of rows.entries()) {
+    assert.deepEqual(items[index], { ...listing(canonical.value).items[index], tool_name: `tool-${id}`,
+      ...(at === stamp && { call_timestamp: at }), ...(duration_ms !== undefined && { duration_ms }) });
+  }
+  await appendFile(path, commit(null));
+  assert.ok(!Object.hasOwn((await inspectPiSubagentActivity(home, query)).details, "session_persona_id"));
+}));
+
 test("cursor drains a frozen call window exactly once before seeing new appends", () => fixture(async (home, path) => {
-  await writeFile(path, header + call("entry", ["initial"]));
+  await writeFile(path, header + commit("earlier") + call("entry", ["initial"]));
   const initial = listing(await inspect(home, path));
-  await appendFile(path, call("batch", ["a", "b", "c"]));
+  await appendFile(path, call("batch", ["a", "b", "c"], { message: "paged text" }));
   const first = listing(await inspect(home, path, { cursor: initial.cursor, limit: 1 }));
   assert.equal(first.has_more, true);
   assert.deepEqual(first.items.map(x => x.call_id), ["a"]);
-  await appendFile(path, call("arrived", ["arrival"]));
-  const rest = listing(await inspect(home, path, { cursor: first.cursor, limit: 2 }));
+  const head = detail(await inspect(home, path, { tool_call_id: "b", segment_part: "args", length: 1 })).segment!;
+  const queries = [{ cursor: first.cursor, limit: 2 }, { tool_call_id: "b", segment_part: "args" as const,
+    source_version: head.source_version, offset: head.continuation_offset }];
+  const frozen = await Promise.all(queries.map(query => inspect(home, path, query)));
+  await appendFile(path, call("arrived", ["arrival"]) + "{malformed\n" + commit("current") + commit("bad", "invalid"));
+  for (const [index, query] of queries.entries()) {
+    const pi = await inspectPiSubagentActivity(home, { task_id: path, ...query });
+    assert.equal(pi.details.session_persona_id, "current");
+    assert.equal(pi.content[0].text, JSON.stringify(frozen[index]));
+    assert.deepEqual(await inspect(home, path, query), frozen[index]);
+  }
+  await appendFile(path, commit(null));
+  assert.ok(!Object.hasOwn((await inspectPiSubagentActivity(home, { task_id: path, ...queries[0] })).details, "session_persona_id"));
+  const rest = listing(frozen[0]);
   assert.equal(rest.has_more, false);
   assert.deepEqual(rest.items.map(x => x.call_id), ["b", "c"]);
   assert.deepEqual(listing(await inspect(home, path, { cursor: rest.cursor })).items.map(x => x.call_id), ["arrival"]);

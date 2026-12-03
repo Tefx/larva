@@ -18,7 +18,7 @@ export const tool = (name: string, input: object): Tool => ({ name, input });
 export type Answer = string | Tool[];
 type Payload = { model: string; messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] };
 type Request = {
-  payload: Payload; last: string; reply(answer: Answer): void; waitClosed(): Promise<void>;
+  payload: Payload; last: string; reply(answer: Answer, usage?: object, reportedModel?: string): void; waitClosed(): Promise<void>;
 };
 
 // One event-driven journal for the transport and provider; the race with process
@@ -41,14 +41,14 @@ function journal<T>(describe: () => string = () => "") {
   };
 }
 
-function sse(response: ServerResponse, model: string, answer: Answer, id: string) {
+function sse(response: ServerResponse, model: string, answer: Answer, id: string, usage?: object) {
   const delta = typeof answer === "string" ? { role: "assistant", content: answer } : {
     role: "assistant", tool_calls: answer.map(({ name, input }, index) => ({
       index, id: `${id}-${index}`, type: "function", function: { name, arguments: JSON.stringify(input) },
     })),
   };
   const event = (payload: object, finish_reason: string | null) => `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1, model,
-    choices: [{ index: 0, delta: payload, finish_reason }] })}\n\n`;
+    usage: finish_reason ? usage : undefined, choices: [{ index: 0, delta: payload, finish_reason }] })}\n\n`;
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   if (typeof answer === "string" && answer.length > 16_384) {
     // A large assembled assistant event need not be a single SSE transport record.
@@ -62,7 +62,7 @@ function sse(response: ServerResponse, model: string, answer: Answer, id: string
   } else response.end(`${event(delta, typeof answer === "string" ? "stop" : "tool_calls")}data: [DONE]\n\n`);
 }
 
-type SetupOptions = { modelsOnly?: boolean; aliasedHome?: boolean };
+type SetupOptions = { modelsOnly?: boolean; aliasedHome?: boolean; usageRoute?: boolean };
 
 async function setup(root: string, cleanup: (() => Promise<unknown>)[], options: SetupOptions) {
   const home = join(root, "larva"), agent = join(root, "agent"), cwd = join(root, "workspace-é"),
@@ -87,16 +87,17 @@ async function setup(root: string, cleanup: (() => Promise<unknown>)[], options:
   const providerErrors: unknown[] = [];
   const server = createServer(async (request, response) => {
     try {
-      assert.equal(request.url, "/v1/chat/completions");
+      const usageRequest = options.usageRoute && request.url === "/openrouter.ai/v1/chat/completions";
+      if (!usageRequest) assert.equal(request.url, "/v1/chat/completions");
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
       const payload: Payload = JSON.parse(Buffer.concat(chunks).toString());
-      assert.ok(models.includes(payload.model));
+      assert.ok(usageRequest ? payload.model === "model-a" : models.includes(payload.model));
       const last = payload.messages.at(-1);
       assert.ok(last);
       const id = `e2e-${requests.entries.length}`;
       requests.push({ payload, last: typeof last.content === "string" ? last.content : JSON.stringify(last.content),
-        reply: answer => sse(response, payload.model, answer, id), async waitClosed() {
+        reply: (answer, usage, reportedModel = payload.model) => sse(response, reportedModel, answer, id, usage), async waitClosed() {
           if (response.destroyed) return;
           try { await once(response, "close", { signal: AbortSignal.timeout(5_000) }); }
           catch { assert.fail(`Provider socket remained open for ${id}: ${JSON.stringify(last.content)}`); }
@@ -116,7 +117,11 @@ async function setup(root: string, cleanup: (() => Promise<unknown>)[], options:
   const providerConfig = { baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", apiKey: "fixture-only",
     models: models.map(id => ({ id, name: id, reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 16_384, maxTokens: 2_048 })) };
-  if (options.modelsOnly) await writeFile(modelCatalog, JSON.stringify({ providers: { fixture: providerConfig } }));
+  if (options.modelsOnly) await writeFile(modelCatalog, JSON.stringify({ providers: { fixture: providerConfig,
+    // Exercise provider-billed cost parsing, still over the local HTTP fixture.
+    ...(options.usageRoute && { "provider-a": { ...providerConfig, baseUrl: `http://127.0.0.1:${address.port}/openrouter.ai/v1`,
+      models: [{ ...providerConfig.models[1], id: "model-a", name: "Model A" }] } }),
+  } }));
   else await writeFile(provider, `export default pi => {
     pi.registerProvider('fixture', ${JSON.stringify(providerConfig)});
     // RPC does not expose the interactive slash dispatcher. Exercise the same

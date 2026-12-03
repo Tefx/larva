@@ -17,15 +17,15 @@ Switch mode comes from `--larva-mode`, a session-local override, `config.json`, 
 | `auto` | Borrows the requested persona for the turn without confirmation. |
 | `free` | Commits a persistent switch without confirmation. |
 
-In `confirm`, the choices are **Borrow once** (default), **Deny**, **Auto-borrow for this session**, and **Switch persistently**. Auto-borrow promotes the session to `auto` only after the borrow succeeds. Denial, timeout, Escape, and Ctrl+C leave persona, route, and mode unchanged. A late response after denial has no effect.
+In `confirm`, the choices are **Borrow once** (default), **Deny**, **Auto-borrow for this session**, and **Switch persistently**. Auto-borrow promotes the session to `auto` only after the borrow succeeds. Denial, timeout, Escape, and Ctrl+C leave persona, route, and mode unchanged. A late response after denial has no effect. While approval is pending, `confirmPersonaSwitch` supplies `blocked: { kind: "permission", message }` to Pi's custom overlay. Pi emits OSC 7501 `blocked` instead of `working` until the approval dialog resolves or is cancelled. The message contains only the sanitized from/to transition, never the reason or prompt. Read-only selectors do not set this permission block.
 
-`continue_task: true` must be the only tool call in its assistant turn; a mixed batch fails before confirmation or mutation with `LARVA_BAD_INPUT`. It starts a one-turn continuation. Autonomous continuation chains are capped internally at eight consecutive switches per user turn (`LARVA_SWITCH_CHAIN_LIMIT`). A persistent switch does not restore the prior persona after continuation.
+`continue_task: true` must be the only tool call in its assistant turn; a mixed batch fails before confirmation or mutation with `LARVA_BAD_INPUT`. It starts a one-turn continuation. Autonomous continuation chains are capped internally at eight consecutive switches per user turn (`LARVA_SWITCH_CHAIN_LIMIT`). A persistent switch does not restore the prior persona after continuation. The TUI result reports **Already active** for a same-persona no-op, **Borrowed** for a temporary change, and **Switched** for a persistent change. It indicates continuation only when one actually starts.
 
 ## Turn-scoped leases
 
 The first temporary borrow captures the original persona and exact native `(model, thinking)` pair. Borrows emit `larva-agent-persona-switch-audit`, not the persistent `larva-active-persona-commit` entry. A committed human selection via `/larva-persona`, `Ctrl+Alt+P`, or **Switch persistently** clears the lease and any restoration or routing latch. An ad-hoc model or thinking change, a failed switch, or a denial does not clear it.
 
-At turn end (or continuation settlement), Larva restores:
+Larva restores the lease at terminal turn settlement, not at an intermediate assistant or tool boundary. With `continue_task: true`, the one-turn continuation runs under the borrowed persona before restoration. At settlement Larva restores:
 
 - `larva:none` and its captured native route if the original identity was unset; a new profile remains selected for future persona activations.
 - The original named persona and exact captured route if no profile change committed during the lease.

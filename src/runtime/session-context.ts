@@ -104,7 +104,7 @@ function routeEntry(entry: unknown): RouteTarget | undefined {
   if (entry.type === "thinking_level_change" && isThinkingLevel(entry.thinkingLevel)) return { thinking: entry.thinkingLevel };
 }
 
-function personaCommit(entry: unknown) {
+export function personaCommit(entry: unknown) {
   const data = entryData(entry, PERSONA_COMMIT);
   if (data?.schema_version === 1 && Object.keys(data).length === 4 &&
     (data.source === "user" || data.source === "tool" || data.source === "startup") &&

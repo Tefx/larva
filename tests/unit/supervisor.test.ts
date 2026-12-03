@@ -10,6 +10,7 @@ import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeRpcError } from "../../src/runtime/child-rpc-client.ts";
 import { mcpWaitOutput, RunOutbox, terminalOutput } from "../../src/runtime/outbox.ts";
 import { childSettlementBarrier } from "../../src/runtime/settlement-barrier.ts";
@@ -39,7 +40,7 @@ process.stdin.pipe(control,{end:false}); process.stdin.on('end',()=>{if(!process
 }`;
 const marker = { capability: "larva-child-rpc-frame-preload-v1", terminal: "agent_settled", framing: "lf-only", max_record_bytes: 1048576 };
 type Frame = Record<string, any>;
-type Peer = { hello: Frame; emit(frame: Frame): void; commands: Frame[] };
+type Peer = { hello: Frame; emit(frame: Frame): void; emitMany(frames: Frame[]): void; commands: Frame[] };
 const input = { persona_id: "worker", task: "do work" };
 const mcp = { surface: "mcp" as const };
 const turn = () => new Promise<void>(r => setImmediate(r));
@@ -73,7 +74,8 @@ async function setup(home: string) {
     createInterface({ input: sock }).on("line", line => {
       const q = JSON.parse(line);
       if (q.hello) {
-        peer = { hello: q, commands: [], emit: frame => { sock.write(JSON.stringify(frame) + "\n"); } };
+        peer = { hello: q, commands: [], emit: frame => { sock.write(JSON.stringify(frame) + "\n"); },
+          emitMany: frames => { sock.write(frames.map(frame => JSON.stringify(frame) + "\n").join("")); } };
         peers.push(peer);
         const arg = (k: string) => q.argv[q.argv.indexOf(k) + 1];
         provider = arg("--provider"); model = arg("--model"); thinking = arg("--thinking"); return;
@@ -587,10 +589,23 @@ test("wait binds at ingress across same-task resume and uses one deadline even d
     assert.equal(w.terminal_outputs?.[a.task_id].output_state, "pending");
     // Join A's ownership cleanup (without waiting for the blocked artifact writer).
     assert.equal((await s.cancel({ task_ids: [a.task_id], reason: "already done" })).results[0].outcome, "already_terminal");
-    const next = await f.spawn({ task_id: a.task_id }, s); assert.notEqual(next.run_epoch, a.run_epoch);
+    await writeFile(join(f.home, "personas", "replacement.json"), JSON.stringify({ id: "replacement", description: "Replacement", prompt: "Work.", model: "local/one" }));
+    const next = await f.spawn({ task_id: a.task_id, persona_id: "replacement" }, s); assert.notEqual(next.run_epoch, a.run_epoch);
     assert.ok(f.peers[2].commands.some(q => q.type === "switch_session"));
-    const stale = await s.cancel({ task_ids: [a.task_id], reason: "stale", expected_run_epochs: [{ task_id: a.task_id, run_epoch: a.run_epoch }] });
-    assert.equal(stale.results[0].outcome, "already_terminal"); assert.equal((await s.status({ task_id: a.task_id })).runs[0].status, "running");
+    const identities: string[] = [];
+    const guarded = (run_epoch: string) => s.cancel({ task_ids: [a.task_id], reason: "stale", expected_run_epochs: [{ task_id: a.task_id, run_epoch }] },
+      (id, persona) => { assert.equal(id, a.task_id); identities.push(persona); });
+    const pending = guarded(a.run_epoch);
+    assert.deepEqual(identities, ["worker"], "capture the retained target before yielding, not the newer active run");
+    assert.deepEqual(await pending, { isError: false, results: [{ task_id: a.task_id, outcome: "already_terminal" }] });
+    assert.deepEqual(await guarded("unknown-epoch"), await pending);
+    assert.deepEqual(identities, ["worker"], "unknown guarded epochs do not acquire the active persona");
+    assert.equal((await s.status({ task_id: a.task_id })).runs[0].status, "running");
+    let sendPersona: string | undefined;
+    const sent = s.send({ task_id: next.task_id, expected_run_epoch: next.run_epoch, message: "Send to replacement" }, "pi", undefined,
+      persona => { sendPersona = persona; });
+    assert.equal(sendPersona, "replacement", "send captures the active run before its FIFO and RPC acknowledgment");
+    assert.deepEqual(await sent, { status: "started", task_id: next.task_id, run_epoch: next.run_epoch, delivery: "steer" });
     f.peers[1].emit({ type: "agent_settled", aborted: true });
     const r = await both; assert.deepEqual(r.runs.map(x => x.run_epoch), [a.run_epoch, b.run_epoch]); assert.deepEqual(r.runs.map(x => x.status), ["success", "cancelled"]);
     block.resolve(); await turn(); assert.equal((await s.pinned(a.task_id, a.run_epoch)).output_state, "inline");
@@ -977,6 +992,282 @@ test("descendant progress crosses a second RPC hop and restarts both silence epi
     t.mock.timers.tick(60000);
     assert.deepEqual([await phase(outer, a.task_id), await phase(middle, b.task_id)], ["stall_suspected", "stall_suspected"]);
   } finally { t.mock.timers.reset(); }
+}));
+
+type UsageRecord = Parameters<NonNullable<NativeBinding["appendUsage"]>>[0];
+const sampleUsage = { input: 2, output: 3, cacheRead: 5, cacheWrite: 7, totalTokens: 17,
+  cacheWrite1h: 1, reasoning: 2, imageOutput: 1,
+  cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 11, totalFromProvider: true } };
+const assistantUsage = (responseModel: unknown, fields = {}) => ({ type: "message_end", message: {
+  role: "assistant", stopReason: "stop", provider: " provider-a ", model: "alias", responseModel, usage: sampleUsage, ...fields,
+} });
+const usageEntry = (id: string, fields = {}) => ({ type: "entry_appended", entry: {
+  type: "usage", id, kind: "cache_warm", provider: "provider-a", model: "model-a", usage: sampleUsage, ...fields,
+} });
+
+test("child usage spans prompt dispatch through cancellation EOF, independently of UI and repeated snapshots", { timeout: 8000 }, () => fixture(async f => {
+  const s = f.make({ preload: productionPreload });
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "usage", activePersona: { can_spawn: true } };
+  const seen: UsageRecord[] = [];
+  const warm = Promise.withResolvers<void>();
+  s.rebind({ sessionKey: ctx.sessionKey, steer() {}, appendUsage(record) {
+    seen.push(record);
+    if (record.note === "worker (cache_warm)") warm.resolve();
+    if (record.model === "model-a") throw new Error("host recorder failure must not disrupt the run");
+  } });
+  f.hook.command = (q, p, reply) => {
+    if (q.type === "set_steering_mode") p.emit(assistantUsage("startup"));
+    if (q.type === "prompt") {
+      p.emitMany([assistantUsage(" model-a ", { content: [{ type: "text", text: "x".repeat(1_048_577) }] }),
+        { id: q.id, type: "response", command: q.type, success: true, data: { disposition: "started" } }]);
+      return true;
+    }
+    if (q.type === "abort") {
+      p.emitMany([assistantUsage("completed-before-eof"), { type: "agent_settled", aborted: true }, assistantUsage("last-complete-line")]);
+      return true;
+    }
+    if (q.type === "get_state") {
+      reply({ steeringMode: "all", model: { provider: "local", id: "one" }, sessionFile: p.hello.id,
+        persona_id: p.hello.persona, thinkingLevel: "medium" });
+      return true;
+    }
+  };
+  const { task_id } = await s.spawn(input, ctx);
+  const peer = f.peers[0];
+  const { message } = assistantUsage("not-authoritative");
+  peer.emitMany([{ type: "turn_end", message }, { type: "agent_end", messages: [message] }, { type: "message_update", message },
+    assistantUsage("tool", { role: "toolResult" }), { type: "compaction_end", result: { usage: sampleUsage } },
+    usageEntry("compaction", { type: "compaction" }), assistantUsage(" "), assistantUsage("bad", { usage: { ...sampleUsage, input: -1 } }),
+    assistantUsage("billed-retry", { stopReason: "error" }), { type: "agent_start" },
+    assistantUsage("zero", { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }),
+    { type: "larva_child_paused", uplink_id: "ask", message: "wait here" }, usageEntry("warm", { extra: "x".repeat(1_048_577) }),
+    usageEntry("warm"), usageEntry("grandchild", { kind: "subagent", model: "grand-model", note: "\x1b[31mgrandchild\x1b[0m", extra: "x".repeat(1_048_577) })]);
+  await warm.promise;
+  assert.equal(s.liveCounts().awaiting_input, 1);
+  assert.equal((await s.cancel({ task_ids: [task_id], reason: "done" })).results[0].outcome, "cancelled");
+  assert.deepEqual(seen, [
+    ["model-a", "worker"], ["billed-retry", "worker"], ["model-a", "worker (cache_warm)"], ["grand-model", "worker/grandchild"],
+    ["completed-before-eof", "worker"], ["last-complete-line", "worker"],
+  ].map(([model, note]) => ({ kind: "subagent", provider: "provider-a", model, usage: sampleUsage, note })));
+
+  const external = await f.spawn({}, s);
+  await s.cancel({ task_ids: [external.task_id], reason: "external cleanup" });
+  assert.equal(seen.length, 6);
+}));
+
+test("supervisor attributes responseModel across the real preload frame size boundary", { timeout: 8000 }, () => fixture(async f => {
+  const s = f.make({ preload: productionPreload }), seen: UsageRecord[] = [];
+  const sessionKey = "boundary-usage";
+  s.rebind({ sessionKey, steer() {}, appendUsage: record => seen.push(record) });
+  const { task_id } = await s.spawn(input, { surface: "pi", cwd: f.work, sessionKey, activePersona: { can_spawn: true } });
+  const models = ["gpt-4o-2024-08-06", "😀".repeat(64)];
+  const sizes = [1_048_575, 1_048_576, 1_048_577];
+  const frames = models.flatMap(responseModel => sizes.map(size => {
+    const content = [{ type: "text", text: "" }];
+    const frame = assistantUsage(responseModel, { model: "gpt-4o", content });
+    content[0].text = "x".repeat(size - Buffer.byteLength(JSON.stringify(frame)));
+    assert.equal(Buffer.byteLength(JSON.stringify(frame)), size);
+    return frame;
+  }));
+  f.peers[0].emitMany([...frames, { type: "agent_settled", aborted: false }]);
+  assert.equal((await s.wait({ task_ids: [task_id] })).runs[0].status, "success");
+  assert.deepEqual(seen, models.flatMap(model => sizes.map(() => ({ kind: "subagent", provider: "provider-a",
+    model, usage: sampleUsage, note: "worker" }))));
+  assert.deepEqual(await s.shutdown(), { settled: true });
+}));
+
+for (const preload of [productionPreload, ""]) {
+  const mode = preload ? "projected" : "un-preloaded";
+  test(`supervisor only falls back to the requested model for absent or empty ${mode} identities`, { timeout: 8000 }, () => fixture(async f => {
+    const s = preload ? f.make({ preload }) : f.supervisor; // The default fixture imports an empty preload file.
+    const seen: UsageRecord[] = [];
+    const sessionKey = "fallback-usage";
+    s.rebind({ sessionKey, steer() {}, appendUsage: record => seen.push(record) });
+    const { task_id } = await s.spawn(input, { surface: "pi", cwd: f.work, sessionKey, activePersona: { can_spawn: true } });
+    const identities = [undefined, null, "", "x".repeat(257), "\ud800", "   ", false, 0, 123];
+    f.peers[0].emitMany([...identities.map(responseModel => assistantUsage(responseModel)), { type: "agent_settled", aborted: false }]);
+    assert.equal((await s.wait({ task_ids: [task_id] })).runs[0].status, "success");
+    assert.deepEqual(seen, Array.from({ length: 3 }, () => ({ kind: "subagent", provider: "provider-a",
+      model: "alias", usage: sampleUsage, note: "worker" })));
+    assert.deepEqual(await s.shutdown(), { settled: true });
+  }));
+}
+
+test("usage entry IDs are a 4096-distinct FIFO per epoch (duplicates do not refresh it)", { timeout: 8000 }, () => fixture(async f => {
+  const s = f.supervisor;
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "dedup", activePersona: { can_spawn: true } };
+  const models: string[] = [];
+  s.rebind({ sessionKey: ctx.sessionKey, steer() {}, appendUsage(record) { models.push(record.model); } });
+  const { task_id } = await s.spawn(input, ctx);
+  const p = f.peers[0];
+  p.emitMany([...Array.from({ length: 4096 }, (_, i) => usageEntry(String(i))), usageEntry("0", { model: "duplicate" }),
+    usageEntry("4096"), usageEntry("1", { model: "duplicate" }), usageEntry("0", { model: "readmitted" })]);
+  await s.send({ task_id, message: "pipe barrier" }, "pi");
+  assert.equal(models.length, 4098);
+  assert.deepEqual(models.slice(-2), ["model-a", "readmitted"]);
+  await s.cancel({ task_ids: [task_id], reason: "resume same transcript" });
+  await s.spawn({ ...input, task_id }, ctx);
+  f.peers[1].emit(usageEntry("0", { model: "new epoch" }));
+  await s.send({ task_id, message: "pipe barrier" }, "pi");
+  assert.equal(models.at(-1), "new epoch");
+}));
+
+test("Fleet buffers at most 1024 records, coalesces only matching tails and discards unmatched sessions", { timeout: 8000 }, () => fixture(async f => {
+  const s = f.supervisor, seen: UsageRecord[] = [];
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "reload-usage", activePersona: { can_spawn: true } };
+  const binding: NativeBinding = { sessionKey: ctx.sessionKey, steer() {}, appendUsage(record) { seen.push(record); } };
+  s.rebind(binding);
+  const { task_id } = await s.spawn(input, ctx);
+  s.beginReload();
+  const p = f.peers[0];
+  p.emitMany([...Array.from({ length: 1024 }, (_, i) => assistantUsage(`m-${i}`)), assistantUsage("m-1023"),
+    assistantUsage("m-1023", { usage: { ...sampleUsage, cost: { ...sampleUsage.cost, totalFromProvider: false } } })]);
+  await s.send({ task_id, message: "pipe barrier" }, "pi");
+  assert.equal(seen.length, 0);
+  const url = new URL("../../src/runtime/supervisor.ts?usage-reload", import.meta.url);
+  const { SubagentSupervisor: Reloaded } = await import(url.href) as typeof import("../../src/runtime/supervisor.ts");
+  const next = f.make(undefined, Reloaded);
+  next.adoptReloadSource(s);
+  next.rebind(binding);
+  assert.equal(seen.length, 1024);
+  assert.deepEqual(seen.slice(0, -1).map(r => r.model), Array.from({ length: 1023 }, (_, i) => `m-${i + 1}`));
+  assert.deepEqual(seen.at(-2)?.usage, { input: 4, output: 6, cacheRead: 10, cacheWrite: 14, totalTokens: 34,
+    cacheWrite1h: 2, reasoning: 4, imageOutput: 2,
+    cost: { input: 2, output: 4, cacheRead: 6, cacheWrite: 8, total: 22, totalFromProvider: true } });
+  assert.equal(seen.at(-1)?.usage.cost.totalFromProvider, false);
+  next.beginReload();
+  p.emit(assistantUsage("discard-on-new"));
+  await next.send({ task_id, message: "pipe barrier" }, "pi");
+  next.rebind({ ...binding, sessionKey: "new" });
+  await next.cancel({ task_ids: [task_id], reason: "join retirement" });
+  next.rebind(binding);
+  assert.equal(seen.length, 1024);
+}));
+
+test("installed Pi persists the child usage entry without changing projected messages", { timeout: 15_000 }, () => fixture(async f => {
+  const manager = SessionManager.create(f.work, join(f.home, "parent-sessions"));
+  manager.appendMessage({ role: "user", content: "existing parent message", timestamp: Date.now() });
+  const file = manager.getSessionFile()!;
+  const before = manager.buildSessionContext().messages;
+  const cli = fileURLToPath(new URL("../../node_modules/.bin/pi", import.meta.url));
+  const larva = fileURLToPath(new URL("../../dist/pi-extension.js", import.meta.url));
+  const extension = join(f.home, "usage-probe.mjs");
+  await writeFile(join(f.agent, "settings.json"), '{"defaultProjectTrust":"decline"}');
+  await writeFile(extension, `export default pi => pi.registerCommand('usage-probe', { handler: async (_, ctx) => {
+    try {
+      const supervisor = process[Symbol.for('larva.0.9.native-subagent-supervisor')];
+      const sessionKey = ctx.sessionManager.getSessionId() + '\\0' + ctx.sessionManager.getSessionFile();
+      await supervisor.spawn(${JSON.stringify(input)}, { surface: 'pi', sessionKey, cwd: ctx.cwd, activePersona: { can_spawn: true } });
+      ctx.ui.setStatus('usage-probe', 'accepted');
+    } catch (error) { ctx.ui.setStatus('usage-probe', String(error)); }
+  } });`);
+  f.hook.command = (q, peer, reply) => {
+    if (q.type === "prompt") {
+      peer.emit(assistantUsage("model-a"));
+      reply({ disposition: "started" });
+      return true;
+    }
+  };
+  const parent = spawnProcess(process.execPath, [cli, "--mode", "rpc", "--no-extensions", "-e", larva, "-e", extension,
+    "--session", file], { cwd: f.work, env: { ...f.env, LARVA_HOME: f.home, PI_OFFLINE: "1" }, stdio: "pipe",
+    signal: AbortSignal.timeout(10_000) });
+  let stderr = "";
+  parent.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const closed = once(parent, "close");
+  const lines = createInterface({ input: parent.stdout });
+  const result = Promise.withResolvers<Frame>();
+  let probe: string | undefined;
+  lines.on("line", line => {
+    const frame = JSON.parse(line);
+    if (frame.statusKey === "usage-probe") probe = frame.statusText;
+    if (frame.type === "response" && frame.id === "usage") result.resolve(frame);
+  });
+  try {
+    parent.stdin.write(JSON.stringify({ type: "prompt", id: "usage", message: "/usage-probe" }) + "\n");
+    const reply = await Promise.race([result.promise, closed.then(() => assert.fail(stderr || "Pi exited before usage probe returned"))]);
+    assert.equal(reply.success, true, reply.error ?? stderr);
+    assert.equal(probe, "accepted", probe ?? stderr);
+    const restored = SessionManager.open(file);
+    assert.deepEqual(restored.buildSessionContext().messages, before);
+    const rows = restored.getEntries().filter(e => e.type === "usage");
+    assert.deepEqual(rows.map(({ kind, provider, model, usage, note }) => ({ kind, provider, model, usage, note })),
+      [{ kind: "subagent", provider: "provider-a", model: "model-a", usage: sampleUsage, note: "worker" }]);
+  } finally {
+    parent.stdin.end();
+    await closed;
+    lines.close();
+  }
+}));
+
+test("missing Pi usage capability is a no-op; failed reload adoption and expired handovers retire buffered usage", { timeout: 8000 }, async t => fixture(async f => {
+  const { default: larvaExtension }: { default(pi: ExtensionAPI): void } = await import(new URL("../../dist/pi-extension.js", import.meta.url).href);
+  const names = new Set([...Object.keys(f.env), "LARVA_HOME", ...Object.keys(process.env).filter(name => name.startsWith("LARVA_PI_"))]);
+  const previous = [...names].map(name => [name, process.env[name]] as const);
+  for (const name of names) delete process.env[name];
+  Object.assign(process.env, f.env, { LARVA_HOME: f.home });
+  const supervisorKey = Symbol.for("larva.0.9.native-subagent-supervisor");
+  const sessionKey = "parent\0";
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey, activePersona: { can_spawn: true } };
+  const seen: UsageRecord[] = [], warnings: string[] = [];
+  const launchExtension = (appendUsage?: NativeBinding["appendUsage"], failSetup = false) => {
+    type Handler = (event: { reason: string }, ctx: ExtensionContext) => Promise<void>;
+    const handlers = new Map<string, Handler>();
+    larvaExtension({ on: (name: string, cb: Handler) => handlers.set(name, cb),
+      events: { on: () => () => {} }, registerFlag() {}, getFlag() {}, registerTool() {}, registerCommand() {}, registerShortcut() {},
+      registerMessageRenderer() {}, getActiveTools: () => [], getAllTools: () => [], getThinkingLevel: () => "off", appendEntry() {},
+      ...(appendUsage && { appendUsage }),
+    } as unknown as ExtensionAPI);
+    const context = { ...ctx, mode: "rpc", isIdle: () => true, sessionManager: {
+      getSessionId: () => "parent", getSessionFile: () => undefined, getBranch: () => [],
+    }, ui: { setStatus(name: string, text?: string) {
+      if (failSetup && name === "larva-subagents") throw new Error("fixture rejected setup");
+      if (name === "larva-outcome" && text) warnings.push(text);
+    } } } as unknown as ExtensionContext;
+    return (event: string, reason: string) => handlers.get(event)!({ reason }, context);
+  };
+  const recorder = (record: UsageRecord) => seen.push(record);
+  f.hook.command = (q, p, reply) => {
+    if (q.type === "get_state") {
+      reply({ steeringMode: "all", model: { provider: "local", id: "one" }, sessionFile: p.hello.id,
+        persona_id: p.hello.persona, thinkingLevel: "medium" });
+      return true;
+    }
+  };
+  const old = launchExtension(), failed = launchExtension(recorder, true), next = launchExtension(recorder);
+  try {
+    for (const transition of ["failure", "expiry"] as const) {
+      await old("session_start", "startup");
+      const supervisor = Reflect.get(process, supervisorKey) as SubagentSupervisor;
+      assert.ok(supervisor);
+      const { task_id } = await supervisor.spawn(input, ctx);
+      const peer = f.peers.at(-1)!;
+      peer.emit(assistantUsage("no-capability"));
+      await supervisor.send({ task_id, message: "pipe barrier" }, "pi");
+      if (transition === "expiry") t.mock.timers.enable({ apis: ["setTimeout"] });
+      await old("session_shutdown", "reload");
+      peer.emit(assistantUsage("must-not-flush"));
+      await supervisor.send({ task_id, message: "pipe barrier" }, "pi");
+      if (transition === "failure") {
+        await failed("session_start", "reload");
+        assert.ok(warnings.some(warning => warning.includes("LARVA_INTERNAL_ERROR")));
+      } else {
+        t.mock.timers.tick(30_000);
+        t.mock.timers.reset();
+      }
+      await supervisor.cancel({ task_ids: [task_id], reason: "join handover retirement" });
+      assert.equal(Reflect.has(process, supervisorKey), false);
+      await next("session_start", "reload");
+      assert.deepEqual(seen, []);
+      await next("session_shutdown", "quit");
+    }
+  } finally {
+    t.mock.timers.reset();
+    try { for (const host of [failed, next, old]) await host("session_shutdown", "quit"); }
+    finally { for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    } }
+  }
 }));
 
 test("rebinding to a replacement session retires the old run without delivering its callback", { timeout: 5000 }, () => fixture(async f => {

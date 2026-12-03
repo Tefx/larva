@@ -5,6 +5,7 @@ import { lstat, open, realpath, rename, rm, stat, writeFile } from "node:fs/prom
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Usage } from "@earendil-works/pi-ai";
 import { loadLarvaConfig, resolveWatchdogTimeouts } from "../core/config.ts";
 import { isLarvaError, LarvaError, toErrorEnvelope, type LarvaErrorCode } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName, parseModelMapDoc } from "../core/model-map.ts";
@@ -24,7 +25,7 @@ import { PersonaStore } from "../store/persona-store.ts";
 import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } from "../store/process-identity.ts";
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
-import { fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, type ChildRpcClient } from "./child-rpc-client.ts";
+import { boundedUsageIdentity, canonicalUsage, fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, sanitizeUsageNote, selectAssistantModel, type ChildRpcClient } from "./child-rpc-client.ts";
 import { completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
 import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
@@ -34,8 +35,10 @@ type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   // Supply the MCP roots/list request only when the client advertised roots support.
   | { surface: "mcp"; listRoots?: () => Promise<{ roots: readonly { uri: string }[] }> }
 );
+type ParentUsageAttribution = { kind: "subagent"; provider: string; model: string; usage: Usage; note: string };
 export type NativeBinding = {
   sessionKey: string;
+  appendUsage?(record: ParentUsageAttribution): void;
   /** Launched Pi supplies its preload bridge and actual current session/persona. */
   childSession?: { bridge: FrameBridge; branch(): readonly unknown[]; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
@@ -50,6 +53,7 @@ type Lease = Awaited<ReturnType<ReturnType<typeof createSessionLeaseStore>["acqu
 type Run = {
   s: RunSnapshot & { tool_call_count: number }; prompt: string; parent?: string; sessionEpoch: number;
   rpc?: ChildRpcClient; abort?: LarvaError; prompted: boolean;
+  usageIds?: Set<string>;
   activeTools: Map<string, NonNullable<RunSnapshot["active_tool"]>>;
   accepted: PromiseWithResolvers<SubagentAcceptedReceipt>; cleaned: PromiseWithResolvers<boolean>;
   stall?: NodeJS.Timeout; watchdog?: NodeJS.Timeout;
@@ -267,6 +271,25 @@ function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
   }
 }
 
+const USAGE_IDS = 4096;
+const RELOAD_USAGE_LIMIT = 1024;
+
+function appendUsage(binding: NativeBinding, record: ParentUsageAttribution) {
+  try { binding.appendUsage?.(record); } catch { /* Accounting is not child execution authority. */ }
+}
+
+function mergedUsage(a: Usage, b: Usage): Usage | undefined {
+  const optionalSum = (x?: number, y?: number) => x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0);
+  const cacheWrite1h = optionalSum(a.cacheWrite1h, b.cacheWrite1h), reasoning = optionalSum(a.reasoning, b.reasoning),
+    imageOutput = optionalSum(a.imageOutput, b.imageOutput);
+  if ([cacheWrite1h, reasoning, imageOutput].some(n => n !== undefined && !Number.isFinite(n))) return;
+  // Do not store non-finite totals even for unusually large but valid inputs.
+  return canonicalUsage({ input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite, totalTokens: a.totalTokens + b.totalTokens, cacheWrite1h, reasoning, imageOutput,
+    cost: { input: a.cost.input + b.cost.input, output: a.cost.output + b.cost.output, cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+      cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite, total: a.cost.total + b.cost.total, totalFromProvider: a.cost.totalFromProvider } });
+}
+
 // Transfer the fleet itself, never a chain of supervisor delegates. Old drivers
 // retain their owners only while their asynchronous work or cleanup is live.
 const reloadFleet = Symbol.for("pi-larva.reload-fleet.v1");
@@ -276,6 +299,7 @@ class Fleet {
   failures: StartupFailureRecord[] = [];
   observers = new Set<() => void>();
   callbacks = new Map<string, { key: string; message: Parameters<NativeBinding["steer"]>[0] }>();
+  usageQueue: { sessionKey: string; record: ParentUsageAttribution }[] = [];
   activity = new WeakMap<RunSnapshot, number>();
   sequence = 0;
   binding?: NativeBinding;
@@ -299,6 +323,7 @@ export class SubagentSupervisor {
   [reloadFleet]() { return this.#fleet; }
   adoptReloadSource(source: SubagentSupervisor) {
     const fleet = source[reloadFleet](); // Use the source's method across module/private-field epochs.
+    fleet.usageQueue ??= []; // Live fleets from before usage attribution lack the queue.
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
@@ -339,6 +364,9 @@ export class SubagentSupervisor {
     fleet.binding = binding; fleet.reloading = false;
     const session = binding.childSession;
     if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
+    for (const { sessionKey, record } of fleet.usageQueue.splice(0)) {
+      if (!fleet.closing && fleet.binding === binding && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record);
+    }
     this.#deliver();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
@@ -483,6 +511,52 @@ export class SubagentSupervisor {
     } finally { abort?.[Symbol.dispose](); }
   }
 
+  #attributeUsage(run: Run, frame: Record<string, unknown>) {
+    const fleet = this.#fleet, sessionKey = run.parent;
+    if (fleet.closing || sessionKey === undefined || sessionKey !== fleet.sessionKey) return;
+    const persona = run.s.persona_id;
+    let source: Record<string, unknown>, note = persona, id: string | undefined;
+    let rawModel: unknown;
+    if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") {
+      source = frame.message;
+      rawModel = selectAssistantModel(source);
+    } else if (frame.type === "entry_appended" && isRecord(frame.entry) && frame.entry.type === "usage") {
+      source = frame.entry;
+      id = boundedUsageIdentity(source.id);
+      const kind = boundedUsageIdentity(source.kind);
+      if (!id?.trim() || !kind?.trim() || run.usageIds?.has(id)) return;
+      const childNote = typeof source.note === "string" ? sanitizeUsageNote(source.note) : "";
+      note = kind === "subagent" ? (childNote ? `${persona}/${childNote}` : persona) : `${persona} (${sanitizeUsageNote(kind)})`;
+      rawModel = source.model;
+    } else return;
+    const provider = boundedUsageIdentity(source.provider)?.trim(), model = boundedUsageIdentity(rawModel)?.trim();
+    const usage = canonicalUsage(source.usage);
+    if (!provider || !model || !usage || ![usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.totalTokens,
+      usage.cacheWrite1h, usage.reasoning, usage.imageOutput, usage.cost.total].some(n => n !== undefined && n > 0)) return;
+    if (id !== undefined) {
+      const ids = run.usageIds ??= new Set();
+      if (ids.size === USAGE_IDS) ids.delete(ids.values().next().value!);
+      ids.add(id);
+    }
+    const record: ParentUsageAttribution = { kind: "subagent", provider, model, usage, note: sanitizeUsageNote(note) };
+    if (!fleet.reloading) {
+      if (fleet.binding?.sessionKey === sessionKey) appendUsage(fleet.binding, record);
+      return;
+    }
+    const queue = fleet.usageQueue;
+    if (queue.length === RELOAD_USAGE_LIMIT) {
+      const tail = queue[queue.length - 1];
+      const previous = tail.record;
+      if (tail.sessionKey === sessionKey && previous.provider === provider && previous.model === model && previous.note === record.note
+        && previous.usage.cost.totalFromProvider === usage.cost.totalFromProvider) {
+        const combined = mergedUsage(previous.usage, usage);
+        if (combined) { tail.record = { ...previous, usage: combined }; return; }
+      }
+      queue.shift();
+    }
+    queue.push({ sessionKey, record });
+  }
+
   #interaction(s: RunSnapshot, direction: SubagentInteraction["direction"], kind: SubagentInteraction["kind"],
       redacted: string, created_at: string, uplink_id?: string) {
     const entries = s.interactions ?? [];
@@ -520,7 +594,8 @@ export class SubagentSupervisor {
     return result!;
   }
 
-  async send(input: McpSubagentSendToolInput, surface: "pi" | "mcp" = "mcp", signal?: AbortSignal): Promise<McpSubagentSendToolOutput> {
+  async send(input: McpSubagentSendToolInput, surface: "pi" | "mcp" = "mcp", signal?: AbortSignal,
+    capturePersona?: (personaId: string) => void): Promise<McpSubagentSendToolOutput> {
     keys(input, ["task_id", "message", "expected_run_epoch", "delivery", ...(surface === "mcp" ? ["wait_for_completion"] : [])]);
     const { task_id, message, expected_run_epoch, delivery = "steer", wait_for_completion } = input;
     this.#taskSyntax(task_id);
@@ -542,6 +617,7 @@ export class SubagentSupervisor {
       }
     };
     check();
+    capturePersona?.(run.s.persona_id);
     const submit = async () => {
       check();
       const previous = run.s.pending_input?.uplink_id;
@@ -651,7 +727,8 @@ export class SubagentSupervisor {
         preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)), extensionSources: box.extension_sources,
         env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile }, home, basePiAgentDir,
         capsule: box.root, agentDir: box.agent_dir, cwd: s.cwd,
-        taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking }, progress, telemetry);
+        taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking },
+        progress, telemetry, frame => this.#attributeUsage(run, frame));
       if (rpc.pid === undefined) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
       const child = await captureProcessIdentity(rpc.pid);
       await lease.markRunning(child ?? rpc.pid);
@@ -705,6 +782,8 @@ export class SubagentSupervisor {
             const rpc = run.rpc;
             if (box && rpc && stopping && (failure || run.abort)) await terminateDescendants(home, box.root, rpc, stopping);
             if (stopping && !await stopping && !rpc?.exited) throw new Error("Unconfirmed child exit.");
+            if (rpc && !rpc.stdoutDrained) throw new Error("Unconfirmed child stdout drain.");
+            run.usageIds = undefined;
             if (box && !(await capsule.inspectCapsule(home, box.root, rpc?.pid, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
             exitConfirmed = true;
           }
@@ -782,7 +861,10 @@ export class SubagentSupervisor {
     clearTimers(run); run.s.pending_input = null; run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
     this.#notify();
   }
-  #lookup(id: string) { return this.#fleet.active.get(id)?.s ?? this.#fleet.outbox.lookup(id); }
+  #lookup(id: string, epoch?: string) {
+    const active = this.#fleet.active.get(id)?.s;
+    return active && (epoch === undefined || active.run_epoch === epoch) ? active : this.#fleet.outbox.lookup(id, epoch);
+  }
   async #admitExactHandle(id: string): Promise<boolean> {
     this.#taskSyntax(id);
     try {
@@ -795,8 +877,7 @@ export class SubagentSupervisor {
   }
   async pinned(taskId: string, epoch: string): Promise<RunSnapshot | { task_id: string; run_epoch: string; output_state: "evicted" }> {
     await this.#admitExactHandle(taskId);
-    const s = this.#fleet.active.get(taskId)?.s;
-    const row = s?.run_epoch === epoch ? s : this.#fleet.outbox.lookup(taskId, epoch);
+    const row = this.#lookup(taskId, epoch);
     return row ? structuredClone(row) : { task_id: taskId, run_epoch: epoch, output_state: "evicted" };
   }
   readRunTextSlice = async (query: RunTextSliceQuery): Promise<RunTextSliceResult & { source_version?: string }> => {
@@ -878,7 +959,7 @@ export class SubagentSupervisor {
     const result = { runs, ready, timed_out: !captured, ...(paused && { awaiting_input: true }) };
     return surface === "pi" ? result : mcpWaitOutput(result);
   }
-  async cancel(input: SubagentCancelToolInput): Promise<SubagentCancelOutput> {
+  async cancel(input: SubagentCancelToolInput, capturePersona?: (taskId: string, personaId: string) => void): Promise<SubagentCancelOutput> {
     keys(input, ["task_ids", "reason", "expected_run_epochs"]); this.#ids(input.task_ids);
     if (typeof input.reason !== "string" || !input.reason.trim() || [...input.reason].length > 500) bad("Invalid cancel reason.");
     const guards = new Map<string, string>();
@@ -897,6 +978,10 @@ export class SubagentSupervisor {
     const results = await Promise.all(input.task_ids.map(async task_id => {
       const run = this.#fleet.active.get(task_id), s = this.#lookup(task_id);
       const epoch = guards.get(task_id);
+      if (capturePersona) {
+        const matched = epoch === undefined ? s : this.#lookup(task_id, epoch);
+        if (matched) capturePersona(task_id, matched.persona_id);
+      }
       if (!s) return { task_id, outcome: "not_found" as const };
       if (!run || (epoch !== undefined && epoch !== s.run_epoch)) return { task_id, outcome: "already_terminal" as const };
       const terminal = isTerminal(s.status);
@@ -936,6 +1021,12 @@ export class SubagentSupervisor {
     return counts;
   }
 
+  /** Capture the exact owned target for confirmation without consulting its transcript. */
+  ownedRun(taskId: string) {
+    const s = this.#fleet.active.get(taskId)?.s;
+    if (s) return { task_id: s.task_id, run_epoch: s.run_epoch, persona_id: s.persona_id, status: s.status };
+  }
+
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
   captureFleet(): RunEpochGuard[] {
     return [...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch }));
@@ -962,6 +1053,7 @@ export class SubagentSupervisor {
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown(): Promise<{ settled: boolean }> {
     this.#fleet.closing = true;
+    this.#fleet.usageQueue.length = 0;
     const owned = [...this.#fleet.active.values()];
     const cleanup = owned.map(async run => {
       const wasClosingNormally = run.s.status === "success" && !run.abort;
