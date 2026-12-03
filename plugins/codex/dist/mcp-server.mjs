@@ -8643,14 +8643,16 @@ async function readSessionHeader(home, taskId2) {
   try {
     const file = await open4(task_id, constants5.O_RDONLY | constants5.O_NONBLOCK | constants5.O_NOFOLLOW);
     try {
-      if (!(await file.stat()).isFile()) throw invalid5();
+      const info = await file.stat();
+      if (!info.isFile()) throw invalid5();
+      const parse3 = (bytes) => ({ ...parseHeader(bytes, task_id), updated_at: info.mtime.toISOString() });
       const buffer = Buffer.alloc(HEADER_LIMIT + 1);
       let used = 0;
       while (used < buffer.length) {
         const { bytesRead } = await file.read(buffer, used, Math.min(8192, buffer.length - used), used);
-        if (bytesRead === 0) return parseHeader(buffer.subarray(0, used), task_id);
+        if (bytesRead === 0) return parse3(buffer.subarray(0, used));
         const newline = buffer.subarray(used, used + bytesRead).indexOf(10);
-        if (newline !== -1) return parseHeader(buffer.subarray(0, used + newline), task_id);
+        if (newline !== -1) return parse3(buffer.subarray(0, used + newline));
         used += bytesRead;
       }
       throw invalid5();
@@ -8669,9 +8671,9 @@ async function sessionCwdExists(cwd) {
   }
 }
 async function readDiskSession(home, taskId2, leases) {
-  const { task_id, cwd } = await readSessionHeader(home, taskId2);
+  const { task_id, cwd, updated_at } = await readSessionHeader(home, taskId2);
   const [cwd_exists, lock_state] = await Promise.all([sessionCwdExists(cwd), leases.diskLockState(task_id)]);
-  return { task_id, cwd, cwd_exists, lock_state };
+  return { task_id, cwd, cwd_exists, lock_state, updated_at };
 }
 async function scanDiskSessions(home, leases, { limit, cursor } = {}) {
   if (limit !== void 0 && (!Number.isSafeInteger(limit) || limit < 0)) {

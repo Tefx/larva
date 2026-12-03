@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -197,7 +197,8 @@ test("Pi strips terminal controls, keeps JSON-like results literal, and renders 
   assert.deepEqual(result.render(70), ["Invalid query", "Use an exact handle."]);
 });
 
-test("Pi console aligns status badges and shows local start times and live progress", async () => {
+test("Pi console aligns status badges and shows local start times and live progress without task IDs", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 1, 12) });
   const app = overlay(24);
   const tool = { tool_call_id: "read-1", name: "read", status: "running" } as const;
   const cases: [Partial<RunSnapshot>, string, string][] = [
@@ -211,23 +212,28 @@ test("Pi console aligns status badges and shows local start times and live progr
     [{ status: "failed", phase: "failed" }, "✗ err ", ""],
     [{ status: "cancelled", phase: "cancelled" }, "⚠ cnc ", ""],
   ];
-  const started_at = new Date(2026, 0, 2, 3, 4, 5).toISOString();
-  const runs = cases.map(([state], i) => run({ task_id: `/example/sessions/run-${i}.jsonl`, started_at, task_preview: "Inspect files", ...state }));
+  const timestamps = [new Date(2026, 0, 1, 3, 4, 5), new Date(2025, 11, 31, 23, 54, 5), new Date(2025, 0, 1, 3, 4, 5)];
+  const labels = ["03:04:05", "12-31 23:54", "01-01 03:04"];
+  const runs = cases.map(([state], i) => run({ task_id: `/example/sessions/run-${i}.jsonl`,
+    started_at: timestamps[i % timestamps.length].toISOString(), task_preview: `Inspect files ${i}`, ...state }));
+  const active = runs.slice(0, 5);
   const closing = openSubagentConsole(app.ctx, {
-    status: async () => ({ runs, startup_failures: [] }),
-    captureFleet: () => runs.slice(0, 6).map(({ task_id, run_epoch }) => ({ task_id, run_epoch })),
+    status: async ({ scope }: SubagentStatusToolInput) => ({ runs: scope === "active" ? active : runs, startup_failures: [] }),
+    captureFleet: () => active.map(({ task_id, run_epoch }) => ({ task_id, run_epoch })),
     subscribe: () => () => {},
   } as unknown as SubagentSupervisor);
   try {
-    await turn();
-    const lines = app.render(100);
-    assert.match(lines.join("\n"), /○ Active \(6\)   ● Recent   ○ Disk/);
-    for (const [i, [, badge, tag]] of cases.entries()) {
-      const body = `01-02 03:04:05 run-${i} reviewer${tag} · Inspect files`;
-      const line = lines.find(line => line.includes(body));
-      assert.ok(line, `missing local timestamp or progress tag: ${body}`);
-      assert.equal(line.slice(line.indexOf(body) - badge.length, line.indexOf(body)), badge);
-      assert.equal(visibleWidth(badge), 6);
+    for (const [heading, count] of [[/○ Active \(5\)   ● Recent   ○ Disk/, runs.length], [/● Active \(5\)   ○ Recent   ○ Disk/, active.length]] as const) {
+      await turn();
+      const screen = app.render(100).join("\n");
+      assert.match(screen, heading);
+      assert.doesNotMatch(screen, /run-\d/);
+      for (const [i, [, badge, tag]] of cases.slice(0, count).entries()) {
+        const body = `${badge}${labels[i % labels.length]} reviewer${tag} · Inspect files ${i}`;
+        assert.ok(screen.includes(body), `missing status, local timestamp or progress tag: ${body}`);
+        assert.equal(visibleWidth(badge), 6);
+      }
+      if (count === runs.length) app.key("[");
     }
   } finally {
     app.key("\x1b");
@@ -238,7 +244,8 @@ test("Pi console aligns status badges and shows local start times and live progr
 test("Pi console honors CSI-u shortcuts, wraps tool previews, and detaches pending cancel", async () => {
   const app = overlay(32);
   const queries: SubagentStatusToolInput[] = [];
-  const failures = Array.from({ length: 8 }, (_, index) => ({ persona_id: `startup-${index}`, updated_at: "2026-01-01T00:00:01Z",
+  const failures = Array.from({ length: 8 }, (_, index) => ({ persona_id: `startup-${index}`,
+    updated_at: index === 7 ? "\x1b[31munknown\x1b[0m" : new Date(2000, 0, 1, 3, 4, 5).toISOString(),
     error: { message: `Startup diagnostic ${index}` } }));
   const literal = '{"n":90071992547409931234,"n":1e-99}\n# not a heading';
   let settleCancel!: () => void, unsubscribed = 0;
@@ -269,7 +276,8 @@ test("Pi console honors CSI-u shortcuts, wraps tool previews, and detaches pendi
     assert.ok(timeline.some(line => line.includes("OUTPUTTAIL")));
     assert.ok(timeline.every(line => visibleWidth(line) <= 35));
     app.key("u");
-    assert.match(app.render().join("\n"), /Startup diagnostic 7/);
+    assert.match(app.render().join("\n"), /Startup failed · startup-0 · 01-01 03:04 · Startup diagnostic 0/);
+    assert.match(app.render().join("\n"), /Startup failed · startup-7 · unknown · Startup diagnostic 7/);
     app.key("u");
     app.key("c");
     assert.match(app.render().join("\n"), /CANCEL SUBAGENT[\s\S]*a\.jsonl[\s\S]*Cancelled from the Subagent Console/);
@@ -287,10 +295,14 @@ test("Pi console N pages a recorded Disk prompt and rejects a changed transcript
   const session = SessionManager.create(home, join(home, "state", "sessions"));
   const page = (marker: string) => marker + "\n" + "🙂".repeat(4_000 - marker.length - 1);
   session.appendMessage({ role: "user", content: page("First disk page") + page("Second disk page") + "Third disk page", timestamp: Date.now() });
+  const updated = new Date(2000, 1, 2, 3, 4, 5);
+  const taskId = session.getSessionFile()!;
+  utimesSync(taskId, updated, updated);
+  const name = basename(taskId, ".jsonl");
 
   const renders = new EventEmitter();
   const app = overlay(30, () => { renders.emit("render"); });
-  const view = () => app.render().join("\n");
+  const view = (width?: number) => app.render(width).join("\n");
   const see = async (pattern: RegExp) => {
     while (!pattern.test(view())) await once(renders, "render", { signal: t.signal });
   };
@@ -298,6 +310,7 @@ test("Pi console N pages a recorded Disk prompt and rejects a changed transcript
   try {
     app.key("]");
     await see(/unlocked/);
+    assert.ok(view(160).includes(`› 02-02 03:04 ${name.slice(0, 5)}…${name.slice(-8)} unlocked · ${home}`));
     app.key("2");
     await see(/First disk page/);
     assert.match(view(), /N next/);

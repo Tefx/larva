@@ -92,6 +92,7 @@ export type DiskSessionSummary = {
   cwd: string;
   cwd_exists: boolean;
   lock_state: DiskLockState;
+  updated_at: string;
 };
 
 export type SubagentTerminalStatus = "success" | "failed" | "cancelled";

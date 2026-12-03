@@ -10011,14 +10011,16 @@ async function readSessionHeader(home, taskId2) {
   try {
     const file = await open4(task_id, constants5.O_RDONLY | constants5.O_NONBLOCK | constants5.O_NOFOLLOW);
     try {
-      if (!(await file.stat()).isFile()) throw invalid5();
+      const info = await file.stat();
+      if (!info.isFile()) throw invalid5();
+      const parse3 = (bytes) => ({ ...parseHeader(bytes, task_id), updated_at: info.mtime.toISOString() });
       const buffer = Buffer.alloc(HEADER_LIMIT + 1);
       let used = 0;
       while (used < buffer.length) {
         const { bytesRead } = await file.read(buffer, used, Math.min(8192, buffer.length - used), used);
-        if (bytesRead === 0) return parseHeader(buffer.subarray(0, used), task_id);
+        if (bytesRead === 0) return parse3(buffer.subarray(0, used));
         const newline = buffer.subarray(used, used + bytesRead).indexOf(10);
-        if (newline !== -1) return parseHeader(buffer.subarray(0, used + newline), task_id);
+        if (newline !== -1) return parse3(buffer.subarray(0, used + newline));
         used += bytesRead;
       }
       throw invalid5();
@@ -10037,9 +10039,9 @@ async function sessionCwdExists(cwd) {
   }
 }
 async function readDiskSession(home, taskId2, leases) {
-  const { task_id, cwd } = await readSessionHeader(home, taskId2);
+  const { task_id, cwd, updated_at } = await readSessionHeader(home, taskId2);
   const [cwd_exists, lock_state] = await Promise.all([sessionCwdExists(cwd), leases.diskLockState(task_id)]);
-  return { task_id, cwd, cwd_exists, lock_state };
+  return { task_id, cwd, cwd_exists, lock_state, updated_at };
 }
 async function scanDiskSessions(home, leases, { limit, cursor } = {}) {
   if (limit !== void 0 && (!Number.isSafeInteger(limit) || limit < 0)) {
@@ -13126,9 +13128,10 @@ var actionFor = (row) => row && "run_epoch" in row ? row.cleanup_unconfirmed ? "
 function time(value) {
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return terminalText(value);
-  const date = new Date(parsed);
+  const date = new Date(parsed), today = /* @__PURE__ */ new Date();
   const pad = (part) => String(part).padStart(2, "0");
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth() && date.getDate() === today.getDate() ? `${clock}:${pad(date.getSeconds())}` : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`;
 }
 function statusBadge(item) {
   switch (item.status) {
@@ -13503,7 +13506,7 @@ Enter/y confirm \xB7 Esc/n back`, inner);
             for (const item of list.slice(first, first + viewport)) {
               const button = actionFor(item);
               const isRun = "run_epoch" in item;
-              const text2 = isRun ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${terminalText(item.persona_id)}${progressTag(item)} \xB7 ${terminalText(item.task_preview || item.phase)}` : `${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} \xB7 ${terminalText(item.cwd)}`;
+              const text2 = isRun ? `${time(item.started_at)} ${terminalText(item.persona_id)}${progressTag(item)} \xB7 ${terminalText(item.task_preview || item.phase)}` : `${time(item.updated_at)} ${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} \xB7 ${terminalText(item.cwd)}`;
               const selectedRow = item === active;
               const head = (selectedRow ? "\u203A " : "  ") + (button ? `[${button}] ` : "");
               const badge = isRun ? statusBadge(item) : void 0;

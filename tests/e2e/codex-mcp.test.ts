@@ -463,7 +463,7 @@ test("external-cache MCP uses singleton roots, recorded resume cwd and contained
   await mcp.error(activity, { task_id: escaped }, "LARVA_SESSION_INVALID");
   await mcp.error(status, { task_id: escaped }, "LARVA_SESSION_INVALID");
   assert.deepEqual((await mcp.ok(status, { scope: "disk" })).disk_sessions, [
-    { task_id: id, cwd: f.cwd, cwd_exists: true, lock_state: "unlocked" },
+    { task_id: id, cwd: f.cwd, cwd_exists: true, lock_state: "unlocked", updated_at: (await stat(id)).mtime.toISOString() },
   ]);
   await mcp.error(spawn, { ...worker, task_id: relative, task: "must not resolve relative header" }, "LARVA_SESSION_INVALID");
   await mcp.error(spawn, { ...worker, task_id: id, cwd: f.host, task: "must not override recorded workspace" }, "LARVA_BAD_INPUT");

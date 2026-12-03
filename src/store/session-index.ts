@@ -56,19 +56,21 @@ export async function resolveCanonicalSessionPath(home: string, taskId: string):
   }
 }
 
-export async function readSessionHeader(home: string, taskId: string): Promise<SessionHeader> {
+export async function readSessionHeader(home: string, taskId: string): Promise<SessionHeader & { updated_at: string }> {
   const task_id = await resolveCanonicalSessionPath(home, taskId);
   try {
     const file = await open(task_id, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
-      if (!(await file.stat()).isFile()) throw invalid();
+      const info = await file.stat();
+      if (!info.isFile()) throw invalid();
+      const parse = (bytes: Uint8Array) => ({ ...parseHeader(bytes, task_id), updated_at: info.mtime.toISOString() });
       const buffer = Buffer.alloc(HEADER_LIMIT + 1);
       let used = 0;
       while (used < buffer.length) {
         const { bytesRead } = await file.read(buffer, used, Math.min(8192, buffer.length - used), used);
-        if (bytesRead === 0) return parseHeader(buffer.subarray(0, used), task_id);
+        if (bytesRead === 0) return parse(buffer.subarray(0, used));
         const newline = buffer.subarray(used, used + bytesRead).indexOf(0x0a);
-        if (newline !== -1) return parseHeader(buffer.subarray(0, used + newline), task_id);
+        if (newline !== -1) return parse(buffer.subarray(0, used + newline));
         used += bytesRead;
       }
       throw invalid();
@@ -91,9 +93,9 @@ async function sessionCwdExists(cwd: string): Promise<boolean> {
 type LockReader = { diskLockState(taskId: string): Promise<DiskLockState> };
 
 export async function readDiskSession(home: string, taskId: string, leases: LockReader): Promise<DiskSessionSummary> {
-  const { task_id, cwd } = await readSessionHeader(home, taskId);
+  const { task_id, cwd, updated_at } = await readSessionHeader(home, taskId);
   const [cwd_exists, lock_state] = await Promise.all([sessionCwdExists(cwd), leases.diskLockState(task_id)]);
-  return { task_id, cwd, cwd_exists, lock_state };
+  return { task_id, cwd, cwd_exists, lock_state, updated_at };
 }
 
 /** Page after the last returned task_id in the current mtime order. A missing cursor ends the scan. */

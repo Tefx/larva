@@ -21,9 +21,11 @@ const actionFor = (row: Row | undefined) => row && "run_epoch" in row
 function time(value: string): string {
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return terminalText(value);
-  const date = new Date(parsed);
+  const date = new Date(parsed), today = new Date();
   const pad = (part: number) => String(part).padStart(2, "0");
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth() && date.getDate() === today.getDate()
+    ? `${clock}:${pad(date.getSeconds())}` : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`;
 }
 
 function statusBadge(item: RunSnapshot): { badge: string; color: "accent" | "warning" | "success" | "error" } {
@@ -327,8 +329,8 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             for (const item of list.slice(first, first + viewport)) {
               const button = actionFor(item);
               const isRun = "run_epoch" in item;
-              const text = isRun ? `${time(item.started_at)} ${shortTaskId(item.task_id)} ${terminalText(item.persona_id)}${progressTag(item)} · ${terminalText(item.task_preview || item.phase)}`
-                : `${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} · ${terminalText(item.cwd)}`;
+              const text = isRun ? `${time(item.started_at)} ${terminalText(item.persona_id)}${progressTag(item)} · ${terminalText(item.task_preview || item.phase)}`
+                : `${time(item.updated_at)} ${shortTaskId(item.task_id)} ${terminalText(item.lock_state)} · ${terminalText(item.cwd)}`;
               const selectedRow = item === active;
               const head = (selectedRow ? "› " : "  ") + (button ? `[${button}] ` : "");
               const badge = isRun ? statusBadge(item) : undefined;

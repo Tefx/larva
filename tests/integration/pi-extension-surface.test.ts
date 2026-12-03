@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { createServer as createRpcServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -1032,6 +1032,7 @@ test("structured prompt projection preserves native section replay and a single 
 });
 
 test("TUI log separates selector and detail, preserves short-viewport pages and pins cancellation at ingress", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 2, 12) });
   const { home, workspace } = await fixture(t);
   const f = tuiHost(workspace);
   const task_id = join(home, "state", "sessions", "one.jsonl");
@@ -1045,8 +1046,11 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
     { type: "message", id: "result", parentId: "call", timestamp, message: { role: "toolResult", toolCallId: "saved-read",
       toolName: "read", isError: false, content: [{ type: "text", text: "saved widget contents" }] } },
   ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+  const diskUpdated = new Date(2026, 1, 2, 11, 22, 33);
+  await utimes(task_id, diskUpdated, diskUpdated);
+  const today = new Date(2026, 1, 2, 3, 4, 5).toISOString();
   const row: RunSnapshot = { task_id, run_epoch: "incoming", status: "running", phase: "waiting_for_child", cwd: workspace, persona_id: "\x1b[31malice\x1b[0m",
-    started_at: "\x1b[31mnow\x1b[0m", updated_at: "now", output_state: "pending", tool_call_count: 6, model: "surface/\x1b[31malice\x1b[0m", thinking: "high",
+    started_at: today, updated_at: today, output_state: "pending", tool_call_count: 6, model: "surface/\x1b[31malice\x1b[0m", thinking: "high",
     task_preview: "inspect the \x1b[31mwidget\x1b[0m", active_tool: { tool_call_id: "read-1", name: "\x1b[2Jread", status: "running" }, live_thinking: true,
     live_assistant_preview: "working on the preview", tool_snapshots: [
       ...Array.from({ length: 4 }, (_, index) => ({ tool_call_id: `older-${index}`, name: "read", status: "done" as const })),
@@ -1095,12 +1099,18 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   const input = (key: string) => f.dialog().handleInput(key);
   assertChrome(screen());
   assert.match(visible(), /Select subagent.*○ Active \(1\)   ● Recent   ○ Disk/);
-  assert.match(visible(), /› \[Cancel\] ▶ run now one alice \[read\] · inspect the widget/);
+  assert.match(visible(), /› \[Cancel\] ▶ run 03:04:05 alice \[read\] · inspect the widget/);
   assert.match(screen(), /\x1b\[96m\x1b\[1m› \[Cancel\] /);
   assert.match(screen(), /\x1b\[96m\x1b\[1m▶ run /);
-  assert.match(screen(), /\x1b\[96m\x1b\[1mnow one alice \[read\]/);
+  assert.match(screen(), /\x1b\[96m\x1b\[1m03:04:05 alice \[read\]/);
   assert.doesNotMatch(screen(), /\x1b\[31m|\x1b\[2J/, "sanitize selector text before styling");
   assert.doesNotMatch(visible(), /● 1 Summary/);
+  row.started_at = new Date(2026, 1, 1, 3, 4, 5).toISOString();
+  input("["); await settleInput();
+  assert.match(visible(), /Select subagent.*● Active \(1\)   ○ Recent   ○ Disk/);
+  assert.match(visible(), /› \[Cancel\] ▶ run 02-01 03:04 alice \[read\] · inspect the widget/);
+  row.started_at = today;
+  input("]"); await settleInput();
   input("\r");
   assert.match(visible(), /● 1 Summary   ○ 2 Prompt   ○ 3 Output   ○ 4 Timeline   ○ 5 Metadata/);
   assert.match(visible(), /─ Run ─+[\s\S]*Route:\s+surface\/alice · thinking: high[\s\S]*─ Prompt ─+[\s\S]*─ Result ─+/);
@@ -1160,7 +1170,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   row.cleanup_unconfirmed = true;
   await updated();
   input("\x1b[B");
-  assert.match(visible(), /› \[Retry cleanup\] ⚠ cln now one alice · inspect the widget/);
+  assert.match(visible(), /› \[Retry cleanup\] ⚠ cln 03:04:05 alice · inspect the widget/);
   assert.match(screen(), /\x1b\[93m\x1b\[1m⚠ cln /);
   const retryRow = visible().split("\n").findIndex(line => line.includes("[Retry cleanup]"));
   const retryEnd = visible().split("\n")[retryRow].indexOf("]");
@@ -1174,7 +1184,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   row.output_state = "inline";
   await updated();
   assert.match(visible(), /Select subagent.*○ Active \(0\)   ● Recent   ○ Disk/);
-  assert.match(visible(), /› ✓ ok  now one alice · inspect the widget/);
+  assert.match(visible(), /› ✓ ok  03:04:05 alice · inspect the widget/);
   assert.match(screen(), /\x1b\[92m\x1b\[1m✓ ok  /);
   input("3"); await settleInput();
   assert.match(visible(), /^│ +\{"answer":42\} +│█$/m);
@@ -1192,6 +1202,12 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   input("\x1b"); assert.match(visible(), /Recorded tools/);
   input("v"); await painted(/Recorded result[\s\S]*saved widget contents/);
   input("5"); assert.match(visible(), /─ Metadata ─+[\s\S]*Epoch:\s+replacement-after-press/);
+  for (const tab of ["1", "5"]) {
+    input(tab);
+    assert.ok(plain(f.render(200).join("\n")).includes(`Task ID:        ${task_id}`));
+  }
+  input("]"); await painted(/› 11:22:33 one unlocked · /);
+  assert.ok(plain(f.render(200).join("\n")).includes(`› 11:22:33 one unlocked · ${workspace}`));
   input("\x1b");
   await opened;
   assert.equal(updates.listenerCount("change"), 0);

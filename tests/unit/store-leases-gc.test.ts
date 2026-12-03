@@ -624,6 +624,9 @@ test("session index validates line one and containment and reports the workspace
   const goneCwd = join(paths.home, "gone");
   await writeFile(valid, `${JSON.stringify({ type: "session", version: 2, cwd: paths.home })}\nnot JSON`);
   await writeFile(missing, JSON.stringify({ type: "session", version: 3, cwd: goneCwd }));
+  const older = new Date("2026-01-01T00:00:00Z"), newer = new Date("2026-01-01T00:00:01Z");
+  await utimes(valid, older, older);
+  await utimes(missing, newer, newer);
   await writeFile(invalid, JSON.stringify({ type: "session", version: 3, cwd: "relative" }));
   await writeFile(outside, await readFile(valid));
   await symlink(outside, escaped);
@@ -631,12 +634,11 @@ test("session index validates line one and containment and reports the workspace
   await assert.rejects(readSessionHeader(paths.home, escaped), { code: "LARVA_SESSION_INVALID" });
   const lease = await leases.acquire(valid);
   const realValid = await realpath(valid);
-  assert.deepEqual(await readDiskSession(paths.home, realValid, leases), {
-    task_id: realValid, cwd: paths.home, cwd_exists: true, lock_state: "active_local",
-  });
+  const active = { task_id: realValid, cwd: paths.home, cwd_exists: true, lock_state: "active_local", updated_at: older.toISOString() };
+  assert.deepEqual(await readDiskSession(paths.home, realValid, leases), active);
   assert.deepEqual(await scanDiskSessions(paths.home, leases), [
-    { task_id: await realpath(missing), cwd: goneCwd, cwd_exists: false, lock_state: "unlocked" },
-    { task_id: realValid, cwd: paths.home, cwd_exists: true, lock_state: "active_local" },
+    { task_id: await realpath(missing), cwd: goneCwd, cwd_exists: false, lock_state: "unlocked", updated_at: newer.toISOString() },
+    active,
   ]);
   await lease.release();
 }));
