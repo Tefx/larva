@@ -98,6 +98,26 @@ export type DiskSessionSummary = {
 export type SubagentTerminalStatus = "success" | "failed" | "cancelled";
 export type SubagentStatus = "accepted" | "running" | "awaiting_input" | "cancelling" | SubagentTerminalStatus;
 export type SubagentPhase = "starting" | "waiting_for_child" | "stall_suspected" | "awaiting_input" | "cancelling" | SubagentTerminalStatus;
+export type LarvaRuntimeReadiness = "initializing" | "ready" | "reloading" | "stopped";
+export type RuntimeSubagentSummary = {
+  taskId: string; runEpoch: string; personaId: string;
+  status: Exclude<SubagentStatus, SubagentTerminalStatus>;
+  phase: Exclude<SubagentPhase, SubagentTerminalStatus>;
+  startedAtMs: number; updatedAtMs: number; toolCallCount: number;
+  model?: string; thinking?: ThinkingLevel; activeTool?: string; liveThinking: boolean;
+};
+export type LarvaRuntimeStateV1 = {
+  schemaVersion: 1; readiness: LarvaRuntimeReadiness; isLaunchedChild: boolean; subagentDepth: number;
+  activePersona: { id: string; specDigest: string } | null;
+  lease: { originPersonaId: string | null } | null;
+  switchMode: SwitchMode; modelMapProfile: { name: string; generation: number };
+  routeUncertain: boolean; restoreFailed: boolean;
+  subagents: {
+    inFlightTotal: number; running: number; stalled: number; awaitingInput: number; cancelling: number;
+    settling: number; pendingResultCallbacks: number; pendingCallbacks: number; unconfirmedCleanup: number;
+    activeRuns?: ReadonlyArray<RuntimeSubagentSummary>;
+  };
+};
 export type OutputState = "pending" | "inline" | "artifactized" | "delivery_failed" | "evicted";
 export type CancelOutcome = "cancelled" | "already_terminal" | "not_found" | "cleanup_unconfirmed";
 export type ArtifactRef = { path: string; bytes: number; sha256?: string; lines?: number };

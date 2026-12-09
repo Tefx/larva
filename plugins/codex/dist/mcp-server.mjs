@@ -7379,7 +7379,7 @@ import { randomUUID as randomUUID5 } from "node:crypto";
 import { stat as stat7 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
 import { delimiter as delimiter2, join as join14 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // src/core/errors.ts
 import { types } from "node:util";
@@ -7447,6 +7447,7 @@ function toErrorEnvelope(err) {
 import { Buffer as Buffer2 } from "node:buffer";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 function resolveLarvaHome(env = process.env) {
   const home = env.LARVA_HOME;
   if (home === void 0 || home === "") return join(env.HOME || homedir(), ".larva");
@@ -7578,7 +7579,7 @@ import { constants as constants8 } from "node:fs";
 import { lstat as lstat7, open as open6, realpath as realpath6, rename as rename5, rm as rm4, stat as stat5, writeFile as writeFile2 } from "node:fs/promises";
 import { setTimeout as delay2 } from "node:timers/promises";
 import { basename as basename10, dirname as dirname10, isAbsolute as isAbsolute4, join as join11, resolve as resolve5 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/core/config.ts
 import { join as join2 } from "node:path";
@@ -10113,7 +10114,7 @@ async function workspace(home, input, ctx) {
     const roots = (await ctx.listRoots?.())?.roots;
     if (Array.isArray(roots) && roots.length === 1 && typeof roots[0]?.uri === "string" && /^file:\/\//i.test(roots[0].uri)) {
       const u = new URL(roots[0].uri);
-      if (u.protocol === "file:" && !u.host && !u.search && !u.hash) return { cwd: await directory(fileURLToPath(u), "LARVA_CWD_REQUIRED") };
+      if (u.protocol === "file:" && !u.host && !u.search && !u.hash) return { cwd: await directory(fileURLToPath2(u), "LARVA_CWD_REQUIRED") };
     }
   } catch {
   }
@@ -10345,6 +10346,8 @@ var Fleet = class {
   outbox = new RunOutbox();
   failures = [];
   observers = /* @__PURE__ */ new Set();
+  settling = /* @__PURE__ */ new Map();
+  // Publications can outlive both process ownership and the outbox ring.
   callbacks = /* @__PURE__ */ new Map();
   usageQueue = [];
   activity = /* @__PURE__ */ new WeakMap();
@@ -10364,6 +10367,12 @@ var Fleet = class {
     this.profile = profile;
   }
 };
+function livePartition(s) {
+  if (s.cleanup_unconfirmed) return "unconfirmed";
+  if (s.status === "running" && s.phase === "stall_suspected") return "stalled";
+  if (s.status === "running" || s.status === "accepted") return "running";
+  if (s.status === "awaiting_input" || s.status === "cancelling") return s.status;
+}
 var SubagentSupervisor = class {
   home;
   #fleet;
@@ -10375,6 +10384,7 @@ var SubagentSupervisor = class {
   }
   adoptReloadSource(source) {
     const fleet = source[reloadFleet]();
+    fleet.settling ??= /* @__PURE__ */ new Map();
     fleet.usageQueue ??= [];
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
@@ -10407,6 +10417,7 @@ var SubagentSupervisor = class {
       fleet.map = void 0;
       ++fleet.generation;
       ++fleet.sessionEpoch;
+      fleet.settling.clear();
       this.barrier.retire();
       for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
         run.parent = void 0;
@@ -10445,8 +10456,10 @@ var SubagentSupervisor = class {
   }
   #deliver() {
     const fleet = this.#fleet;
+    let drained = false;
     for (const [id, { key, message }] of fleet.callbacks) {
-      if (fleet.reloading) return;
+      if (fleet.reloading) break;
+      drained = true;
       fleet.callbacks.delete(id);
       const epoch = fleet.sessionEpoch;
       const settle = (state) => {
@@ -10462,6 +10475,7 @@ var SubagentSupervisor = class {
         settle("failed");
       }
     }
+    if (drained) this.#notify();
   }
   #taskSyntax(id) {
     if (typeof id !== "string" || !isAbsolute4(id) || resolve5(id) !== id || id.includes("\0") || !id.endsWith(".jsonl")) bad("Expected a canonical .jsonl task_id.");
@@ -10851,8 +10865,8 @@ var SubagentSupervisor = class {
       const rpc = run.rpc = launchChild(
         {
           piScript: installation.path,
-          extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
-          preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)),
+          extension: this.#opts.extension ?? fileURLToPath2(new URL("./pi-extension.js", import.meta.url)),
+          preload: this.#opts.preload ?? fileURLToPath2(new URL("./child-rpc-preload.mjs", import.meta.url)),
           extensionSources: box.extension_sources,
           env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile },
           home,
@@ -11000,7 +11014,11 @@ var SubagentSupervisor = class {
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
     run.s.pending_input = null;
-    this.#fleet.outbox.retain(run.s, run.prompt);
+    const fleet = this.#fleet;
+    if (!fleet.closing && run.parent !== void 0 && run.sessionEpoch === fleet.sessionEpoch) {
+      fleet.settling.set(run.parent, (fleet.settling.get(run.parent) ?? 0) + 1);
+    }
+    fleet.outbox.retain(run.s, run.prompt);
     this.#notify();
   }
   async #publish(run, text2) {
@@ -11020,10 +11038,14 @@ var SubagentSupervisor = class {
         this.barrier.delivery(epoch, "stale");
         return;
       }
+      const remaining = fleet.settling.get(run.parent) - 1;
+      if (remaining) fleet.settling.set(run.parent, remaining);
+      else fleet.settling.delete(run.parent);
       fleet.callbacks.set(epoch, { key: run.parent, message: {
         customType: "larva-subagent-result",
         details: terminalOutput(run.s, output)
       } });
+      this.#notify();
       this.#deliver();
     }
   }
@@ -11203,10 +11225,8 @@ var SubagentSupervisor = class {
   liveCounts() {
     const counts = { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 };
     for (const { s } of this.#fleet.active.values()) {
-      if (s.cleanup_unconfirmed) counts.unconfirmed++;
-      else if (s.status === "running" && s.phase === "stall_suspected") counts.stalled++;
-      else if (s.status === "running" || s.status === "accepted") counts.running++;
-      else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
+      const partition = livePartition(s);
+      if (partition) counts[partition]++;
     }
     return counts;
   }
@@ -11245,6 +11265,9 @@ var SubagentSupervisor = class {
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown() {
     this.#fleet.closing = true;
+    this.#fleet.settling.clear();
+    this.#fleet.callbacks.clear();
+    this.barrier.retire();
     this.#fleet.usageQueue.length = 0;
     const owned = [...this.#fleet.active.values()];
     const cleanup = owned.map(async (run) => {
@@ -13491,8 +13514,8 @@ async function runMcpServer(env = process.env) {
     personas,
     env: { ...env, PATH: path.join(delimiter2) },
     ...import.meta.url.endsWith(".ts") && {
-      extension: fileURLToPath2(new URL("./pi-extension.ts", import.meta.url)),
-      preload: fileURLToPath2(new URL("./child-rpc-preload.ts", import.meta.url))
+      extension: fileURLToPath3(new URL("./pi-extension.ts", import.meta.url)),
+      preload: fileURLToPath3(new URL("./child-rpc-preload.ts", import.meta.url))
     }
   };
   const supervisor = new SubagentSupervisor(options);

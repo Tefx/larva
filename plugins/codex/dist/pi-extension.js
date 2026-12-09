@@ -8254,6 +8254,7 @@ function redactCredentials(text2) {
 import { Buffer as Buffer2 } from "node:buffer";
 import { homedir } from "node:os";
 import { isAbsolute, join as join3, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 function resolveLarvaHome(env = process.env) {
   const home = env.LARVA_HOME;
   if (home === void 0 || home === "") return join3(env.HOME || homedir(), ".larva");
@@ -8297,6 +8298,41 @@ function isLexicallyContained(root, candidate) {
   }
   const rel = relative(root, candidate);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+function classifySubagentArtifactPath(raw, cwd, userHome, canonicalLarvaHome, configuredLarvaHome) {
+  if (!raw || raw.includes("\0")) return null;
+  const expand = (path) => {
+    if (sep === "\\" && !path.includes("\\")) {
+      path = path.replace(
+        /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
+        (_, drive, rest) => `${drive.toUpperCase()}:\\${(rest ?? "").replaceAll("/", "\\")}`
+      );
+    }
+    if (path === "~") return userHome;
+    if (path.startsWith("~/") || sep === "\\" && path.startsWith("~\\")) return join3(userHome, path.slice(2));
+    return path.startsWith("file://") ? fileURLToPath(path) : path;
+  };
+  let resolved;
+  try {
+    const path = expand(raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, ""));
+    const base = expand(cwd);
+    resolved = isAbsolute(path) ? resolve(path) : resolve(base, path);
+  } catch {
+    return null;
+  }
+  if (resolved.includes("\0")) return null;
+  const roots = [getLarvaHomePaths(canonicalLarvaHome).artifacts];
+  if (configuredLarvaHome && configuredLarvaHome !== canonicalLarvaHome) roots.push(getLarvaHomePaths(configuredLarvaHome).artifacts);
+  if (roots.some((root) => relative(root, resolved) === "")) return null;
+  if (!roots.some((root) => isLexicallyContained(root, resolved)) && !resolved.includes(`${sep}subagent-output-artifacts${sep}`)) return null;
+  const nfd = resolved.normalize("NFD");
+  return /* @__PURE__ */ new Set([
+    resolved,
+    resolved.replace(/ (AM|PM)\./gi, "\u202F$1."),
+    nfd,
+    resolved.replaceAll("'", "\u2019"),
+    nfd.replaceAll("'", "\u2019")
+  ]);
 }
 function assertContainedRealpath(realRoot, realCandidate) {
   if (!isLexicallyContained(realRoot, realCandidate)) {
@@ -8764,6 +8800,20 @@ ${activePersona.prompt}${guidance}`),
 var PERSONA_COMMIT = "larva-active-persona-commit";
 var MODE_OVERRIDE = "larva-agent-persona-switch-mode";
 var ROUTE_ATTRIBUTION = "larva-native-route-attribution";
+function sessionProjection({ activePersona, lease, profile }, switchMode, routeUncertain, restoreFailed) {
+  return {
+    activePersona: activePersona && { id: activePersona.id, specDigest: activePersona.spec_digest },
+    lease: lease && { originPersonaId: lease.origin_persona_id },
+    modelMapProfile: { name: profile.name, generation: profile.generation },
+    switchMode,
+    routeUncertain,
+    restoreFailed
+  };
+}
+function reloadSessionProjection(snapshot, child) {
+  const mode = snapshot.effectiveSwitchMode ?? (child ? "manual" : snapshot.modeOverride ?? snapshot.config?.switch_mode ?? "confirm");
+  return sessionProjection(snapshot, mode, !!snapshot.routeUncertain, !!snapshot.restoreFailed);
+}
 function snapshotError(error) {
   return error && { code: error.code, message: error.message, details: error.details, exitCode: error.exitCode };
 }
@@ -8920,6 +8970,14 @@ var SessionContext = class _SessionContext {
   }
   get activePersona() {
     return this.#persona;
+  }
+  get runtimeState() {
+    return sessionProjection(
+      { activePersona: this.#persona, lease: this.#lease.origin, profile: this.#profile },
+      this.switchMode,
+      this.routeUncertain,
+      this.restoreFailed
+    );
   }
   get config() {
     return this.#config;
@@ -9164,6 +9222,7 @@ var SessionContext = class _SessionContext {
       config: this.#config,
       flags: this.#options.flags,
       modeOverride: this.#modeOverride,
+      effectiveSwitchMode: this.switchMode,
       lease: this.#lease.origin,
       autonomousChain: this.#lease.autonomousChain,
       profile: { ...this.#profile, error: snapshotError(this.#profile.error) },
@@ -9455,7 +9514,7 @@ import { constants as constants8 } from "node:fs";
 import { lstat as lstat7, open as open6, realpath as realpath6, rename as rename5, rm as rm4, stat as stat5, writeFile as writeFile2 } from "node:fs/promises";
 import { setTimeout as delay2 } from "node:timers/promises";
 import { basename as basename11, dirname as dirname10, isAbsolute as isAbsolute4, join as join12, resolve as resolve5 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/store/artifacts.ts
 import { createHash, randomUUID } from "node:crypto";
@@ -9681,14 +9740,14 @@ var exec = promisify(execFile);
 async function readStartToken(pid) {
   if (process.platform === "linux") {
     if (await readlink("/proc/self") !== String(process.pid)) return void 0;
-    const [system, stat6] = await Promise.all([
+    const [system, stat7] = await Promise.all([
       readFile("/proc/stat", "utf-8"),
       readFile(`/proc/${pid}/stat`, "utf-8")
     ]);
     const boot = /^btime[ \t]+([0-9]+)$/m.exec(system)?.[1];
-    const commEnd = stat6.lastIndexOf(")");
-    if (!stat6.startsWith(`${pid} (`) || commEnd < 0 || !boot) return void 0;
-    const ticks = stat6.slice(commEnd + 1).trimStart().split(/\s+/)[19];
+    const commEnd = stat7.lastIndexOf(")");
+    if (!stat7.startsWith(`${pid} (`) || commEnd < 0 || !boot) return void 0;
+    const ticks = stat7.slice(commEnd + 1).trimStart().split(/\s+/)[19];
     if (ticks !== void 0 && /^[0-9]+$/.test(ticks)) return `linux:${boot}:${ticks}`;
   } else if (process.platform === "darwin") {
     const { stdout } = await exec("/bin/ps", ["-p", String(pid), "-o", "stat=,lstart="], {
@@ -11685,7 +11744,7 @@ async function workspace(home, input, ctx) {
     const roots = (await ctx.listRoots?.())?.roots;
     if (Array.isArray(roots) && roots.length === 1 && typeof roots[0]?.uri === "string" && /^file:\/\//i.test(roots[0].uri)) {
       const u = new URL(roots[0].uri);
-      if (u.protocol === "file:" && !u.host && !u.search && !u.hash) return { cwd: await directory(fileURLToPath(u), "LARVA_CWD_REQUIRED") };
+      if (u.protocol === "file:" && !u.host && !u.search && !u.hash) return { cwd: await directory(fileURLToPath2(u), "LARVA_CWD_REQUIRED") };
     }
   } catch {
   }
@@ -11917,6 +11976,8 @@ var Fleet = class {
   outbox = new RunOutbox();
   failures = [];
   observers = /* @__PURE__ */ new Set();
+  settling = /* @__PURE__ */ new Map();
+  // Publications can outlive both process ownership and the outbox ring.
   callbacks = /* @__PURE__ */ new Map();
   usageQueue = [];
   activity = /* @__PURE__ */ new WeakMap();
@@ -11936,6 +11997,67 @@ var Fleet = class {
     this.profile = profile;
   }
 };
+function livePartition(s) {
+  if (s.cleanup_unconfirmed) return "unconfirmed";
+  if (s.status === "running" && s.phase === "stall_suspected") return "stalled";
+  if (s.status === "running" || s.status === "accepted") return "running";
+  if (s.status === "awaiting_input" || s.status === "cancelling") return s.status;
+}
+function runtimeSubagents(supervisor, key2, includeActiveRuns = false) {
+  const fleet = supervisor?.[reloadFleet]();
+  const counts = {
+    running: 0,
+    stalled: 0,
+    awaitingInput: 0,
+    cancelling: 0,
+    unconfirmedCleanup: 0,
+    settling: key2 === void 0 ? 0 : fleet?.settling?.get(key2) ?? 0,
+    pendingCallbacks: 0,
+    pendingResultCallbacks: 0
+  };
+  const rows2 = includeActiveRuns ? [] : void 0;
+  if (fleet && key2 !== void 0) {
+    for (const run of fleet.active.values()) {
+      if (run.parent !== key2 || run.sessionEpoch !== fleet.sessionEpoch) continue;
+      const partition = livePartition(run.s);
+      if (!partition) continue;
+      if (partition === "unconfirmed") {
+        counts.unconfirmedCleanup++;
+        continue;
+      }
+      counts[partition === "awaiting_input" ? "awaitingInput" : partition]++;
+      rows2?.push(run.s);
+    }
+    rows2?.sort((a, b) => (fleet.activity.get(b) ?? 0) - (fleet.activity.get(a) ?? 0));
+    for (const cb of fleet.callbacks.values()) if (cb.key === key2) {
+      counts.pendingCallbacks++;
+      if (cb.message.customType === "larva-subagent-result") counts.pendingResultCallbacks++;
+    }
+  }
+  const activeRuns = rows2?.map((s) => {
+    if (isTerminal(s.status) || isTerminal(s.phase)) throw new Error("Expected a live run.");
+    return {
+      taskId: s.task_id,
+      runEpoch: s.run_epoch,
+      personaId: s.persona_id,
+      status: s.status,
+      phase: s.phase,
+      startedAtMs: Date.parse(s.started_at),
+      updatedAtMs: Date.parse(s.updated_at),
+      toolCallCount: s.tool_call_count,
+      ...s.model && { model: s.model },
+      ...s.thinking && { thinking: s.thinking },
+      ...s.active_tool && { activeTool: s.active_tool.name },
+      liveThinking: Boolean(s.live_thinking)
+    };
+  });
+  const { running, stalled, awaitingInput, cancelling, settling, pendingResultCallbacks } = counts;
+  return {
+    ...counts,
+    inFlightTotal: running + stalled + awaitingInput + cancelling + settling + pendingResultCallbacks,
+    ...activeRuns && { activeRuns }
+  };
+}
 var SubagentSupervisor = class {
   home;
   #fleet;
@@ -11947,6 +12069,7 @@ var SubagentSupervisor = class {
   }
   adoptReloadSource(source) {
     const fleet = source[reloadFleet]();
+    fleet.settling ??= /* @__PURE__ */ new Map();
     fleet.usageQueue ??= [];
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
@@ -11979,6 +12102,7 @@ var SubagentSupervisor = class {
       fleet.map = void 0;
       ++fleet.generation;
       ++fleet.sessionEpoch;
+      fleet.settling.clear();
       this.barrier.retire();
       for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
         run.parent = void 0;
@@ -12017,8 +12141,10 @@ var SubagentSupervisor = class {
   }
   #deliver() {
     const fleet = this.#fleet;
+    let drained = false;
     for (const [id, { key: key2, message: message2 }] of fleet.callbacks) {
-      if (fleet.reloading) return;
+      if (fleet.reloading) break;
+      drained = true;
       fleet.callbacks.delete(id);
       const epoch = fleet.sessionEpoch;
       const settle = (state) => {
@@ -12034,6 +12160,7 @@ var SubagentSupervisor = class {
         settle("failed");
       }
     }
+    if (drained) this.#notify();
   }
   #taskSyntax(id) {
     if (typeof id !== "string" || !isAbsolute4(id) || resolve5(id) !== id || id.includes("\0") || !id.endsWith(".jsonl")) bad("Expected a canonical .jsonl task_id.");
@@ -12423,8 +12550,8 @@ var SubagentSupervisor = class {
       const rpc = run.rpc = launchChild(
         {
           piScript: installation.path,
-          extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
-          preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)),
+          extension: this.#opts.extension ?? fileURLToPath2(new URL("./pi-extension.js", import.meta.url)),
+          preload: this.#opts.preload ?? fileURLToPath2(new URL("./child-rpc-preload.mjs", import.meta.url)),
           extensionSources: box.extension_sources,
           env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile },
           home,
@@ -12572,7 +12699,11 @@ var SubagentSupervisor = class {
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
     run.s.pending_input = null;
-    this.#fleet.outbox.retain(run.s, run.prompt);
+    const fleet = this.#fleet;
+    if (!fleet.closing && run.parent !== void 0 && run.sessionEpoch === fleet.sessionEpoch) {
+      fleet.settling.set(run.parent, (fleet.settling.get(run.parent) ?? 0) + 1);
+    }
+    fleet.outbox.retain(run.s, run.prompt);
     this.#notify();
   }
   async #publish(run, text2) {
@@ -12592,10 +12723,14 @@ var SubagentSupervisor = class {
         this.barrier.delivery(epoch, "stale");
         return;
       }
+      const remaining = fleet.settling.get(run.parent) - 1;
+      if (remaining) fleet.settling.set(run.parent, remaining);
+      else fleet.settling.delete(run.parent);
       fleet.callbacks.set(epoch, { key: run.parent, message: {
         customType: "larva-subagent-result",
         details: terminalOutput(run.s, output)
       } });
+      this.#notify();
       this.#deliver();
     }
   }
@@ -12775,10 +12910,8 @@ var SubagentSupervisor = class {
   liveCounts() {
     const counts = { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 };
     for (const { s } of this.#fleet.active.values()) {
-      if (s.cleanup_unconfirmed) counts.unconfirmed++;
-      else if (s.status === "running" && s.phase === "stall_suspected") counts.stalled++;
-      else if (s.status === "running" || s.status === "accepted") counts.running++;
-      else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
+      const partition = livePartition(s);
+      if (partition) counts[partition]++;
     }
     return counts;
   }
@@ -12817,6 +12950,9 @@ var SubagentSupervisor = class {
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown() {
     this.#fleet.closing = true;
+    this.#fleet.settling.clear();
+    this.#fleet.callbacks.clear();
+    this.barrier.retire();
     this.#fleet.usageQueue.length = 0;
     const owned = [...this.#fleet.active.values()];
     const cleanup = owned.map(async (run) => {
@@ -14373,6 +14509,8 @@ ${terminalText(taskId2)}`
 
 // src/surfaces/pi-tools.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
+import { stat as stat6 } from "node:fs/promises";
+import { homedir as homedir4 } from "node:os";
 
 // src/surfaces/tool-schemas.ts
 var hasRequired = (value, keys2) => keys2.every((key2) => Object.hasOwn(value, key2));
@@ -14582,12 +14720,31 @@ function registerPiTools(pi, bindings, launchedChild = false) {
     active.delete(toolCallId);
     observed.add(toolCallId);
   });
-  pi.on("tool_call", async ({ toolName }) => {
+  pi.on("tool_call", async (event, ctx) => {
     try {
-      await bindings.authorize(toolName);
+      await bindings.authorize(event.toolName);
     } catch (error) {
       return { block: true, reason: JSON.stringify(toErrorEnvelope(error)) };
     }
+    if (event.toolName !== "read" || typeof event.input?.path !== "string") return;
+    const { supervisor, key: key2 } = bindings.current();
+    let configuredHome;
+    try {
+      configuredHome = resolveLarvaHome(process.env);
+    } catch {
+    }
+    const candidates2 = classifySubagentArtifactPath(event.input.path, ctx.cwd, process.env.HOME || homedir4(), supervisor.home, configuredHome);
+    if (!candidates2) return;
+    for (const path of candidates2) {
+      try {
+        await stat6(path);
+        return;
+      } catch (error) {
+        if (!isErrno(error, "ENOENT")) return;
+      }
+    }
+    const guidance = runtimeSubagents(supervisor, key2).inFlightTotal > 0 ? "Do not guess or poll paths. full_output_artifact.path is written only at terminal settlement for output over 36,000 code points. Use larva_subagent_status or larva_subagent_activity for progress, or yield for the larva-subagent-result callback." : "No subagents are active in this session. The file was never produced or was pruned by larva gc retention (for example, 7 days / 256 MiB). Use the recorded larva-subagent-result preview or transcript instead of retrying this path.";
+    return { block: true, reason: `The subagent output artifact path does not exist on disk (ENOENT). ${guidance}` };
   });
   const toolBatch = (ctx) => {
     const assistant = ctx.sessionManager.getBranch().findLast((e) => e.type === "message" && e.message.role === "assistant");
@@ -14861,6 +15018,81 @@ function larvaExtension(pi) {
     state.session.resolveSystemPrompt(request, (name) => visible.has(name));
   });
   let unsubscribePrompt = subscribePrompt();
+  let phase = { readiness: "initializing" };
+  function handoverPhase(record2) {
+    return record2?.schema_version === 1 ? { readiness: "reloading", view: {
+      key: record2.key,
+      supervisor: record2.supervisor,
+      session: reloadSessionProjection(record2.snapshot, child)
+    } } : { readiness: "initializing" };
+  }
+  const rawDepth = env.LARVA_PI_SUBAGENT_DEPTH ?? "";
+  const subagentDepth = /^(?:[1-9]\d?|100)$/.test(rawDepth) ? Number(rawDepth) : Number(child);
+  function runtimeState(details = false) {
+    const current2 = phase === "unclaimed" ? handoverPhase(host[handoverKey]) : phase;
+    const ready = current2.readiness === "ready" ? live : void 0;
+    const reload = current2.readiness === "reloading" ? current2.view : void 0;
+    const source = reload ?? ready;
+    return {
+      schemaVersion: 1,
+      readiness: current2.readiness,
+      isLaunchedChild: child,
+      subagentDepth,
+      ...reload ? structuredClone(reload.session) : ready?.session.runtimeState ?? {
+        activePersona: null,
+        lease: null,
+        switchMode: child ? "manual" : "confirm",
+        modelMapProfile: { name: env.LARVA_PI_MODEL_MAP_PROFILE ?? "default", generation: 0 },
+        routeUncertain: false,
+        restoreFailed: false
+      },
+      subagents: runtimeSubagents(source?.supervisor, source?.key, details)
+    };
+  }
+  let previousSummary;
+  function notifyRuntime() {
+    const snapshot = runtimeState();
+    const signature = JSON.stringify(snapshot);
+    if (signature === previousSummary) return;
+    previousSummary = signature;
+    try {
+      pi.events.emit("larva:runtime-state-changed:v1", snapshot);
+    } catch {
+    }
+  }
+  const subscribeRuntime = () => pi.events.on("larva:get-runtime-state:v1", (request) => {
+    if (!isRecord(request) || typeof request.reply !== "function") return;
+    try {
+      request.reply(runtimeState(request.includeActiveRuns === true));
+    } catch {
+    }
+  });
+  let unsubscribeRuntime;
+  function detachRuntime() {
+    dispose?.();
+    dispose = void 0;
+    unsubscribeRuntime?.();
+    unsubscribeRuntime = void 0;
+    phase = { readiness: "initializing" };
+  }
+  const parked = host[handoverKey];
+  if (parked) {
+    parked.releaseResponder?.(false);
+    phase = "unclaimed";
+    previousSummary = JSON.stringify(runtimeState());
+    dispose = parked.supervisor.subscribe(notifyRuntime);
+    parked.releaseResponder = (expired) => {
+      if (!expired) {
+        detachRuntime();
+        return;
+      }
+      dispose?.();
+      dispose = void 0;
+      phase = { readiness: "initializing" };
+      notifyRuntime();
+    };
+  }
+  unsubscribeRuntime = subscribeRuntime();
   const autocompleteUIs = /* @__PURE__ */ new WeakSet();
   const current = () => {
     if (!live) throw new LarvaError("LARVA_SESSION_BUSY", "Larva session is not ready.");
@@ -15015,20 +15247,30 @@ function larvaExtension(pi) {
   });
   registerSubagentMessageRenderers(pi);
   pi.on("session_start", async ({ reason }, ctx) => {
+    const retained = takeHandover();
+    retained?.releaseResponder?.(false);
+    unsubscribeRuntime ??= subscribeRuntime();
     unsubscribePrompt ??= subscribePrompt();
+    phase = { readiness: "initializing" };
     const personaFlag = pi.getFlag("larva-persona");
     const modeFlag = pi.getFlag("larva-mode");
     const persona = (reason === "startup" || child) && typeof personaFlag === "string" ? personaFlag : void 0;
     const mode = reason === "startup" && typeof modeFlag === "string" ? modeFlag : void 0;
-    const retained = takeHandover();
     let unclaimed = retained?.supervisor;
     try {
+      const key2 = `${ctx.sessionManager.getSessionId()}\0${ctx.sessionManager.getSessionFile() ?? ""}`;
+      if (reason === "reload" && retained?.key === key2) {
+        phase = handoverPhase(retained);
+        dispose = retained.supervisor.subscribe(notifyRuntime);
+      }
       if (live) await stopCurrentSession();
       await retireLegacyFleet(ctx, false);
-      const key2 = `${ctx.sessionManager.getSessionId()}\0${ctx.sessionManager.getSessionFile() ?? ""}`;
       const home = await canonicalPath(resolveLarvaHome(env));
       const saved = reason === "reload" && retained?.schema_version === 1 && key2 === retained.key && home === retained.home ? retained : void 0;
       if (unclaimed && !saved) {
+        dispose?.();
+        dispose = void 0;
+        phase = { readiness: "initializing" };
         const supervisor2 = unclaimed;
         unclaimed = void 0;
         await retireSupervisor(supervisor2);
@@ -15068,6 +15310,7 @@ function larvaExtension(pi) {
             }
           }
           if (live?.session === session) {
+            notifyRuntime();
             badge(ctx, session);
             if (action !== "startup") syncTools();
           }
@@ -15161,11 +15404,21 @@ function larvaExtension(pi) {
         if (initial || next !== previousBadge) ctx.ui.setStatus("larva-subagents", next);
         previousBadge = next;
       };
-      dispose = supervisor.subscribe(() => updateSubagentBadge());
+      dispose?.();
+      dispose = supervisor.subscribe(() => {
+        notifyRuntime();
+        updateSubagentBadge();
+      });
       badge(ctx, session);
       updateSubagentBadge(true);
       supervisor.rebind(binding);
+      phase = { readiness: "ready" };
+      notifyRuntime();
     } catch (error) {
+      phase = { readiness: "stopped" };
+      notifyRuntime();
+      dispose?.();
+      dispose = void 0;
       if (live) await stopCurrentSession().catch(() => void 0);
       if (unclaimed) await retireSupervisor(unclaimed).catch(() => void 0);
       if (persona !== void 0 || mode !== void 0 || child) {
@@ -15197,18 +15450,37 @@ function larvaExtension(pi) {
         return;
       }
       const fleet = { key: key2, home, supervisor, initialTools, baseline, visible };
+      dispose = supervisor.subscribe(notifyRuntime);
       const record2 = { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() };
+      phase = handoverPhase(record2);
+      notifyRuntime();
       const expiry = setTimeout(() => {
         if (host[handoverKey]?.expiry !== expiry) return;
-        delete host[handoverKey];
+        const expired = takeHandover();
+        expired?.releaseResponder?.(true);
         void settle().catch(() => void 0);
       }, HANDOVER_TIMEOUT_MS).unref();
-      host[handoverKey] = { ...record2, expiry };
+      host[handoverKey] = { ...record2, expiry, releaseResponder: detachRuntime };
     } finally {
-      if (host[handoverKey]?.supervisor !== supervisor) await settle();
+      if (host[handoverKey]?.supervisor !== supervisor) {
+        if (reload) {
+          phase = { readiness: "stopped" };
+          notifyRuntime();
+          detachRuntime();
+        }
+        await settle();
+      }
     }
   }
   pi.on("session_shutdown", async ({ reason }, ctx) => {
+    if (reason === "reload" && live) {
+      phase = { readiness: "reloading", view: { key: live.key, supervisor: live.supervisor, session: live.session.runtimeState } };
+      notifyRuntime();
+    } else if (reason !== "reload" && unsubscribeRuntime) {
+      phase = { readiness: "stopped" };
+      notifyRuntime();
+      detachRuntime();
+    }
     unsubscribePrompt?.();
     unsubscribePrompt = void 0;
     try {
@@ -15216,6 +15488,7 @@ function larvaExtension(pi) {
     } finally {
       if (reason !== "reload") {
         const abandoned = takeHandover();
+        abandoned?.releaseResponder?.(false);
         try {
           if (abandoned) await retireSupervisor(abandoned.supervisor);
         } finally {
@@ -15235,6 +15508,7 @@ function larvaExtension(pi) {
     if (state.session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
     badge(ctx, state.session);
     await refreshTools(state, branch);
+    notifyRuntime();
   });
   pi.on("model_select", async ({ source }, ctx) => {
     if (!live || selectingRoute || !live.session.routeUncertain) return;

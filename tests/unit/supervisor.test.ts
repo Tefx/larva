@@ -14,7 +14,7 @@ import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earen
 import { sanitizeRpcError } from "../../src/runtime/child-rpc-client.ts";
 import { mcpWaitOutput, RunOutbox, terminalOutput } from "../../src/runtime/outbox.ts";
 import { childSettlementBarrier } from "../../src/runtime/settlement-barrier.ts";
-import { SubagentSupervisor, type NativeBinding } from "../../src/runtime/supervisor.ts";
+import { runtimeSubagents, SubagentSupervisor, type NativeBinding } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentAcceptedReceipt } from "../../src/core/types.ts";
 import { createSessionLeaseStore } from "../../src/store/session-lease.ts";
 import * as capsule from "../../src/store/capsule.ts";
@@ -177,8 +177,16 @@ test("exact status preserves observed missing handles but rejects an installed a
 
 test("resume reopens the transcript under lease after an unlink wins the admission race", () => fixture(async f => {
   const id = join(f.root, "removed.jsonl"); await f.header(id, f.work);
-  const off = f.supervisor.subscribe(() => { off(); unlinkSync(id); }); // after cwd read and slot reservation, before lock install
-  try { await assert.rejects(f.spawn({ task_id: id }), err("LARVA_SESSION_NOT_FOUND")); } finally { off(); }
+  const key = "parent";
+  const counts = () => runtimeSubagents(f.supervisor, key, true);
+  let reserved: ReturnType<typeof counts> | undefined;
+  const off = f.supervisor.subscribe(() => { off(); reserved = counts(); unlinkSync(id); }); // after reservation, before lock install
+  try { await assert.rejects(f.supervisor.spawn({ ...input, task_id: id }, { surface: "pi", cwd: f.work,
+    sessionKey: key, activePersona: { can_spawn: true } }), err("LARVA_SESSION_NOT_FOUND")); } finally { off(); }
+  assert.equal(reserved?.inFlightTotal, 1);
+  assert.ok(reserved?.activeRuns?.[0]);
+  assert.ok(!("model" in reserved.activeRuns[0]) && !("activeTool" in reserved.activeRuns[0]));
+  assert.deepEqual([counts().inFlightTotal, counts().pendingCallbacks, counts().activeRuns], [0, 0, []]);
   assert.deepEqual(await readdir(f.root), []); assert.equal(f.peers.length, 0);
 }));
 
@@ -286,7 +294,9 @@ test("omitted and null assistant text settle as empty inline output", () => fixt
 }));
 
 test("live telemetry publishes bounded text and tool history, then clears transient state on turn and cancel", { timeout: 5000 }, () => fixture(async f => {
-  const s = f.supervisor, receipt = await f.spawn({ task: `  Do\n\t${"🌱".repeat(150)} ` });
+  const s = f.supervisor, key = "telemetry";
+  const receipt = await s.spawn({ ...input, task: `  Do\n\t${"🌱".repeat(150)} ` },
+    { surface: "pi", cwd: f.work, sessionKey: key, activePersona: { can_spawn: true } });
   const snapshot = async () => (await s.status({ task_id: receipt.task_id })).runs[0];
   const emit = f.peers[0].emit;
   const observing = async (done: (run: RunSnapshot) => boolean, produce: () => void) => {
@@ -311,6 +321,10 @@ test("live telemetry publishes bounded text and tool history, then clears transi
     emit({ type: "tool_execution_start", ...tool });
     emit({ type: "tool_execution_update", ...tool, args: { token: "never-show", value: "updated" + "🚀".repeat(180) } });
   });
+  assert.deepEqual(runtimeSubagents(s, key, true).activeRuns, [{ taskId: receipt.task_id, runEpoch: running.run_epoch,
+    personaId: "worker", status: "running", phase: "waiting_for_child", startedAtMs: Date.parse(running.started_at),
+    updatedAtMs: Date.parse(running.updated_at), toolCallCount: 26, model: "local/one", thinking: "medium", activeTool: "example", liveThinking: false }]);
+  assert.deepEqual(runtimeSubagents(s, "other", true).activeRuns, []);
   assert.deepEqual(running.active_tool, { tool_call_id: "latest", name: "example", status: "running" });
   assert.equal(running.tool_snapshots?.length, 25);
   assert.equal(running.tool_call_count, 26);
@@ -1305,6 +1319,10 @@ test("reloaded fleets route paused replies and retain callback, publication, and
     peer.emit({ type: "larva_child_paused", uplink_id: "a", message: "answer?" });
     const paused = await s.wait({ task_ids: [task_id] });
     assert.equal(paused.awaiting_input, true);
+    const counts = () => runtimeSubagents(s, ctx.sessionKey, true);
+    const parked = counts();
+    assert.deepEqual([parked.awaitingInput, parked.pendingCallbacks, parked.pendingResultCallbacks, parked.inFlightTotal], [1, 2, 0, 1]);
+    assert.equal(parked.activeRuns?.[0].status, "awaiting_input");
     const history = paused.runs[0].interactions!;
     assert.deepEqual(history.slice(0, 1), before);
     assert.deepEqual(history.map(({ kind, message }) => [kind, message]), [
@@ -1334,9 +1352,20 @@ test("reloaded fleets route paused replies and retain callback, publication, and
     assert.equal((await s.status({ task_id })).runs[0].cleanup_unconfirmed, true);
     await rm(evidence); assert.equal((await s.cancel({ task_ids: [task_id], reason: "retry" })).results[0].outcome, "already_terminal");
     assert.equal((await s.status({ scope: "active" })).runs.length, 0);
-    publish.resolve();
+    const settling = counts();
+    assert.deepEqual([settling.running, settling.settling, settling.inFlightTotal, settling.activeRuns], [0, 1, 1, []]);
+    const queued = Promise.withResolvers<void>();
+    const offQueue = s.subscribe(() => { if (counts().pendingResultCallbacks) queued.resolve(); });
+    try { publish.resolve(); await queued.promise; } finally { offQueue(); }
     assert.equal((await s.wait({ task_ids: [task_id] })).terminal_outputs[task_id].result_text, `result-${peer.hello.pid}`);
-    reload(); s.rebind(binding);
+    reload();
+    const pending = counts();
+    assert.deepEqual([pending.settling, pending.pendingResultCallbacks, pending.pendingCallbacks, pending.inFlightTotal], [0, 1, 1, 1]);
+    const drains: number[][] = [], offDrain = s.subscribe(() => {
+      const c = counts(); drains.push([c.pendingResultCallbacks, c.pendingCallbacks, c.inFlightTotal]);
+    });
+    try { s.rebind(binding); } finally { offDrain(); }
+    assert.deepEqual(drains, [[0, 0, 0]]);
     assert.deepEqual(messages.map(m => m.customType), ["larva-subagent-uplink", "larva-subagent-uplink", "larva-subagent-uplink", "larva-subagent-result"]);
     const resumed = await f.spawn({ task_id }, s); assert.notEqual(resumed.run_epoch, run_epoch);
     assert.equal((await s.pinned(task_id, run_epoch)).output_state, "inline");

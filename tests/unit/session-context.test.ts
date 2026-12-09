@@ -153,6 +153,7 @@ test("reload snapshot preserves the committed Persona value and startup authorit
   assert.notEqual(snapshot.activePersona?.tools, session.activePersona?.tools);
   assert.deepEqual(snapshot.flags, { persona: "alpha", mode: "free" });
   assert.equal(snapshot.modeOverride, "auto");
+  assert.equal(snapshot.effectiveSwitchMode, "auto");
   assert.equal(snapshot.lease, null);
   const options = { personas: new PersonaStore(home), adapter, loadProfile: async () => undefined };
   const before = writes.slice();
@@ -180,7 +181,12 @@ test("reload snapshot preserves the committed Persona value and startup authorit
   assert.deepEqual(degraded.config, config);
   assert.deepEqual(session.activePersona, committed);
   const nextConfig = parseLarvaConfig({ switch_mode: "manual" });
-  const recovered = SessionContext.fromReloadSnapshot(await degraded.exportReloadSnapshot(), options, nextConfig);
+  const fenced = await degraded.exportReloadSnapshot();
+  assert.equal(fenced.effectiveSwitchMode, "manual");
+  assert.equal(fenced.modeOverride, "free");
+  const stillFenced = SessionContext.fromReloadSnapshot(fenced, options, undefined);
+  assert.equal(stillFenced.runtimeState.switchMode, "manual");
+  const recovered = SessionContext.fromReloadSnapshot(await stillFenced.exportReloadSnapshot(), options, nextConfig);
   assert.deepEqual(recovered.config, nextConfig);
   await recovered.initialize(nextConfig, [commit("beta"), entry(MODE, { mode: "confirm" })], "tree");
   assert.equal(recovered.switchMode, "free", "the startup flag makes the later override persist across tree navigation");

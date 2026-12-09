@@ -39,6 +39,7 @@ import { types } from "node:util";
 import { Buffer as Buffer2 } from "node:buffer";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/runtime/child-rpc-client.ts
 function selectAssistantModel(message) {

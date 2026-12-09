@@ -8,6 +8,8 @@ Native Pi selects the first applicable identity: explicit `--larva-persona <id>`
 
 Switch mode comes from `--larva-mode`, a session-local override, `config.json`, or the default `confirm`, in that order. The startup flag survives `/reload` until `/larva-mode` changes it. In a Larva-launched child, the launch-bound identity and `manual` mode are authoritative on both spawn and resume. Resume verifies the recommitted identity and route before forwarding the task.
 
+If `/reload` cannot read or validate `config.json`, Larva preserves the active persona, route, and stored mode override but fences the effective mode to `manual`. The fence survives consecutive invalid reloads, including their handover windows, until a valid reload restores normal precedence.
+
 ## Switch modes
 
 | Mode | Model-initiated `larva_persona_switch` |
@@ -24,6 +26,8 @@ In `confirm`, the choices are **Borrow once** (default), **Deny**, **Auto-borrow
 ## Turn-scoped leases
 
 The first temporary borrow captures the original persona and exact native `(model, thinking)` pair. Borrows emit `larva-agent-persona-switch-audit`, not the persistent `larva-active-persona-commit` entry. A committed human selection via `/larva-persona`, `Ctrl+Alt+P`, or **Switch persistently** clears the lease and any restoration or routing latch. An ad-hoc model or thinking change, a failed switch, or a denial does not clear it.
+
+The [runtime-state lease projection](INTERFACES.md#runtime-state-events) distinguishes no lease (`null`) from a borrow originating at `larva:none` (`{ originPersonaId: null }`), independently of the current borrowed persona.
 
 Larva restores the lease at terminal turn settlement, not at an intermediate assistant or tool boundary. With `continue_task: true`, the one-turn continuation runs under the borrowed persona before restoration. At settlement Larva restores:
 

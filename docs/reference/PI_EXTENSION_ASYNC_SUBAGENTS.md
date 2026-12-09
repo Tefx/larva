@@ -38,6 +38,10 @@ An accepted receipt requires a verified preload capability (`max_record_bytes: 1
 - Native Pi terminal callbacks are distinct from alerts. In multi-hop runs, a terminal callback obligation settles when the callback is recorded and its consuming turn settles, or when delivery fails, is suppressed, or becomes stale. Alerts and uplinks do not create such obligations. `/reload` retains ownership, epoch, original deadlines, and at-most-once terminal callback delivery.
 - Execution `status` (`accepted`, `running`, `awaiting_input`, `cancelling`, `success`, `failed`, `cancelled`) is separate from `output_state` (`pending`, `inline`, `artifactized`, `delivery_failed`, `evicted`). Results longer than 36,000 code points are written as artifacts. A failed artifact write after successful execution reports `delivery_failed` without turning the run into a failure or replaying it.
 
+The five-counter badge is not an idle test. The [runtime-state protocol](INTERFACES.md#runtime-state-events) includes `settling` and `pendingResultCallbacks` in `inFlightTotal` through the host `sendMessage` handoff, but excludes post-delivery cleanup retries and does not count uplinks twice.
+
+For a parent model, use the terminal `full_output_artifact.path` with authorized host `read` or `grep`; see [paging limits and disk retention](INTERFACES.md#reading-terminal-output-artifacts). The `/larva-subagent` **Output** tab is the human inspection surface, not a model tool.
+
 ## Usage attribution
 
 When `pi.appendUsage` is available, the parent records `kind: "subagent"` usage from each child's completed assistant-message events and authoritative usage entries, including `cache_warm` and nested grandchild rollups. Accounting starts at prompt dispatch and drains through child stdout EOF, including warm pauses, retries, and cancellation. Records use the provider and model reported for that operation; unidentified tool and compaction usage is not attributed. The supervisor deduplicates usage-entry IDs in a 4,096-entry per-run window. Usage changes session totals, not model context.

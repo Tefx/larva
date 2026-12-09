@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { classifySubagentArtifactPath, resolveLarvaHome } from "../core/paths.ts";
+import { isErrno } from "../store/bounded-read.ts";
+import { runtimeSubagents } from "../runtime/supervisor.ts";
 import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { inspectPiSubagentActivity } from "../activity/inspector.ts";
 import { toErrorEnvelope, type ErrorInfo } from "../core/errors.ts";
@@ -52,9 +57,23 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
   pi.on("turn_start", () => observed.clear());
   pi.on("tool_execution_start", ({ toolCallId }) => { active.add(toolCallId); observed.add(toolCallId); });
   pi.on("tool_execution_end", ({ toolCallId }) => { active.delete(toolCallId); observed.add(toolCallId); });
-  pi.on("tool_call", async ({ toolName }) => {
-    try { await bindings.authorize(toolName); }
+  pi.on("tool_call", async (event, ctx) => {
+    try { await bindings.authorize(event.toolName); }
     catch (error) { return { block: true, reason: JSON.stringify(toErrorEnvelope(error)) }; }
+    if (event.toolName !== "read" || typeof event.input?.path !== "string") return;
+    const { supervisor, key } = bindings.current();
+    let configuredHome: string | undefined;
+    try { configuredHome = resolveLarvaHome(process.env); } catch { /* The canonical home still applies. */ }
+    const candidates = classifySubagentArtifactPath(event.input.path, ctx.cwd, process.env.HOME || homedir(), supervisor.home, configuredHome);
+    if (!candidates) return;
+    for (const path of candidates) {
+      try { await stat(path); return; }
+      catch (error) { if (!isErrno(error, "ENOENT")) return; }
+    }
+    const guidance = runtimeSubagents(supervisor, key).inFlightTotal > 0
+      ? "Do not guess or poll paths. full_output_artifact.path is written only at terminal settlement for output over 36,000 code points. Use larva_subagent_status or larva_subagent_activity for progress, or yield for the larva-subagent-result callback."
+      : "No subagents are active in this session. The file was never produced or was pruned by larva gc retention (for example, 7 days / 256 MiB). Use the recorded larva-subagent-result preview or transcript instead of retrying this path.";
+    return { block: true, reason: `The subagent output artifact path does not exist on disk (ENOENT). ${guidance}` };
   });
 
   const toolBatch = (ctx: ExtensionContext) => {

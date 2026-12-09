@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { LarvaError } from "./errors.ts";
 import type { LarvaHomePaths } from "./types.ts";
 
@@ -57,6 +58,36 @@ export function isLexicallyContained(root: string, candidate: string): boolean {
   }
   const rel = relative(root, candidate);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Native read spellings, in probe order. Classification never consults the filesystem. */
+export function classifySubagentArtifactPath(raw: string, cwd: string, userHome: string,
+  canonicalLarvaHome: string, configuredLarvaHome?: string): ReadonlySet<string> | null {
+  if (!raw || raw.includes("\0")) return null;
+  const expand = (path: string) => {
+    if (sep === "\\" && !path.includes("\\")) {
+      path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
+        (_, drive: string, rest?: string) => `${drive.toUpperCase()}:\\${(rest ?? "").replaceAll("/", "\\")}`);
+    }
+    if (path === "~") return userHome;
+    if (path.startsWith("~/") || (sep === "\\" && path.startsWith("~\\"))) return join(userHome, path.slice(2));
+    return path.startsWith("file://") ? fileURLToPath(path) : path;
+  };
+  let resolved: string;
+  try {
+    const path = expand(raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, ""));
+    const base = expand(cwd);
+    resolved = isAbsolute(path) ? resolve(path) : resolve(base, path);
+  } catch { return null; } // Let Pi diagnose malformed URLs.
+  if (resolved.includes("\0")) return null;
+  const roots = [getLarvaHomePaths(canonicalLarvaHome).artifacts];
+  if (configuredLarvaHome && configuredLarvaHome !== canonicalLarvaHome) roots.push(getLarvaHomePaths(configuredLarvaHome).artifacts);
+  if (roots.some(root => relative(root, resolved) === "")) return null;
+  if (!roots.some(root => isLexicallyContained(root, resolved)) &&
+      !resolved.includes(`${sep}subagent-output-artifacts${sep}`)) return null;
+  const nfd = resolved.normalize("NFD");
+  return new Set([resolved, resolved.replace(/ (AM|PM)\./gi, "\u202f$1."), nfd,
+    resolved.replaceAll("'", "\u2019"), nfd.replaceAll("'", "\u2019")]);
 }
 
 /** Check two paths already canonicalized by the caller. */

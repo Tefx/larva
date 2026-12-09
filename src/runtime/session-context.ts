@@ -66,6 +66,7 @@ export type SessionReloadSnapshot = {
   config?: LarvaConfig;
   flags?: SessionOptions["flags"];
   modeOverride?: SwitchMode;
+  effectiveSwitchMode: SwitchMode;
   lease: PersonaLease | null;
   autonomousChain: number;
   profile: ModelMapProfile & { error?: ReloadError };
@@ -73,6 +74,20 @@ export type SessionReloadSnapshot = {
   restoreFailed?: ReloadError;
   routeUncertain?: ReloadError;
 };
+
+type SessionProjectionSource = Pick<SessionReloadSnapshot, "activePersona" | "lease" | "profile">;
+function sessionProjection({ activePersona, lease, profile }: SessionProjectionSource, switchMode: SwitchMode,
+  routeUncertain: boolean, restoreFailed: boolean) {
+  return { activePersona: activePersona && { id: activePersona.id, specDigest: activePersona.spec_digest },
+    lease: lease && { originPersonaId: lease.origin_persona_id }, modelMapProfile: { name: profile.name, generation: profile.generation },
+    switchMode, routeUncertain, restoreFailed };
+}
+
+export function reloadSessionProjection(snapshot: SessionReloadSnapshot, child: boolean) {
+  // A handover exported before effectiveSwitchMode existed can only supply the previous precedence inputs.
+  const mode = snapshot.effectiveSwitchMode ?? (child ? "manual" : snapshot.modeOverride ?? snapshot.config?.switch_mode ?? "confirm");
+  return sessionProjection(snapshot, mode, !!snapshot.routeUncertain, !!snapshot.restoreFailed);
+}
 
 function snapshotError(error: LarvaError | undefined): ReloadError | undefined {
   return error && { code: error.code, message: error.message, details: error.details, exitCode: error.exitCode };
@@ -258,6 +273,10 @@ export class SessionContext {
   }
 
   get activePersona(): PersonaSpec | null { return this.#persona; }
+  get runtimeState() {
+    return sessionProjection({ activePersona: this.#persona, lease: this.#lease.origin, profile: this.#profile },
+      this.switchMode, this.routeUncertain, this.restoreFailed);
+  }
   get config(): LarvaConfig | undefined { return this.#config; }
   /** A successful load may pin literal routing without a map document. */
   get committedModelMap(): Readonly<ModelMapProfile> | undefined {
@@ -500,6 +519,7 @@ export class SessionContext {
       config: this.#config,
       flags: this.#options.flags,
       modeOverride: this.#modeOverride,
+      effectiveSwitchMode: this.switchMode,
       lease: this.#lease.origin,
       autonomousChain: this.#lease.autonomousChain,
       profile: { ...this.#profile, error: snapshotError(this.#profile.error) },

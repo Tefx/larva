@@ -24,7 +24,8 @@ import { confirmPersonaSwitch, selectOption } from "../../src/ui/pi-selector-tui
 import { expandNotice, modalFrame, paintBoxLine, paintSurface, shortTaskId, subagentIdentities, subagentIdentity, terminalLines, truncatePlain } from "../../src/ui/pi-tui-chrome.ts";
 import { PersonaStore } from "../../src/store/persona-store.ts";
 import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
-import type { RunSnapshot, SubagentCancelToolInput, SubagentWaitOutput, SubagentWaitToolInput } from "../../src/core/types.ts";
+import { writeOutputSnapshot } from "../../src/store/artifacts.ts";
+import type { LarvaRuntimeStateV1, RunSnapshot, SubagentCancelToolInput, SubagentWaitOutput, SubagentWaitToolInput } from "../../src/core/types.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const spec = (id: string, extra = {}) => ({ id, description: `Persona ${id}`, prompt: `private prompt ${id}`, model: `surface/${id}`, thinking: "off", can_spawn: true, ...extra });
@@ -78,7 +79,7 @@ function assertChrome(frame: string, { divider = true } = {}) {
 
 // Drive the production extension through Pi's public callback surface. The fake
 // terminal implements only the host I/O boundary; SessionContext and PersonaStore are real.
-function tuiHost(workspace: string) {
+function tuiHost(workspace: string, peerBus?: EventEmitter) {
   const handlers = new Map<string, Function[]>();
   const tools = new Map<string, any>(), commands = new Map<string, any>(), shortcuts = new Map<string, any>();
   const renderers = new Map<string, Function>();
@@ -137,7 +138,9 @@ function tuiHost(workspace: string) {
   } as unknown as ExtensionContext;
   const pi = {
     on: (event: string, fn: Function) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
-    events: { on: (topic: string, listener: (data: unknown) => void) => { events.on(topic, listener); return () => events.off(topic, listener); } },
+    events: { on: (topic: string, listener: (data: unknown) => void) => {
+      const bus = peerBus ?? events; bus.on(topic, listener); return () => bus.off(topic, listener);
+    }, emit: (topic: string, data: unknown) => (peerBus ?? events).emit(topic, data) },
     registerFlag() {}, getFlag() {}, registerMessageRenderer: (type: string, render: Function) => renderers.set(type, render),
     registerTool: (tool: { name: string }) => { tools.set(tool.name, tool); active.push(tool.name); },
     registerCommand: (name: string, command: unknown) => commands.set(name, command),
@@ -164,6 +167,119 @@ function tuiHost(workspace: string) {
     setIdle: (next: boolean) => { idle = next; }, setMouseMode: (mode: typeof mouseMode) => { mouseMode = mode; },
     aborts: () => aborts, refuseBaselineWrites: () => { rejectBaseline = true; } };
 }
+
+function runtimeQuery(pi: ExtensionAPI, includeActiveRuns?: unknown) {
+  const replies: LarvaRuntimeStateV1[] = [];
+  pi.events.emit("larva:get-runtime-state:v1", { includeActiveRuns, reply: (state: LarvaRuntimeStateV1) => replies.push(state) });
+  assert.ok(replies.length <= 1, "only the current Larva responder may reply");
+  return replies[0];
+}
+
+const changed = "larva:runtime-state-changed:v1";
+test("peer state is prompt-opaque, synchronous, and retains effective lease and mode through reload", async t => {
+  const { home, workspace } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  const bus = new EventEmitter();
+  let f = tuiHost(workspace, bus);
+  const states: LarvaRuntimeStateV1[] = [], duringStop: string[] = [];
+  bus.on(changed, state => {
+    states.push(state);
+    if (state.readiness === "stopped") duringStop.push(runtimeQuery(f.pi)?.readiness);
+  });
+  larvaExtension(f.pi);
+  try {
+    const initial = runtimeQuery(f.pi, true);
+    assert.deepEqual([initial.readiness, initial.subagents.inFlightTotal, initial.subagents.activeRuns], ["initializing", 0, []]);
+    for (const request of [null, 42, {}, { reply: "no" }, { reply() { throw Error(); } }]) f.pi.events.emit("larva:get-runtime-state:v1", request);
+    assert.ok(!("activeRuns" in runtimeQuery(f.pi, "true").subagents));
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(runtimeQuery(f.pi).readiness, "ready");
+    await f.commands.get("larva-mode").handler("auto", f.ctx);
+    const borrow = () => f.tools.get("larva_persona_switch").execute("borrow", { persona_id: "bob", reason: "Review" }, undefined, undefined, f.ctx);
+    assert.equal((await borrow()).details.persistent, false);
+    assert.deepEqual(runtimeQuery(f.pi).lease, { originPersonaId: null });
+    await f.emit("agent_settled");
+    assert.equal(runtimeQuery(f.pi).lease, null);
+    await f.commands.get("larva-persona").handler("alice", f.ctx);
+    assert.equal((await borrow()).details.persistent, false);
+    const { spec_digest } = await new PersonaStore(home).get("bob");
+    const id = { id: "bob", specDigest: spec_digest };
+    assert.deepEqual(runtimeQuery(f.pi).activePersona, id);
+    runtimeQuery(f.pi).activePersona!.id = "mutated";
+    assert.deepEqual(runtimeQuery(f.pi).activePersona, id);
+    await writeFile(join(home, "config.json"), "not json");
+    for (const expectedMode of ["auto", "manual"]) {
+      const pre = () => {
+        const s = runtimeQuery(f.pi);
+        assert.deepEqual([s.readiness, s.activePersona, s.lease, s.switchMode], ["reloading", id, { originPersonaId: "alice" }, expectedMode]);
+      };
+      const shutdown = f.emit("session_shutdown", { reason: "reload" }); pre(); await shutdown;
+      f = tuiHost(workspace, bus); larvaExtension(f.pi); pre();
+      const starting = f.emit("session_start", { reason: "reload" }); pre(); await starting;
+      assert.deepEqual([runtimeQuery(f.pi).readiness, runtimeQuery(f.pi).switchMode], ["ready", "manual"]);
+    }
+    const previous = states.length;
+    await f.commands.get("larva-mode").handler("--status", f.ctx);
+    assert.equal(states.length, previous);
+    assert.ok(states.every(s => !("activeRuns" in s.subagents)));
+    await f.emit("session_shutdown", { reason: "quit" });
+    assert.deepEqual(duringStop, ["stopped"]);
+    assert.equal(runtimeQuery(f.pi), undefined);
+    await rm(join(home, "config.json"));
+    const start = f.emit("session_start", { reason: "resume" });
+    assert.equal(runtimeQuery(f.pi).readiness, "initializing"); await start;
+    assert.equal(runtimeQuery(f.pi).readiness, "ready");
+    await writeFile(join(home, "config.json"), "not json");
+    await f.emit("session_start", { reason: "resume" });
+    const failed = runtimeQuery(f.pi);
+    assert.deepEqual([failed.readiness, failed.activePersona, failed.lease, failed.subagents.inFlightTotal], ["stopped", null, null, 0]);
+    assert.equal(states.at(-1)?.readiness, "stopped");
+  } finally { await f.emit("session_shutdown", { reason: "quit" }); }
+});
+
+test("launched-child initialization never projects a zero depth", async t => {
+  const { home, workspace } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  try {
+    process.env.LARVA_PI_LAUNCHED = "1"; process.env.LARVA_PI_SUBAGENT_DEPTH = "0";
+    const f = tuiHost(workspace); larvaExtension(f.pi);
+    const s = runtimeQuery(f.pi);
+    assert.deepEqual([s.isLaunchedChild, s.subagentDepth, s.switchMode], [true, 1, "manual"]);
+    await f.emit("session_shutdown", { reason: "quit" });
+  } finally { delete process.env.LARVA_PI_LAUNCHED; delete process.env.LARVA_PI_SUBAGENT_DEPTH; }
+});
+
+test("artifact read guidance distinguishes disk absence from native errors, spellings, and policy", async t => {
+  const { home, workspace } = await fixture(t);
+  const alias = join(workspace, "alias"); await symlink(home, alias, "dir");
+  t.after(isolateLarvaHome(alias));
+  const f = tuiHost(workspace); larvaExtension(f.pi);
+  const read = (path: string, parentToolCallId?: string) => f.emit("tool_call", { toolName: "read", input: { path }, parentToolCallId });
+  try {
+    await f.emit("session_start", { reason: "startup" });
+    const root = join(home, "state/artifacts"), missing = join(root, "missing.txt"), legacy = join(workspace, "subagent-output-artifacts");
+    for (const path of [missing, join(alias, "state/artifacts/missing.txt"), `@${missing}`, pathToFileURL(missing).href, join(legacy, "missing.txt")]) {
+      for (const parent of [undefined, "nested"]) {
+        const result = await read(path, parent) as { block: boolean; reason: string };
+        assert.equal(result.block, true); assert.match(result.reason, /does not exist on disk \(ENOENT\).*No subagents.*larva gc.*7 days.*256 MiB.*preview/i);
+      }
+    }
+    assert.equal(await read(root), undefined); assert.equal(await read(join(workspace, "ordinary")), undefined);
+    await mkdir(legacy); await writeFile(join(legacy, "child’s.txt"), "retained");
+    assert.equal(await read(join(legacy, "child's.txt")), undefined);
+    assert.equal(await read(join(legacy, "child’s.txt/subfile")), undefined); // ENOTDIR
+    const output = await writeOutputSnapshot(home, "z".repeat(36001));
+    assert.ok(output.full_output_artifact);
+    for (const reason of ["resume", "fork"]) {
+      await f.emit("session_shutdown", { reason }); await f.emit("session_start", { reason });
+      assert.equal(await read(output.full_output_artifact.path), undefined);
+    }
+    await writeFile(join(home, "personas/bob.json"), JSON.stringify(spec("bob", { tools: { allow: [], deny: ["read"] } })));
+    await f.commands.get("larva-persona").handler("bob", f.ctx);
+    const denied = await read(missing, "nested") as { reason: string };
+    assert.equal(JSON.parse(denied.reason).error.code, "LARVA_TOOL_DENIED");
+  } finally { await f.emit("session_shutdown", { reason: "quit" }); }
+});
 
 test("eight closed root Pi tools, visibility and stale invocation checks, native-first completion and Ctrl+Alt+P", async t => {
   const { home, workspace } = await fixture(t);
@@ -1041,7 +1157,9 @@ process.stdin.pipe(peer);`);
   const held = Promise.withResolvers<{ taskId: string; accept: Reply }>();
   const finishHeld = Promise.withResolvers<Reply>();
   const output = "Full child output, not a progress field";
+  let children = 0;
   const server = createRpcServer(socket => {
+    const text = children++ === 0 ? output.repeat(1000) : output;
     let identity: { persona: string; session: string } | undefined;
     let steeringMode = "one-at-a-time";
     const send = (frame: object) => socket.write(JSON.stringify(frame) + "\n");
@@ -1051,7 +1169,10 @@ process.stdin.pipe(peer);`);
       const { persona, session } = identity;
       const { type, id, mode } = JSON.parse(line);
       const reply = (data: object, success = true) => send({ type: "response", command: type, id, success, data });
-      const finish = () => send({ type: "agent_settled", aborted: false });
+      const finish = () => {
+        send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } });
+        send({ type: "agent_settled", aborted: false });
+      };
       if (type === "set_steering_mode") { steeringMode = mode; reply({}); }
       else if (type === "get_state") {
         const accept = () => reply({ persona_id: persona, sessionFile: session, thinkingLevel: "off", steeringMode,
@@ -1063,7 +1184,7 @@ process.stdin.pipe(peer);`);
       } else if (type === "prompt") {
         reply({ disposition: "started" });
         if (persona === "alice") finishHeld.resolve(finish); else finish();
-      } else if (type === "get_last_assistant_text") reply({ text: output });
+      } else if (type === "get_last_assistant_text") reply({ text });
     });
   });
   server.listen(0, "127.0.0.1");
@@ -1087,7 +1208,8 @@ process.stdin.pipe(peer);`);
   // needs to happen while a wait is live, regardless of child startup speed.
   const oldest = await spawnRun("bob", true);
   assert.equal(oldest.status, "success");
-  assert.equal(oldest.output_state, "inline");
+  assert.equal(oldest.output_state, "artifactized");
+  assert.ok(oldest.full_output_artifact);
   for (let i = 0; i < 24; i++) assert.equal((await spawnRun("bob", true)).status, "success");
 
   const brokenSpawn = spawnRun("broken");
@@ -1146,10 +1268,13 @@ process.stdin.pipe(peer);`);
   assert.deepEqual(unexpected, [], "zero-time snapshots and admission errors never emit partials");
 
   const evictionWait = allWait([oldest.task_id, sibling.taskId]);
-  assert.deepEqual(states((await evictionWait.next(() => true)).details.runs), [["success", "success", "inline"], starting]);
+  assert.deepEqual(states((await evictionWait.next(() => true)).details.runs), [["success", "success", "artifactized"], starting]);
   assert.equal((await spawnRun("bob", true)).status, "success");
   const evicted = await evictionWait.next(([run]) => run.output_state === "evicted");
   assert.deepEqual(states(evicted.details.runs), [["success", "success", "evicted"], starting]);
+  const { path } = oldest.full_output_artifact;
+  assert.equal(await f.emit("tool_call", { toolName: "read", input: { path } }), undefined);
+  assert.equal(await readFile(path, "utf8"), output.repeat(1000));
   const timedFrames: unknown[] = [];
   const timed = await wait.execute("timeout", { task_ids: [sibling.taskId], timeout_ms: 25 }, abort.signal,
     (frame: unknown) => timedFrames.push(frame), f.ctx);
@@ -1853,8 +1978,13 @@ test("Pi retires the bridge supervisor when a reload handover expires unclaimed"
     await f.emit("session_shutdown", { reason: "reload" });
     t.mock.timers.tick(29_999);
     assert.equal(bridgeHost[supervisorKey], supervisor);
+    const successor = tuiHost(workspace, f.events); larvaExtension(successor.pi);
+    assert.equal(runtimeQuery(successor.pi).readiness, "reloading");
     t.mock.timers.tick(1);
     assert.equal(Object.hasOwn(process, supervisorKey), false);
+    assert.equal(runtimeQuery(successor.pi).readiness, "initializing");
+    await successor.emit("session_shutdown", { reason: "quit" });
+    assert.equal(runtimeQuery(f.pi), undefined);
   } finally {
     t.mock.timers.reset();
     await f.emit("session_shutdown", { reason: "quit" });
@@ -1954,21 +2084,33 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const waitingForReload = await bill("usage during reload");
   await oldHost.emit("session_shutdown", { reason: "reload" });
   assert.equal(bridgeHost[supervisorKey], originalSupervisor);
+  const queuedResult = Promise.withResolvers<void>();
+  const onQueued = (state: LarvaRuntimeStateV1) => { if (state.subagents.pendingResultCallbacks === 1) queuedResult.resolve(); };
+  oldHost.events.on(changed, onQueued);
   waitingForReload.complete();
   await originalSupervisor.wait({ task_ids: [waitingForReload.task_id] }, "pi");
   await originalSupervisor.cancel({ task_ids: [waitingForReload.task_id], reason: "Join completed run cleanup" });
+  await queuedResult.promise; oldHost.events.off(changed, onQueued);
+  assert.deepEqual([runtimeQuery(oldHost.pi).subagents.pendingCallbacks, runtimeQuery(oldHost.pi).subagents.inFlightTotal], [1, 3]);
   assert.equal(recordUsage.length, 0);
 
   const { default: candidate } = await import(`${extensionURL}?epoch=A`);
   activeHost = firstHost;
   firstHost.entries.push(...oldHost.entries);
   candidate(firstHost.pi);
+  const deliveryStates: LarvaRuntimeStateV1[] = [];
+  firstHost.events.on(changed, s => deliveryStates.push(s));
   await firstHost.emit("session_start", { reason: "reload" });
+  assert.ok(deliveryStates.some(({ readiness, subagents: s }) => readiness === "reloading" && s.pendingResultCallbacks === 0 && s.inFlightTotal === 2));
+  assert.equal(deliveryStates.at(-1)?.readiness, "ready");
   const firstSupervisor = bridgeHost[supervisorKey];
   assert.ok(firstSupervisor);
   assert.notEqual(firstSupervisor, originalSupervisor);
   const { runs: bridgeRuns } = await firstSupervisor.status({ scope: "active", limit: 25 });
   assert.deepEqual(new Set(bridgeRuns.map(run => run.run_epoch)), new Set([retained.run_epoch, cancellable.run_epoch]));
+  const activeRuns = runtimeQuery(firstHost.pi, true).subagents.activeRuns!;
+  assert.deepEqual(activeRuns.map(r => r.runEpoch), bridgeRuns.map(r => r.run_epoch));
+  assert.deepEqual(Object.keys(activeRuns[0]).sort(), ["taskId", "runEpoch", "personaId", "status", "phase", "startedAtMs", "updatedAtMs", "toolCallCount", "model", "thinking", "liveThinking"].sort());
   assert.equal(firstHost.statuses.get("larva-subagents"), "🤖 2");
   assert.equal(firstHost.statuses.get("larva"), "🎭 alice");
   assert.deepEqual(recordUsage.map(r => [r.kind, r.provider, r.model, r.note, r.usage.totalTokens]), [["subagent", "surface", "bob", "bob", 5]]);
@@ -1979,13 +2121,31 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const candidateResponse = await held.get("hold candidate")!.promise;
   const lock = `${concurrent.task_id}.lock`;
   const lease = await readFile(join(lock, "lease.json"), "utf8");
+  const borrow = await firstHost.tools.get("larva_persona_switch").execute("reload-borrow", { persona_id: "bob", reason: "Review" }, undefined, undefined, firstHost.ctx);
+  assert.equal(borrow.details.persistent, false);
+  const guessed = join(home, "state/artifacts/missing.txt"), alias = join(workspace, "linked-home");
+  await symlink(home, alias, "dir"); process.env.LARVA_HOME = alias;
+  try {
+    for (const path of [guessed, `@${guessed}`, pathToFileURL(guessed).href, join(alias, "state/artifacts/missing.txt"), join(workspace, "subagent-output-artifacts/missing.txt")]) {
+      for (const parentToolCallId of [undefined, "nested"]) {
+        const result = await firstHost.emit("tool_call", { toolName: "read", parentToolCallId, input: { path } }) as { block: boolean; reason: string };
+        assert.equal(result.block, true); assert.match(result.reason, /ENOENT.*Do not guess or poll.*36,000.*larva-subagent-result/);
+      }
+    }
+  } finally { process.env.LARVA_HOME = home; }
+  const inReload = (pi: ExtensionAPI) => {
+    const { readiness, activePersona, lease, subagents } = runtimeQuery(pi);
+    assert.deepEqual([readiness, activePersona?.id, lease, subagents.inFlightTotal], ["reloading", "bob", { originPersonaId: "alice" }, 3]);
+  };
   t.mock.timers.tick(59_999);
-  await firstHost.emit("session_shutdown", { reason: "reload" });
+  const exporting = firstHost.emit("session_shutdown", { reason: "reload" }); inReload(firstHost.pi); await exporting;
   assert.equal(bridgeHost[supervisorKey], firstSupervisor);
   activeHost = nextHost;
   const candidateB = await import(`${extensionURL}?epoch=B`);
-  candidateB.default(nextHost.pi);
-  await nextHost.emit("session_start", { reason: "reload" });
+  candidateB.default(nextHost.pi); inReload(nextHost.pi);
+  const starting = nextHost.emit("session_start", { reason: "reload" }); inReload(nextHost.pi); await starting;
+  assert.equal(runtimeQuery(nextHost.pi).readiness, "ready");
+  await nextHost.emit("agent_settled");
   const nextSupervisor = bridgeHost[supervisorKey];
   assert.ok(nextSupervisor);
   assert.notEqual(nextSupervisor, firstSupervisor);
@@ -2119,6 +2279,8 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     const args = { task_ids: [paused.task_id, missing], reason: "Cancel paused run\n界👩🏽‍💻 Context\nFinal line" };
     const cancelled = await runTool(nextHost, "_cancel", args);
     assert.equal(cancelled.details.results[0].outcome, "cleanup_unconfirmed");
+    const counts = runtimeQuery(nextHost.pi, true).subagents;
+    assert.deepEqual([counts.unconfirmedCleanup, counts.inFlightTotal, counts.activeRuns], [1, 0, []]);
     const view = nativeTool(nextHost, "larva_subagent_cancel", args, cancelled);
     assert.match(view.collapsed, /1 cleanup unconfirmed[\s\S]*1 not found/);
     assert.doesNotMatch(view.collapsed, /Final line/);

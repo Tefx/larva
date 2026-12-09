@@ -34,6 +34,10 @@ Equivalent Markdown and JSON normalize to the same object and `sha256:<64-hex>` 
 - Native Pi owns active identity and model state. See [persona switching](PI_AGENT_PERSONA_SWITCH_POLICY.md) for temporary leases and persistent selection. A single idempotent prompt composer replaces Larva identity and persona blocks across hooks and the peer prompt event.
 - The supervisor owns child processes, capsules, transcript leases, deadlines, and terminal output. An accepted run has passed route and prompt checks; it is not a completion receipt. `SubagentSupervisor` also owns validation, per-run deduplication, session binding, and the reload queue for [child usage attribution](PI_EXTENSION_ASYNC_SUBAGENTS.md#usage-attribution). The native extension forwards these usage records to Pi without adding messages to model context. See [asynchronous subagents](PI_EXTENSION_ASYNC_SUBAGENTS.md).
 
+The [runtime-state events](INTERFACES.md#runtime-state-events) combine `SessionContext`'s effective persona, lease and route with the supervisor's session-scoped run and callback counts. The native extension owns responder availability across reload and shutdown; this is a read-only view, not another state store.
+
+`RunOutbox` retains replay metadata for 25 completed epochs, not file access rights. Files under `state/artifacts/` live until disk retention (`larva gc`) removes them. Parents can [read a recorded artifact path](INTERFACES.md#reading-terminal-output-artifacts) even after its epoch leaves the outbox.
+
 ## Distribution
 
 The root `pi-larva` package builds independent ESM bundles without shared chunks or runtime npm dependencies. `dist/pi-extension.js` is the Pi-loadable extension and the only bundle that imports Pi TUI. `dist/cli.mjs` and `dist/mcp-server.mjs` are headless, and `dist/child-rpc-preload.mjs` bridges child output. The Codex plugin ships its own MCP server and sibling runtime bundles in `plugins/codex/dist/`.

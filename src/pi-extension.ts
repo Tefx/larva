@@ -10,10 +10,10 @@ import { modelMapProfilePath, resolveLarvaHome } from "./core/paths.ts";
 import { clipCodePoints, isRecord } from "./core/predicates.ts";
 import { evaluateEffectiveCanSpawn } from "./core/spawn-policy.ts";
 import { composeToolPolicy, evaluateToolInvocation } from "./core/tool-policy.ts";
-import type { EffectiveCanSpawn, PersonaSpec } from "./core/types.ts";
-import { entryData, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
+import type { EffectiveCanSpawn, LarvaRuntimeStateV1, PersonaSpec } from "./core/types.ts";
+import { entryData, reloadSessionProjection, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
 import type { FrameBridge } from "./runtime/settlement-barrier.ts";
-import { SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
+import { runtimeSubagents, SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
 import { canonicalPath } from "./store/session-index.ts";
 import { LARVA_RESOLVE_SYSTEM_PROMPT_EVENT, projectTranscript, replyToSystemPrompt } from "./runtime/system-prompt.ts";
 import { loadDiskModelMap } from "./store/model-map.ts";
@@ -40,7 +40,7 @@ type ProfileTransition = {
   fence?: ReturnType<SubagentSupervisor["commitProfile"]>;
 };
 const host = process as NodeJS.Process & {
-  [handoverKey]?: ReloadRecord & { expiry?: NodeJS.Timeout };
+  [handoverKey]?: ReloadRecord & { expiry?: NodeJS.Timeout; releaseResponder?: (expired: boolean) => void };
   [supervisorKey]?: SubagentSupervisor;
 };
 function retireSupervisor(supervisor: SubagentSupervisor) {
@@ -171,6 +171,58 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     state.session.resolveSystemPrompt(request, name => visible.has(name));
   });
   let unsubscribePrompt: (() => void) | undefined = subscribePrompt();
+  type ReloadView = { key: string; supervisor: SubagentSupervisor; session: SessionContext["runtimeState"] };
+  type Phase = { readiness: "reloading"; view: ReloadView } | { readiness: "initializing" | "ready" | "stopped" };
+  // An unclaimed handover belongs to the process stash, including its original expiry timer.
+  let phase: Phase | "unclaimed" = { readiness: "initializing" };
+  function handoverPhase(record: ReloadRecord | undefined): Phase {
+    return record?.schema_version === 1 ? { readiness: "reloading", view: { key: record.key, supervisor: record.supervisor,
+      session: reloadSessionProjection(record.snapshot, child) } } : { readiness: "initializing" };
+  }
+  const rawDepth = env.LARVA_PI_SUBAGENT_DEPTH ?? "";
+  const subagentDepth = /^(?:[1-9]\d?|100)$/.test(rawDepth) ? Number(rawDepth) : Number(child);
+  function runtimeState(details = false): LarvaRuntimeStateV1 {
+    const current = phase === "unclaimed" ? handoverPhase(host[handoverKey]) : phase;
+    const ready = current.readiness === "ready" ? live : undefined;
+    const reload = current.readiness === "reloading" ? current.view : undefined;
+    const source = reload ?? ready;
+    return { schemaVersion: 1, readiness: current.readiness, isLaunchedChild: child, subagentDepth,
+      ...(reload ? structuredClone(reload.session) : ready?.session.runtimeState ?? { activePersona: null, lease: null,
+        switchMode: child ? "manual" : "confirm", modelMapProfile: { name: env.LARVA_PI_MODEL_MAP_PROFILE ?? "default", generation: 0 },
+        routeUncertain: false, restoreFailed: false }),
+      subagents: runtimeSubagents(source?.supervisor, source?.key, details) };
+  }
+  let previousSummary: string | undefined;
+  function notifyRuntime() {
+    const snapshot = runtimeState();
+    const signature = JSON.stringify(snapshot);
+    if (signature === previousSummary) return;
+    previousSummary = signature;
+    try { pi.events.emit("larva:runtime-state-changed:v1", snapshot); } catch { /* Peer observers do not own this transition. */ }
+  }
+  const subscribeRuntime = () => pi.events.on("larva:get-runtime-state:v1", request => {
+    if (!isRecord(request) || typeof request.reply !== "function") return;
+    try { request.reply(runtimeState(request.includeActiveRuns === true)); } catch { /* Isolate the caller. */ }
+  });
+  let unsubscribeRuntime: (() => void) | undefined;
+  function detachRuntime() {
+    dispose?.(); dispose = undefined;
+    unsubscribeRuntime?.(); unsubscribeRuntime = undefined;
+    phase = { readiness: "initializing" };
+  }
+  const parked = host[handoverKey];
+  if (parked) {
+    parked.releaseResponder?.(false);
+    phase = "unclaimed";
+    previousSummary = JSON.stringify(runtimeState()); // The predecessor already announced this reload.
+    dispose = parked.supervisor.subscribe(notifyRuntime);
+    parked.releaseResponder = expired => {
+      if (!expired) { detachRuntime(); return; }
+      dispose?.(); dispose = undefined;
+      phase = { readiness: "initializing" }; notifyRuntime();
+    };
+  }
+  unsubscribeRuntime = subscribeRuntime();
   const autocompleteUIs = new WeakSet<object>();
   const current = () => {
     if (!live) throw new LarvaError("LARVA_SESSION_BUSY", "Larva session is not ready.");
@@ -316,20 +368,29 @@ export default function larvaExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async ({ reason }, ctx) => {
     // Native /new, /resume and /fork can reuse this extension instance.
+    const retained = takeHandover();
+    retained?.releaseResponder?.(false);
+    unsubscribeRuntime ??= subscribeRuntime();
     unsubscribePrompt ??= subscribePrompt();
+    phase = { readiness: "initializing" };
     const personaFlag = pi.getFlag("larva-persona");
     const modeFlag = pi.getFlag("larva-mode");
     const persona = (reason === "startup" || child) && typeof personaFlag === "string" ? personaFlag : undefined;
     const mode = reason === "startup" && typeof modeFlag === "string" ? modeFlag : undefined;
-    const retained = takeHandover();
     let unclaimed = retained?.supervisor;
     try {
+      const key = `${ctx.sessionManager.getSessionId()}\0${ctx.sessionManager.getSessionFile() ?? ""}`;
+      if (reason === "reload" && retained?.key === key) {
+        phase = handoverPhase(retained);
+        dispose = retained.supervisor.subscribe(notifyRuntime);
+      }
       if (live) await stopCurrentSession();
       await retireLegacyFleet(ctx, false);
-      const key = `${ctx.sessionManager.getSessionId()}\0${ctx.sessionManager.getSessionFile() ?? ""}`;
       const home = await canonicalPath(resolveLarvaHome(env));
       const saved = reason === "reload" && retained?.schema_version === 1 && key === retained.key && home === retained.home ? retained : undefined;
       if (unclaimed && !saved) {
+        dispose?.(); dispose = undefined;
+        phase = { readiness: "initializing" };
         const supervisor = unclaimed;
         unclaimed = undefined;
         await retireSupervisor(supervisor);
@@ -362,6 +423,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
             }
           }
           if (live?.session === session) {
+            notifyRuntime();
             badge(ctx, session);
             if (action !== "startup") syncTools();
           }
@@ -434,11 +496,15 @@ export default function larvaExtension(pi: ExtensionAPI): void {
         if (initial || next !== previousBadge) ctx.ui.setStatus("larva-subagents", next);
         previousBadge = next;
       };
-      dispose = supervisor.subscribe(() => updateSubagentBadge());
+      dispose?.();
+      dispose = supervisor.subscribe(() => { notifyRuntime(); updateSubagentBadge(); });
       badge(ctx, session);
       updateSubagentBadge(true);
       supervisor.rebind(binding);
+      phase = { readiness: "ready" }; notifyRuntime();
     } catch (error) {
+      phase = { readiness: "stopped" }; notifyRuntime();
+      dispose?.(); dispose = undefined;
       if (live) await stopCurrentSession().catch(() => undefined);
       if (unclaimed) await retireSupervisor(unclaimed).catch(() => undefined);
       if (persona !== undefined || mode !== undefined || child) {
@@ -465,24 +531,38 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     try {
       if (!reload) { await session.detach(); return; }
       const fleet = { key, home, supervisor, initialTools, baseline, visible };
+      dispose = supervisor.subscribe(notifyRuntime);
       const record: ReloadRecord = { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() };
+      phase = handoverPhase(record);
+      notifyRuntime();
       const expiry = setTimeout(() => {
         if (host[handoverKey]?.expiry !== expiry) return;
-        delete host[handoverKey];
+        const expired = takeHandover();
+        expired?.releaseResponder?.(true);
         void settle().catch(() => undefined);
       }, HANDOVER_TIMEOUT_MS).unref();
-      host[handoverKey] = { ...record, expiry };
+      host[handoverKey] = { ...record, expiry, releaseResponder: detachRuntime };
     } finally {
-      if (host[handoverKey]?.supervisor !== supervisor) await settle();
+      if (host[handoverKey]?.supervisor !== supervisor) {
+        if (reload) { phase = { readiness: "stopped" }; notifyRuntime(); detachRuntime(); }
+        await settle();
+      }
     }
   }
   pi.on("session_shutdown", async ({ reason }, ctx) => {
+    if (reason === "reload" && live) {
+      phase = { readiness: "reloading", view: { key: live.key, supervisor: live.supervisor, session: live.session.runtimeState } };
+      notifyRuntime();
+    } else if (reason !== "reload" && unsubscribeRuntime) {
+      phase = { readiness: "stopped" }; notifyRuntime(); detachRuntime();
+    }
     unsubscribePrompt?.();
     unsubscribePrompt = undefined;
     try { await stopCurrentSession(reason === "reload"); }
     finally {
       if (reason !== "reload") {
         const abandoned = takeHandover();
+        abandoned?.releaseResponder?.(false);
         try { if (abandoned) await retireSupervisor(abandoned.supervisor); }
         finally { await retireLegacyFleet(ctx, true); }
       }
@@ -499,6 +579,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     if (state.session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
     badge(ctx, state.session);
     await refreshTools(state, branch);
+    notifyRuntime();
   });
   pi.on("model_select", async ({ source }, ctx) => {
     if (!live || selectingRoute || !live.session.routeUncertain) return;

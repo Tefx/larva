@@ -13,7 +13,7 @@ import { getLarvaHomePaths, isLexicallyContained, modelMapProfilePath, resolveBa
 import { isRecord, isValidPersonaId } from "../core/predicates.ts";
 import { redactCredentials } from "../core/redact.ts";
 import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../core/spawn-policy.ts";
-import type { LarvaConfig, McpSubagentSendToolInput, McpSubagentSendToolOutput, McpSubagentToolOutput,
+import type { LarvaConfig, LarvaRuntimeStateV1, RuntimeSubagentSummary, McpSubagentSendToolInput, McpSubagentSendToolOutput, McpSubagentToolOutput,
   SubagentInteraction, SubagentSendReceipt, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, PersonaSpec, RunSnapshot, StartupFailureRecord,
   SubagentAcceptedReceipt, SubagentCancelOutput, SubagentCancelToolInput, SubagentStatusOutput, SubagentStatusToolInput,
   SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceResult, ToolSnapshot } from "../core/types.ts";
@@ -298,6 +298,7 @@ class Fleet {
   outbox = new RunOutbox();
   failures: StartupFailureRecord[] = [];
   observers = new Set<() => void>();
+  settling = new Map<string, number>(); // Publications can outlive both process ownership and the outbox ring.
   callbacks = new Map<string, { key: string; message: Parameters<NativeBinding["steer"]>[0] }>();
   usageQueue: { sessionKey: string; record: ParentUsageAttribution }[] = [];
   activity = new WeakMap<RunSnapshot, number>();
@@ -316,6 +317,45 @@ class Fleet {
   constructor(profile: string) { this.profile = profile; }
 }
 
+function livePartition(s: RunSnapshot) {
+  if (s.cleanup_unconfirmed) return "unconfirmed";
+  if (s.status === "running" && s.phase === "stall_suspected") return "stalled";
+  if (s.status === "running" || s.status === "accepted") return "running";
+  if (s.status === "awaiting_input" || s.status === "cancelling") return s.status;
+}
+
+export function runtimeSubagents(supervisor?: SubagentSupervisor, key?: string, includeActiveRuns = false): LarvaRuntimeStateV1["subagents"] {
+  const fleet = supervisor?.[reloadFleet]();
+  const counts = { running: 0, stalled: 0, awaitingInput: 0, cancelling: 0, unconfirmedCleanup: 0,
+    settling: key === undefined ? 0 : fleet?.settling?.get(key) ?? 0, pendingCallbacks: 0, pendingResultCallbacks: 0 };
+  const rows: RunSnapshot[] | undefined = includeActiveRuns ? [] : undefined;
+  if (fleet && key !== undefined) {
+    for (const run of fleet.active.values()) {
+      if (run.parent !== key || run.sessionEpoch !== fleet.sessionEpoch) continue;
+      const partition = livePartition(run.s);
+      if (!partition) continue;
+      if (partition === "unconfirmed") { counts.unconfirmedCleanup++; continue; }
+      counts[partition === "awaiting_input" ? "awaitingInput" : partition]++;
+      rows?.push(run.s);
+    }
+    rows?.sort((a, b) => (fleet.activity.get(b) ?? 0) - (fleet.activity.get(a) ?? 0));
+    for (const cb of fleet.callbacks.values()) if (cb.key === key) {
+      counts.pendingCallbacks++;
+      if (cb.message.customType === "larva-subagent-result") counts.pendingResultCallbacks++;
+    }
+  }
+  const activeRuns = rows?.map((s): RuntimeSubagentSummary => {
+    if (isTerminal(s.status) || isTerminal(s.phase)) throw new Error("Expected a live run.");
+    return { taskId: s.task_id, runEpoch: s.run_epoch, personaId: s.persona_id, status: s.status, phase: s.phase,
+      startedAtMs: Date.parse(s.started_at), updatedAtMs: Date.parse(s.updated_at), toolCallCount: s.tool_call_count,
+      ...(s.model && { model: s.model }), ...(s.thinking && { thinking: s.thinking }),
+      ...(s.active_tool && { activeTool: s.active_tool.name }), liveThinking: Boolean(s.live_thinking) };
+  });
+  const { running, stalled, awaitingInput, cancelling, settling, pendingResultCallbacks } = counts;
+  return { ...counts, inFlightTotal: running + stalled + awaitingInput + cancelling + settling + pendingResultCallbacks,
+    ...(activeRuns && { activeRuns }) };
+}
+
 export class SubagentSupervisor {
   readonly home: string;
   #fleet: Fleet;
@@ -323,6 +363,7 @@ export class SubagentSupervisor {
   [reloadFleet]() { return this.#fleet; }
   adoptReloadSource(source: SubagentSupervisor) {
     const fleet = source[reloadFleet](); // Use the source's method across module/private-field epochs.
+    fleet.settling ??= new Map();
     fleet.usageQueue ??= []; // Live fleets from before usage attribution lack the queue.
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
@@ -354,6 +395,7 @@ export class SubagentSupervisor {
     const fleet = this.#fleet;
     if (fleet.sessionKey !== undefined && fleet.sessionKey !== binding.sessionKey) {
       fleet.profile = "default"; fleet.map = undefined; ++fleet.generation; ++fleet.sessionEpoch;
+      fleet.settling.clear();
       this.barrier.retire();
       for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
         run.parent = undefined;
@@ -386,8 +428,10 @@ export class SubagentSupervisor {
   }
   #deliver() {
     const fleet = this.#fleet;
+    let drained = false;
     for (const [id, { key, message }] of fleet.callbacks) {
-      if (fleet.reloading) return;
+      if (fleet.reloading) break;
+      drained = true;
       fleet.callbacks.delete(id); // Commit to this binding before invoking external code.
       const epoch = fleet.sessionEpoch;
       const settle = (state: "delivered" | "failed" | "stale") => {
@@ -398,6 +442,7 @@ export class SubagentSupervisor {
         .then(() => settle("delivered"), () => settle("failed")); }
       catch { settle("failed"); }
     }
+    if (drained) this.#notify();
   }
   #taskSyntax(id: unknown) {
     if (typeof id !== "string" || !isAbsolute(id) || resolve(id) !== id || id.includes("\0") || !id.endsWith(".jsonl")) bad("Expected a canonical .jsonl task_id.");
@@ -833,7 +878,11 @@ export class SubagentSupervisor {
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
     run.s.pending_input = null;
-    this.#fleet.outbox.retain(run.s, run.prompt); this.#notify();
+    const fleet = this.#fleet;
+    if (!fleet.closing && run.parent !== undefined && run.sessionEpoch === fleet.sessionEpoch) {
+      fleet.settling.set(run.parent, (fleet.settling.get(run.parent) ?? 0) + 1);
+    }
+    fleet.outbox.retain(run.s, run.prompt); this.#notify();
   }
   async #publish(run: Run, text: string | undefined) {
     const fleet = this.#fleet, epoch = run.s.run_epoch;
@@ -848,8 +897,12 @@ export class SubagentSupervisor {
       if (fleet.closing || run.parent === undefined || run.sessionEpoch !== fleet.sessionEpoch) {
         this.barrier.delivery(epoch, "stale"); return;
       }
+      const remaining = fleet.settling.get(run.parent)! - 1;
+      if (remaining) fleet.settling.set(run.parent, remaining);
+      else fleet.settling.delete(run.parent);
       fleet.callbacks.set(epoch, { key: run.parent, message: { customType: "larva-subagent-result",
         details: terminalOutput(run.s, output) } });
+      this.#notify();
       this.#deliver();
     }
   }
@@ -1013,10 +1066,8 @@ export class SubagentSupervisor {
   liveCounts() {
     const counts = { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 };
     for (const { s } of this.#fleet.active.values()) {
-      if (s.cleanup_unconfirmed) counts.unconfirmed++;
-      else if (s.status === "running" && s.phase === "stall_suspected") counts.stalled++;
-      else if (s.status === "running" || s.status === "accepted") counts.running++;
-      else if (s.status === "awaiting_input" || s.status === "cancelling") counts[s.status]++;
+      const partition = livePartition(s);
+      if (partition) counts[partition]++;
     }
     return counts;
   }
@@ -1053,6 +1104,9 @@ export class SubagentSupervisor {
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown(): Promise<{ settled: boolean }> {
     this.#fleet.closing = true;
+    this.#fleet.settling.clear();
+    this.#fleet.callbacks.clear();
+    this.barrier.retire();
     this.#fleet.usageQueue.length = 0;
     const owned = [...this.#fleet.active.values()];
     const cleanup = owned.map(async run => {

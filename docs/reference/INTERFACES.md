@@ -49,6 +49,21 @@ For send, a missing handle returns `LARVA_SESSION_NOT_FOUND`; a known but inacti
 - Peer Pi extensions can emit `larva:resolve-system-prompt:v1` with `{ scope: "main", systemPrompt, messages?, reply }` for a main agent turn, including in launched children, but not for maintenance or compaction. The callback receives `{ status: "ok", systemPrompt, ...(messages && { messages }) }` or `{ status: "unavailable", reason }`.
 - A settled child assistant error reports `LARVA_CHILD_RUNTIME_FAILED` with redacted detail when available. RPC protocol failures use `LARVA_CHILD_PROTOCOL_FAILED`.
 
+### Runtime-state events
+
+Same-process peers can synchronously query `pi.events.emit("larva:get-runtime-state:v1", { reply })`, optionally adding the boolean `includeActiveRuns` to the request. `reply(snapshot)` receives a fresh `LarvaRuntimeStateV1` copy. No reply means no responder (including host invalidation during `/reload`); it does **not** mean the fleet is idle. Subscribe to `larva:runtime-state-changed:v1` for deduplicated, summary-only snapshots.
+
+- `schemaVersion: 1`; `readiness` is `initializing` before binding, `ready` after hydration and rebind, `reloading` from shutdown entry through successor hydration while a responder is attached, and `stopped` on teardown. Quit publishes `stopped` before unsubscribing. An unclaimed handover expires after 30 seconds.
+- `isLaunchedChild` and `subagentDepth` describe the process. `activePersona` is `{ id, specDigest }` or `null`, never a prompt or tool policy. `lease: null` means no turn borrow; `{ originPersonaId: null }` means a borrow from `larva:none`; a named origin is `{ originPersonaId: "alice" }`. `switchMode` is effective, not just configured. `modelMapProfile: { name, generation }`, `routeUncertain`, and `restoreFailed` describe routing and recovery.
+- `subagents.inFlightTotal = running + stalled + awaitingInput + cancelling + settling + pendingResultCallbacks`. Each owned run counts once from reservation through terminal `sendMessage` handoff. `settling` includes output publication and ownership settlement. `pendingCallbacks` includes queued results **and** uplinks/alerts; do not add it to the sum. Post-delivery `unconfirmedCleanup` does not hold a session in flight.
+- Only `includeActiveRuns: true` adds `subagents.activeRuns`, all owned nonterminal runs, newest activity first. Rows carry `taskId`, `runEpoch`, `personaId`, `status`, `phase`, `startedAtMs`, `updatedAtMs`, `toolCallCount`, `liveThinking`, and, when available, `model`, `thinking`, and the `activeTool` name. Use `status === "awaiting_input"` for paused runs. Neither task text nor tool inputs/outputs are projected.
+
+### Reading terminal output artifacts
+
+For `output_state: "artifactized"`, take `full_output_artifact: { path, bytes, sha256, lines }` from the terminal `larva-subagent-result`. Page that **exact path** with host `read(path, offset, limit)` (line offsets start at 1), or search with `grep`. When a single line exceeds native `read`'s 50 KiB limit, use an authorized read-only byte-range inspection instead. `larva_subagent_activity` inspects transcript tool calls, not the completion file.
+
+A file retained on disk under `larva gc` remains readable across `/reload`, `/resume`, `/fork`, and 25-epoch replay eviction, without an in-memory ownership check. Tool policy is checked first. Only a confirmed `ENOENT` across all native read spellings for a managed or legacy artifact target gets special guidance: wait for publication if runs are in flight; otherwise use the recorded preview/transcript. Other paths and errors are left to Pi.
+
 ## Codex and external MCP
 
 The marketplace entry points to `plugins/codex/`. Its `.mcp.json` runs `node ./dist/mcp-server.mjs` and forwards `LARVA_HOME`, `LARVA_PI_CLI_SCRIPT`, `LARVA_MCP_PARENT_PERSONA`, `PI_CODING_AGENT_DIR`, standard OS/XDG/proxy variables, and provider credential variables. The plugin bundles the server and its sibling runtime files.

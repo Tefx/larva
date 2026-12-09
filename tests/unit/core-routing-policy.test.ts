@@ -4,11 +4,12 @@ import { access, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { loadLarvaConfig, parseLarvaConfig, resolveWatchdogTimeouts } from "../../src/core/config.ts";
 import { LarvaError } from "../../src/core/errors.ts";
 import { isValidProfileName, loadModelMap, parseModelMapDoc, resolveModelRoute } from "../../src/core/model-map.ts";
 import {
-  BASE_PI_AGENT_DIR_ENV, assertContainedRealpath, getLarvaHomePaths, isLexicallyContained, modelMapProfilePath,
+  BASE_PI_AGENT_DIR_ENV, assertContainedRealpath, classifySubagentArtifactPath, getLarvaHomePaths, isLexicallyContained, modelMapProfilePath,
   resolveBasePiAgentDir, resolveContainedPath, resolveExtensionSources, resolveLarvaHome,
 } from "../../src/core/paths.ts";
 import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../../src/core/spawn-policy.ts";
@@ -71,6 +72,24 @@ test("base Pi agent config resolves against the supplied host cwd or home", () =
   assert.equal(resolveBasePiAgentDir({ ...env, [BASE_PI_AGENT_DIR_ENV]: "~/base" }, undefined, host), join(home, "base"));
   assert.equal(resolveBasePiAgentDir({ ...env, PI_CODING_AGENT_DIR: absolute }, undefined, host), absolute);
   assert.equal(resolveBasePiAgentDir({}, home), join(home, ".pi", "agent"));
+});
+
+test("artifact paths use Pi read coordinates and distinct fallback spellings, not filesystem ownership", () => {
+  const user = tmpdir(), home = join(user, "canonical"), configured = join(user, "named root");
+  const root = join(configured, "state", "artifacts"), file = join(root, "é's at 1 AM.txt");
+  const classify = (path: string, cwd = user) => classifySubagentArtifactPath(path, cwd, user, home, configured);
+  for (const path of [file, `@${file}`, "~/named\u2009root/state/artifacts/é's at 1 AM.txt", pathToFileURL(file).href]) {
+    assert.deepEqual([...(classify(path) ?? [])], [file, file.replace(" AM.", "\u202fAM."), file.normalize("NFD"),
+      file.replace("'", "’"), file.normalize("NFD").replace("'", "’")]);
+  }
+  for (const cwd of [root, "~/named root/state/artifacts", pathToFileURL(root).href]) {
+    assert.deepEqual([...(classify("page.txt", cwd) ?? [])], [join(root, "page.txt")]);
+  }
+  for (const path of ["", root, `${root}/../artifacts-other/file`, `@@${file}`, `${file}\0`, "file://%zz",
+    pathToFileURL(root).href + "/%00", "subagent-output-artifacts", "not-subagent-output-artifacts/file"]) assert.equal(classify(path), null);
+  const nested = join(user, "subagent-output-artifacts/home");
+  assert.equal(classifySubagentArtifactPath(join(nested, "state/artifacts"), user, user, nested), null);
+  for (const path of [join(home, "state/artifacts/a"), join(user, "a/subagent-output-artifacts/b/c")]) assert.deepEqual([...classify(path)!], [path]);
 });
 
 test("session containment rejects apparent siblings and both file and directory symlink escapes", async () => {

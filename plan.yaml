@@ -164711,3 +164711,204 @@ phases:
       via shared selectAssistantModel(message) in src/runtime/child-rpc-client.ts
       and closed GATE-M1-ADOPTION-ORACLE Part A by unexporting reloadFleet and removing
       the synthetic Fleet fixture while preserving fleet.usageQueue ??= [].'
+- id: larva_0_9_runtime_state_and_artifact_boundary
+  name: Larva 0.9 Runtime-State Inspection Protocol & Artifact Read-Boundary
+  status: done
+  gate: 'FULL terminal acceptance gate PASS on design/runtime-state-and-artifact-boundary-spec.md
+    (§§1–4, all §4.3 Binding Acceptance Oracles) and design/larva-0.9-architecture.md
+    (§§2.3, 3.3): M1 runtime-state query/notification protocol with exact distinct-run
+    inFlightTotal conservation and /reload continuity; M2 pure artifact path classification
+    and ENOENT-only read guard; S2 reference docs parity; pure src/core/** and zero
+    @earendil-works/pi-tui in .mjs bundles or core/store/runtime/activity; npm run
+    typecheck, npm run build, git diff --exit-code plugins/codex/, and full hermetic
+    npm test passing with zero skipped tests.'
+  context: Pre-reviewed Tier 2 delivery from design/runtime-state-and-artifact-boundary-spec.md
+    and design/larva-0.9-architecture.md (§§2.3, 3.3). Delivers same-process Native
+    Pi runtime-state query/notification (M1/S1), pure artifact path algebra & ENOENT-only
+    missing-artifact read diagnostic (M2), reference documentation parity (S2), extended
+    existing unit/integration tests, and tracked Codex bundle parity with zero new
+    CLI/model tools, zero runtime npm dependencies, zero @earendil-works/pi-* patching,
+    and unchanged cross-epoch disk-retained artifact readability.
+  depends_on:
+  - larva_0_9_pi18_and_tui_hierarchy
+  steps:
+  - id: larva_0_9_runtime_state_and_artifact_boundary.implement
+    name: Implement runtime-state inspection protocol, artifact read boundary, docs,
+      and tests
+    status: done
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
+      Deliver:\n- [F-STATE-1] src/core/types.ts: define `LarvaRuntimeReadiness`, `RuntimeSubagentSummary`\
+      \ (exact §3.1 key set; `status === \"awaiting_input\"` sole discriminant, no\
+      \ `hasPendingInput`), and `LarvaRuntimeStateV1` (`schemaVersion: 1`, prompt-opaque\
+      \ `activePersona`, anti-conflated `lease: { originPersonaId: string | null }\
+      \ | null`, `subagentDepth` normalized to `1..100` when `isLaunchedChild`, `subagents`\
+      \ counters with `settling`, `pendingResultCallbacks`, `pendingCallbacks`, `unconfirmedCleanup`,\
+      \ optional `activeRuns`).\n- [F-STATE-1] src/runtime/session-context.ts: expose\
+      \ read-only runtime/lease projection state and persist committed effective `switchMode`\
+      \ in `SessionReloadSnapshot` across consecutive invalid-config `/reload`s.\n\
+      - [F-STATE-1] src/runtime/supervisor.ts: track live `settling` across `#finalize\
+      \ -> #publish` (preserved in `adoptReloadSource()`), distinguish `pendingResultCallbacks`\
+      \ vs `pendingCallbacks`, conserve `inFlightTotal = running + stalled + awaitingInput\
+      \ + cancelling + settling + pendingResultCallbacks`, project complete owned\
+      \ non-terminal `activeRuns` when `includeActiveRuns === true`, and notify observers\
+      \ in `#deliver()`.\n- [F-STATE-1] src/pi-extension.ts: register load-time `\"\
+      larva:get-runtime-state:v1\"` responder (re-subscribing on `session_start` after\
+      \ non-reload teardown), emit deduplicated summary-only `\"larva:runtime-state-changed:v1\"\
+      `, capture `\"reloading\"` pre-image at `session_shutdown({ reason: \"reload\"\
+      \ })` entry before clearing `live`, serve `\"reloading\"` through async `session_start({\
+      \ reason: \"reload\" })` until `live` + `supervisor.rebind` complete (detaching\
+      \ stale predecessor listeners on shared-bus harnesses and clearing on `HANDOVER_TIMEOUT_MS`),\
+      \ and emit `\"stopped\"` before unsubscribing on non-reload `session_shutdown`.\n\
+      - [F-ARTIFACT-1] src/core/paths.ts: add pure `classifySubagentArtifactPath`\
+      \ in Pi 1.8 `resolveToCwd` frame (`@`, `~`, `file://`, Unicode spaces, canonical/configured\
+      \ `LARVA_HOME`, legacy `subagent-output-artifacts`) plus pure derivation of\
+      \ Pi `resolveReadPathAsync`'s 4 macOS fallback spellings.\n- [F-ARTIFACT-1]\
+      \ src/surfaces/pi-tools.ts: enforce `authorize(event.toolName)` first; block\
+      \ `\"read\"` with string `event.input.path` on classified artifact targets only\
+      \ when `stat` returns `ENOENT` across `resolved` and all distinct native fallbacks,\
+      \ returning `inFlightTotal`-conditioned plain-English `reason`.\n- [S2] docs/reference/{INTERFACES,PI_EXTENSION_ASYNC_SUBAGENTS,ARCHITECTURE,PI_AGENT_PERSONA_SWITCH_POLICY}.md:\
+      \ document M1/S1 events, `inFlightTotal`, `lease`, invalid-reload `manual` fence,\
+      \ `full_output_artifact` consumption/50 KiB line fallback, disk-retention vs\
+      \ `RunOutbox`, and `ENOENT`-only guard.\n- [TESTS & BUILD] Extend existing suites\
+      \ (`tests/unit/core-routing-policy.test.ts`, `tests/unit/session-context.test.ts`,\
+      \ `tests/unit/supervisor.test.ts`, `tests/integration/pi-extension-surface.test.ts`)\
+      \ to cover every §4.3 Binding Acceptance Oracle; run `npm run build` so tracked\
+      \ `plugins/codex/dist/*` matches `dist/`.\n\nImplementation Notes (Non-Binding):\n\
+      - `tests/unit/paths-and-config.test.ts` does not exist in HEAD; put pure `src/core/paths.ts`\
+      \ artifact classification and fallback tests in `tests/unit/core-routing-policy.test.ts`\
+      \ (zero patch-named test files).\n- Keep any new `registerPiTools` binding fields\
+      \ optional so existing callers such as `tests/integration/mcp-server-surface.test.ts`\
+      \ require no edits.\n- Track the active reload responder on the in-process reload\
+      \ handover record so predecessor listeners detach deterministically on shared-bus\
+      \ harnesses and clear on `HANDOVER_TIMEOUT_MS`.\n- Preserve hard non-goals:\
+      \ pure `src/core/**`, zero runtime npm deps, zero `@earendil-works/pi-tui` in\
+      \ `.mjs` bundles or `src/{core,store,runtime,activity}`, zero new CLI/model\
+      \ tools, zero `@earendil-works/pi-*` patching, zero `AssistantMessage`/`thoughtSignature`\
+      \ mutation, zero in-memory ACLs on existing `state/artifacts/*.txt`.\n\nBoundary:\n\
+      - Owner: `senior-engineer`; isolated worktree implementation.\n- scope.allowed_paths:\n\
+      \  - `src/core/types.ts`\n  - `src/core/paths.ts`\n  - `src/runtime/session-context.ts`\n\
+      \  - `src/runtime/supervisor.ts`\n  - `src/surfaces/pi-tools.ts`\n  - `src/pi-extension.ts`\n\
+      \  - `docs/reference/INTERFACES.md`\n  - `docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md`\n\
+      \  - `docs/reference/ARCHITECTURE.md`\n  - `docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md`\n\
+      \  - `tests/unit/core-routing-policy.test.ts`\n  - `tests/unit/session-context.test.ts`\n\
+      \  - `tests/unit/supervisor.test.ts`\n  - `tests/integration/pi-extension-surface.test.ts`\n\
+      \  - `plugins/codex/dist/**`\n- scope.blocked_paths:\n  - `plan.yaml`\n  - `package.json`\n\
+      \  - `tsconfig.json`\n  - `contracts/**`\n  - `design/**`\n- Protected state:\
+      \ hermetic temporary `LARVA_HOME` and `PI_CODING_AGENT_DIR` only; never modify\
+      \ host `~/.larva` or `~/.pi/agent/settings.json`.\n\nAdmit:\n- Every §4.3 oracle\
+      \ exercised by deterministic tests in the 4 existing suites; `npm run typecheck`,\
+      \ `npm run build`, clean `plugins/codex/` build parity (`git diff --exit-code\
+      \ plugins/codex/` after commit/rebuild), bundle layer check, and full hermetic\
+      \ `npm test` pass with zero skipped tests.\n\nRecovery:\n- Keep all mutations\
+      \ inside the step worktree; if a spec contradiction blocks progress, preserve\
+      \ worktree evidence and return `BLOCKED` without editing `plan.yaml` or host\
+      \ state."
+    verification: npm run typecheck && node --test tests/unit/core-routing-policy.test.ts
+      tests/unit/session-context.test.ts tests/unit/supervisor.test.ts tests/integration/pi-extension-surface.test.ts
+      && npm run build && node scripts/build.mjs --check-only && npm test && git status
+      --short plugins/codex/ (and git diff --exit-code plugins/codex/ after commit/rebuild)
+    evidence_template: Commands run, observed test pass/fail/skip counts (targeted
+      + full npm test), typecheck/build/plugins-codex parity receipt, layer/bundle
+      check, and any gaps.
+    refs:
+    - design/runtime-state-and-artifact-boundary-spec.md
+    - design/larva-0.9-architecture.md
+    - src/core/types.ts
+    - src/core/paths.ts
+    - src/runtime/session-context.ts
+    - src/runtime/supervisor.ts
+    - src/surfaces/pi-tools.ts
+    - src/pi-extension.ts
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - docs/reference/ARCHITECTURE.md
+    - docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md
+    - tests/unit/core-routing-policy.test.ts
+    - tests/unit/session-context.test.ts
+    - tests/unit/supervisor.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-09T18:16:12.522486Z'
+    done_at: '2026-12-09T18:39:55.661413+00:00'
+    evidence: 'Implemented M1/S1 runtime-state query & notification protocol, M2 pure
+      artifact path classification & ENOENT-only read guard, S2 reference docs, and
+      tests in existing suites, integrated at commit 425d2519f0362c3007163de8c7d0c23f4cfe9d4a.
+      Verified by senior-engineer in isolated worktree: `npm run typecheck`, `npm
+      run build`, bundle `@earendil-works/pi-tui` isolation checks, post-commit `plugins/codex/`
+      build parity (`git diff --exit-code plugins/codex/`), and full hermetic `npm
+      test` with Chromium (`347/347` passed, `0` failed, `0` skipped). Gap: none (terminal
+      gate pending).'
+  - id: larva_0_9_runtime_state_and_artifact_boundary.gate
+    name: Full terminal phase acceptance gate for runtime-state protocol and artifact
+      boundary
+    status: done
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Emit a `gate.report.v2` (`PASS`/`FAIL`) FULL terminal phase acceptance verdict\
+      \ verifying all binding requirements in `design/runtime-state-and-artifact-boundary-spec.md`\
+      \ (§§1–4, every §4.3 Binding Acceptance Oracle) and `design/larva-0.9-architecture.md`\
+      \ (§§2.3, 3.3):\n  - M1 & S1 (`[F-STATE-1]`): `LarvaRuntimeReadiness`, `RuntimeSubagentSummary`\
+      \ (no `hasPendingInput`), `LarvaRuntimeStateV1` (prompt opacity, `lease` anti-conflation,\
+      \ `subagentDepth` normalization), exact distinct-run `inFlightTotal = running\
+      \ + stalled + awaitingInput + cancelling + settling + pendingResultCallbacks`\
+      \ across `#finalize -> #publish -> #deliver` and reload uplinks/alerts, `adoptReloadSource()`\
+      \ `settling` preservation, `cleanup_unconfirmed` exclusion, `/reload` `\"reloading\"\
+      ` pre-image and handover continuity (consecutive invalid-config `effectiveSwitchMode`,\
+      \ shared-bus single-reply detachment, `HANDOVER_TIMEOUT_MS`), and non-reload\
+      \ `\"stopped\"` shutdown + unsubscribe + re-subscribe.\n  - M2 (`[F-ARTIFACT-1]`):\
+      \ pure `classifySubagentArtifactPath` in Pi 1.8 `resolveToCwd` frame + 4 macOS\
+      \ fallback spellings, `authorize(toolName)` precedence, `ENOENT`-only `read`\
+      \ block with `inFlightTotal`-conditioned plain-English guidance, and untouched\
+      \ pass-through for existing artifacts (including post-`RunOutbox` eviction /\
+      \ `/resume`), fallback matches, `state/artifacts` directory / non-`ENOENT`,\
+      \ and non-artifact missing files.\n  - Architecture & layer invariants: pure\
+      \ `src/core/**`, zero runtime npm dependencies, zero `@earendil-works/pi-tui`\
+      \ in `.mjs` bundles or `src/{core,store,runtime,activity}`, zero new CLI/model\
+      \ tools, zero `@earendil-works/pi-*` patching, zero `AssistantMessage`/`thoughtSignature`\
+      \ mutation, and no patch-named test files.\n  - Surface S2 docs parity across\
+      \ `docs/reference/{INTERFACES,PI_EXTENSION_ASYNC_SUBAGENTS,ARCHITECTURE,PI_AGENT_PERSONA_SWITCH_POLICY}.md`.\n\
+      \  - Clean verification on integrated `HEAD`: `npm run typecheck`, `npm run\
+      \ build`, `git diff --exit-code plugins/codex/`, and full hermetic `npm test`\
+      \ with zero skipped tests.\n\nBoundary:\n- Owner: `gate-reviewer`; strictly\
+      \ read-only verification (`no_repo_change`), no edits to repository files, `plan.yaml`,\
+      \ or host `~/.larva` / `~/.pi/agent/settings.json`.\n- scope.blocked_paths:\n\
+      \  - `plan.yaml`\n\nAdmit:\n- Fresh execution receipts on integrated `HEAD`\
+      \ covering typecheck, build, `plugins/codex/` parity, layer/bundle isolation,\
+      \ full hermetic `npm test`, and explicit disposition for every §4.3 oracle.\n\
+      \nRecovery:\n- Report `FAIL` with concrete file/symbol counterexamples if any\
+      \ binding invariant, oracle, doc parity item, or build/test check fails."
+    verification: npm run typecheck && npm run build && node scripts/build.mjs --check-only
+      && git diff --exit-code plugins/codex/ && npm test
+    evidence_template: gate.report.v2 verdict (PASS/FAIL), §4.3 oracle-by-oracle receipts,
+      typecheck/build/plugins-codex parity, layer/bundle check, and full hermetic
+      npm test counts.
+    refs:
+    - design/runtime-state-and-artifact-boundary-spec.md
+    - design/larva-0.9-architecture.md
+    - src/core/types.ts
+    - src/core/paths.ts
+    - src/runtime/session-context.ts
+    - src/runtime/supervisor.ts
+    - src/surfaces/pi-tools.ts
+    - src/pi-extension.ts
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - docs/reference/ARCHITECTURE.md
+    - docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md
+    - tests/unit/core-routing-policy.test.ts
+    - tests/unit/session-context.test.ts
+    - tests/unit/supervisor.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    depends_on:
+    - larva_0_9_runtime_state_and_artifact_boundary.implement
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-09T18:40:26.149697Z'
+    done_at: '2026-12-09T18:46:35.663677+00:00'
+    evidence: gate.report.v2 PASS (POSITIVE_GATE_EVIDENCE, validator valid:true, binding_checked:true)
+      on git:4b11b3abc5102ea6d9b0ac3a9251dbcd17de69e7. All 7 requirements (F-STATE-1,
+      F-ARTIFACT-1, S1, S2, M1-ORACLES, M2-ORACLES, SUITE-BUNDLE-GATE) PROVEN with
+      0 findings and 0 warnings. Typecheck, npm run build, node scripts/build.mjs
+      --check-only, git diff --exit-code plugins/codex/, independent Pi 1.8 probes,
+      targeted suites (148/148), and full hermetic npm test with Chromium (347 passed,
+      0 failed, 0 skipped) all passed.
