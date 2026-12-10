@@ -736,7 +736,7 @@ const app = String.raw`function (surface, modes, version) {
   }
 
   const rowKey = row => row.kind === 'disk' ? 'disk:' + row.disk.task_id : key(row.run);
-  const activeRow = row => row.kind === 'run' && !terminal.has(row.run.status);
+  const activeRow = row => row.kind === 'run' && (!terminal.has(row.run.status) || Boolean(row.run.cleanup_unconfirmed));
   const doneRow = row => row.kind !== 'disk' && !activeRow(row);
   const shownRows = () => doneOnly ? rows.filter(doneRow) : rows;
   const selectedRow = (items = shownRows()) => items.find(row => rowKey(row) === selected) ?? items[0];

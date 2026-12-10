@@ -138,16 +138,55 @@ test("session path syntax requires canonical absolute JSONL spelling and bounds 
 });
 
 test("provider token names are redacted in key checks and text assignments", () => {
-  for (const key of ["ANTHROPIC_AUTH_TOKEN", "anthropic_auth_token", "AWS_BEARER_TOKEN_BEDROCK", "service_bearer_token", "api_key"]) {
-    assert.ok(isCredentialKey(key));
+  const { mcpServers }: { mcpServers: Record<string, { env_vars: string[] }> } =
+    JSON.parse(readFileSync(join(root, "plugins/codex/.mcp.json"), "utf8"));
+  const forwarded = mcpServers["larva-pi-subagent"]!.env_vars;
+  const providerSecrets = ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GITHUB_TOKEN", "HF_TOKEN",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_CONTAINER_AUTHORIZATION_TOKEN"];
+  const apiKeys = forwarded.filter(key => key.endsWith("_API_KEY"));
+  assert.ok(apiKeys.includes("ANTHROPIC_API_KEY"));
+  for (const key of providerSecrets) assert.ok(forwarded.includes(key), key);
+  for (const key of [...apiKeys, ...providerSecrets, "anthropic_auth_token", "service_bearer_token", "api_key",
+    "EXAMPLE__API_KEY", "EXAMPLE_SECRET_KEY", "EXAMPLE_ACCESS_TOKEN", "EXAMPLE_REFRESH_TOKEN", "EXAMPLE_API_TOKEN", "EXAMPLE_SECRET", "EXAMPLE_PASSWORD"]) {
+    assert.equal(isCredentialKey(key), true, key);
     assert.equal(redactCredentials(`before ${key}=placeholder after`), "before [REDACTED] after");
     assert.equal(redactCredentials(`{"${key}": "placeholder with spaces", "keep": true}`), '{[REDACTED], "keep": true}');
   }
-  for (const key of ["ANTHROPIC_AUTH_TOKEN_STATUS", "AWS_BEARER_TIMEOUT", "AUTH_TOKEN", "tokenizer"]) {
-    assert.equal(isCredentialKey(key), false);
+  for (const key of [...forwarded.filter(key => !apiKeys.includes(key) && !providerSecrets.includes(key)),
+    "ANTHROPIC_AUTH_TOKEN_STATUS", "AWS_BEARER_TIMEOUT", "AUTH_TOKEN", "tokenizer", "EXAMPLE_BEARER_TOKEN_FILE"]) {
+    assert.equal(isCredentialKey(key), false, key);
     assert.equal(redactCredentials(`${key}=visible`), `${key}=visible`);
   }
   assert.equal(redactCredentials("Authorization: Bearer placeholder"), "[REDACTED]");
+});
+
+test("assignment redaction preserves surrounding text and visits non-secret right-hand sides", () => {
+  for (const [input, expected] of [
+    ["env=OPENAI_API_KEY=my_secret_value", "env=[REDACTED]"],
+    ["https://example.com?foo=1&api_key=my_secret_value", "https://example.com?foo=1&[REDACTED]"],
+    ['note="unclosed OPENAI_API_KEY="my_secret_value"', 'note="unclosed [REDACTED]'],
+    ["--api-key=my_secret_value", "--[REDACTED]"],
+    ["foo--secret=my_secret_value", "foo--[REDACTED]"],
+    ["foo--access-token=my_secret_value", "foo--[REDACTED]"],
+    ["foo-REFRESH-TOKEN=my_secret_value", "foo-[REDACTED]"],
+    ["x-api-key: my_secret_value", "[REDACTED]"],
+    [String.raw`'secret' = 'one\' two' after`, "[REDACTED] after"],
+    [String.raw`"password": "one\" two" after`, "[REDACTED] after"],
+    ["secret-: visible", "secret-: visible"],
+  ] as const) assert.equal(redactCredentials(input), expected);
+});
+
+test("long token runs and unfinished quotes stay within the redaction latency budget", () => {
+  const runs = ["-".repeat(72000), "_".repeat(72000), "a-a-".repeat(18000), "a_a_".repeat(18000),
+    "foo-".repeat(18000) + "z: ok", 'a="b '.repeat(14400)];
+  for (const [input, expected] of [...runs.map(run => [run, run] as const),
+    ['API_KEY="\\' + "a".repeat(72000), "[REDACTED]"],
+    ['API_KEY="\\' + "a ".repeat(36000), "[REDACTED] " + "a ".repeat(35999)],
+  ] as const) {
+    const start = performance.now();
+    assert.equal(redactCredentials(input), expected);
+    assert.ok(performance.now() - start < 500, `slow redaction for ${input.slice(0, 24)}`);
+  }
 });
 
 test("CLI envelopes preserve typed details and map success, domain failure and usage to 0, 1 and 2", () => {

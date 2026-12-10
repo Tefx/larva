@@ -4,6 +4,19 @@ export function isTerminal(status: unknown): status is SubagentTerminalStatus {
   return status === "success" || status === "failed" || status === "cancelled";
 }
 
+type RunLifecycleRow = Pick<RunSnapshot, "status" | "cleanup_unconfirmed">;
+
+export function classifyRun(row: RunLifecycleRow): "live" | "unsettled" | "settled" {
+  if (!isTerminal(row.status)) return "live";
+  return row.cleanup_unconfirmed === true ? "unsettled" : "settled";
+}
+
+export function runRowAction(row: RunLifecycleRow): "retry_cleanup" | "cancel" | undefined {
+  const lifecycle = classifyRun(row);
+  if (lifecycle === "unsettled") return "retry_cleanup";
+  if (lifecycle === "live" && row.status !== "cancelling") return "cancel";
+}
+
 export function waitStatusMatches(status: unknown, mode: SubagentWaitCondition): boolean {
   return mode === "first_error" ? status === "failed" || status === "cancelled" : isTerminal(status);
 }

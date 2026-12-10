@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { CliJsonEnvelope } from "../../src/core/errors.ts";
@@ -225,7 +225,7 @@ test("doctor checks the selected profile against the real Pi catalog and stays r
     const { version } = JSON.parse(await readFile(new URL("../../node_modules/@earendil-works/pi-coding-agent/package.json", import.meta.url), "utf8"));
     assert.deepEqual(initial, {
       ok: true, larva_home: home, profile: "default", personas_checked: 1, diagnostics: [],
-      pi: { path: await realpath(join(npmBin, "pi")), version },
+      pi: { path: await realpath(join(npmBin, "pi")), node_path: await realpath(process.execPath), version },
     });
 
     const human = await invoke(["doctor"], env);
@@ -233,6 +233,8 @@ test("doctor checks the selected profile against the real Pi catalog and stays r
     assert.equal(human.stderr, "");
     assert.match(human.stdout, /Larva health check passed/);
     assert.match(human.stdout, /personas checked: 1/);
+    assert.ok(initial.pi);
+    assert.ok(human.stdout.includes(`\nPi: ${initial.pi.path} (${version}).\nNode: ${initial.pi.node_path}.\n`), human.stdout);
 
     // Only the second Persona needs mapping. A successful profile must check both.
     const bobPath = join(personas, "bob.json");
@@ -331,6 +333,8 @@ test("doctor reports broken and conflicting personas, bad config, malformed unse
     assert.equal(human.exit, 1);
     assert.equal(human.stdout, "");
     const lines = human.stderr.split("\n");
+    assert.ok(report.pi);
+    assert.ok(lines.includes(`Node: ${report.pi.node_path}.`), human.stderr);
     for (const { path, persona_id, code, message } of report.diagnostics) {
       assert.ok(lines.includes(`${path ?? persona_id}: ${code}: ${message}`));
     }
@@ -433,10 +437,46 @@ test("doctor rejects invalid home and named profile and reports an unavailable P
     assert.deepEqual(report.diagnostics.map(item => item.code), ["LARVA_CONFIG_INVALID"]);
     assert.deepEqual((await failure(["doctor"], invalidHome, 1, "LARVA_CONFIG_INVALID")).details, report);
     for (const profile of ["default", "../outside"]) await failure(["doctor", "--profile", profile], env, 1, "LARVA_MODEL_MAP_INVALID");
-    const noPi = await runDoctor({ env: { ...env, PATH: "", LARVA_PI_CLI_SCRIPT: join(home, "missing-pi") } });
+    const missingPi = { ...env, PATH: "", LARVA_PI_CLI_SCRIPT: join(home, "missing-pi") };
+    const noPi = await runDoctor({ env: missingPi });
     assert.equal(noPi.pi, null);
     assert.deepEqual(noPi.diagnostics.map(item => item.code), ["LARVA_CHILD_START_FAILED"]);
+    const human = await invoke(["doctor"], missingPi);
+    assert.equal(human.exit, 1);
+    assert.match(human.stderr, /^Pi: unavailable\.$/m);
+    assert.doesNotMatch(human.stderr, /^Node:/m);
     assert.deepEqual(await readdir(home), []);
+  });
+});
+
+test("doctor fails closed when no executable Node is available", async () => {
+  await fixture(async ({ root, env }) => {
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    const pi = await realpath(join(npmBin, "pi"));
+    const cli = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+    const modules = dirname(npmBin);
+    // Restrict discovery outside the fixture, including the running interpreter
+    // and system fallbacks, without modifying the host's Node installation.
+    const args = ["--permission", `--allow-fs-read=${root}`, `--allow-fs-read=${modules}`,
+      `--allow-fs-read=${await realpath(modules)}`, `--allow-fs-read=${dirname(cli)}`, cli, "doctor", "--json"];
+    for (const broken of [false, true]) {
+      if (broken) await symlink(join(bin, "removed-node"), join(bin, "node"));
+      const child = spawnSync(process.execPath, args, {
+        env: { ...env, PATH: bin, LARVA_PI_CLI_SCRIPT: pi }, encoding: "utf8", timeout: 5_000,
+      });
+      assert.ifError(child.error);
+      assert.equal(child.status, 1, child.stderr || child.stdout);
+      assert.ok(child.stdout, child.stderr);
+      const envelope: CliJsonEnvelope<DoctorReport> = JSON.parse(child.stdout);
+      assert.equal(envelope.ok, false);
+      assert.equal(envelope.error.code, "LARVA_CHILD_START_FAILED");
+      assert.deepEqual(envelope.error.details, {
+        ok: false, larva_home: env.LARVA_HOME, profile: "default", pi: null, personas_checked: 0,
+        diagnostics: [{ code: "LARVA_CHILD_START_FAILED",
+          message: "No executable Node.js found; reinstall Node.js or add its bin directory to PATH." }],
+      });
+    }
   });
 });
 

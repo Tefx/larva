@@ -164912,3 +164912,951 @@ phases:
       --check-only, git diff --exit-code plugins/codex/, independent Pi 1.8 probes,
       targeted suites (148/148), and full hermetic npm test with Chromium (347 passed,
       0 failed, 0 skipped) all passed.
+- id: larva_0_9_spawn_settlement_and_node_resilience
+  name: Larva 0.9 Spawn Settlement, Node Resilience & Tombstone Surface Parity
+  status: done
+  gate: All [OBL-1]..[OBL-6] postconditions verified on the integrated tree against
+    base ce50a456047f5d80a5658ac3ec05a1511f67e0dc with zero blocking defects; npm
+    run typecheck, npm run build, node scripts/build.mjs --check-only, git diff --exit-code
+    plugins/codex/ on committed artifacts, pure src/core/** and zero @earendil-works/pi-tui
+    leakage in .mjs bundles or src/{core,store,runtime,activity}/**, and full hermetic
+    npm test pass without modifying host ~/.larva or ~/.pi/agent/settings.json; independent
+    FULL gate-reviewer returns PASS.
+  depends_on:
+  - larva_0_9_runtime_state_and_artifact_boundary
+  steps:
+  - id: larva_0_9_spawn_settlement_and_node_resilience.runtime_store_mechanisms
+    name: 'Runtime & Store Mechanisms: Outbox Classifiers, Node Discovery, Spawn Safety
+      & Settlement'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [OBL-1] src/runtime/outbox.ts — export pure run-lifecycle & row-action classifier
+      helpers distinguishing live non-terminal runs (!isTerminal(status)), retained
+      terminal unsettled-ownership tombstones (isTerminal(status) && cleanup_unconfirmed
+      === true), and settled terminal runs, plus canonical row action ("retry_cleanup"
+      | "cancel" | undefined); adopt in src/runtime/supervisor.ts while preserving
+      fleet.active retention, max_active_runs counting, and status({ scope: "active"
+      }) / captureFleet() visibility for cleanup_unconfirmed === true tombstones.
+
+      - [OBL-2] src/runtime/pi-binary.ts, src/runtime/child-rpc-client.ts, src/runtime/supervisor.ts
+      — add nodePath: string to PiInstallation resolved in discoverPiInstallation(env,
+      execPath = process.execPath) (fast-path realpath when execPath is an executable
+      regular file; fallback in Pi launcher order: ${XDG_DATA_HOME || join(HOME, ".local/share")}/pi-node/current/bin/node
+      when XDG_DATA_HOME/HOME non-empty, env.PATH entries, /opt/homebrew/bin, /usr/local/bin,
+      /usr/bin; deduplicated directory search; zero Node/Pi version checks); throw
+      LarvaError("LARVA_CHILD_START_FAILED", ...) before createCapsule or lease.markSpawning
+      writes to disk if absent; pass nodePath to launchChild instead of hardcoded
+      process.execPath.
+
+      - [OBL-3] src/runtime/child-rpc-client.ts — attach child.on("error", ...) before
+      accessing child.stdin/stdout/stderr; guard nullable stdio streams; immediately
+      mark stdout drained when pid === undefined or stdout is null so stop() resolves
+      without waiting 3s; expose positive pid: number | undefined proof; include secret-redacted
+      spawn error detail (err.code/message) in LARVA_CHILD_START_FAILED.
+
+      - [OBL-4] src/runtime/supervisor.ts, src/store/capsule.ts, src/store/session-lease.ts,
+      src/store/gc.ts — attest live host ProcessIdentity before publishing "spawning"
+      (fail closed pre-fork on supported platforms if unavailable); on positive live
+      no-fork cuts pre-markRunning, atomically downgrade box/owner.json to state "reserving"
+      (child_pid: null, no child_start_token) before retiring parent/descendants/<box>.json
+      -> lease.release() -> rm(box.root), and fix assessExited to check proof?.all_exited
+      while preserving conservative "unreconciled" retention for dead-owner "spawning"
+      capsules; on post-fork markRunning failure, capture childRef with start_token
+      and pass it to both inspectDescendantPids and inspectCapsule(..., "live").
+
+      - [OBL-5-seam] src/runtime/supervisor.ts — commitProfile excludes runs already
+      terminal before /larva-model-map switch so pre-existing cleanup_unconfirmed
+      tombstones are not counted as ended_during_switch; ownedRun(taskId) includes
+      cleanup_unconfirmed?: boolean.
+
+      - [OBL-6-unit] Extend tests/unit/preload-and-pi-bin.test.ts, tests/unit/store-leases-gc.test.ts,
+      tests/unit/supervisor.test.ts with hermetic regressions and unstubbed Producer->Consumer
+      tracer assertions covering node discovery fallback/failure, EMFILE/ENOENT null-stdio
+      spawn, Cut A/B settlement & dead-owner retention, commitProfile, and ownedRun.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Base commit: ce50a456047f5d80a5658ac3ec05a1511f67e0dc (branch v0.9).
+
+      - Share directory enumeration between pi and node lookup in src/runtime/pi-binary.ts
+      while preserving existing Pi package/bin identity checks and zero runtime dependencies.
+
+      - In src/store/session-lease.ts:assessExited (line 122), changing `proof?.all_exited
+      && proof.has_child` to `proof?.all_exited` leverages src/store/capsule.ts:inspectCapsule
+      (line 386), which already distinguishes `owner.state === "reserving"` vs `"spawning"`/`"running"`.
+
+      - Confirm src/store/gc.ts and ancestor reclaim paths cleanly reclaim empty "reserving"
+      capsules/manifests/locks while keeping dead-owner "spawning" capsules "unreconciled".
+
+      - Run `npm run build:dist` (NOT `npm run build`) so `dist/pi-extension.js` is
+      fresh for supervisor.test.ts without touching `plugins/codex/dist/**`.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: repository source and unit tests in runtime/store scope
+
+      material_effects: edits runtime/store TypeScript sources and unit tests; builds
+      untracked dist/ for unit test execution
+
+      protected_state: host ~/.larva, host ~/.pi/agent/settings.json, committed plugins/codex/dist/**,
+      package.json, tsconfig.json, contracts/**
+
+      target: /Users/tefx/Projects/larva (branch v0.9, base ce50a456047f5d80a5658ac3ec05a1511f67e0dc)
+
+      rollback_class: git_worktree_revert
+
+      scope.allowed_paths: ["src/runtime/outbox.ts", "src/runtime/pi-binary.ts", "src/runtime/child-rpc-client.ts",
+      "src/runtime/supervisor.ts", "src/store/capsule.ts", "src/store/session-lease.ts",
+      "src/store/gc.ts", "tests/unit/preload-and-pi-bin.test.ts", "tests/unit/store-leases-gc.test.ts",
+      "tests/unit/supervisor.test.ts"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "contracts/**",
+      "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - Observed commands and pass receipts for `npm run typecheck`, `npm run build:dist`,
+      and targeted unit tests `tests/unit/preload-and-pi-bin.test.ts`, `tests/unit/store-leases-gc.test.ts`,
+      `tests/unit/supervisor.test.ts`; zero `@earendil-works/pi-tui` imports in src/runtime/**
+      or src/store/**; zero host state mutations.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable contract mismatch; report BLOCKED
+      if an upstream contract contradicts design/larva-0.9-architecture.md without
+      silent admission broadening.'
+    verification: npm run typecheck && npm run build:dist && node --test tests/unit/preload-and-pi-bin.test.ts
+      tests/unit/store-leases-gc.test.ts tests/unit/supervisor.test.ts
+    evidence_template: Commands run + pass counts for typecheck, build:dist, and preload-and-pi-bin/store-leases-gc/supervisor
+      unit tests; summary of exported outbox classifiers, PiInstallation.nodePath,
+      Cut A/B settlement, and supervisor seams; known gaps.
+    refs:
+    - design/larva-0.9-architecture.md
+    - src/runtime/outbox.ts
+    - src/runtime/pi-binary.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/supervisor.ts
+    - src/store/capsule.ts
+    - src/store/session-lease.ts
+    - src/store/gc.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/unit/store-leases-gc.test.ts
+    - tests/unit/supervisor.test.ts
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-10T18:12:55.716650Z'
+    done_at: '2026-12-10T18:22:28.490771+00:00'
+    evidence: 'Implemented Wave 1 (`runtime_store_mechanisms`) and integrated at 3ad56ce6:
+      (1) exported pure `classifyRun` and `runRowAction` in `src/runtime/outbox.ts`
+      and adopted in `src/runtime/supervisor.ts` while retaining genuine `cleanup_unconfirmed`
+      tombstones in `fleet.active`/`max_active_runs`/`scope: "active"`; (2) added
+      `PiInstallation.nodePath` in `src/runtime/pi-binary.ts` (`discoverPiInstallation(env,
+      execPath = process.execPath)` with managed `pi-node` -> `PATH` -> standard dir
+      fallbacks, failing before `createCapsule`/`markSpawning` with `LARVA_CHILD_START_FAILED`),
+      wired into `launchChild`; (3) attached `child.on("error")` before stdio access,
+      guarded nullable stdio, prompt `stop()` drain on `pid === undefined`/null stdout,
+      and preserved redacted diagnostics in `src/runtime/child-rpc-client.ts`; (4)
+      enforced live owner `ProcessIdentity` capture/verification before `spawning`,
+      added Cut A `restoreUnforkedCapsule` + fixed `assessExited` (`proof?.all_exited`)
+      preserving dead-owner `spawning` retention, and Cut B in-memory `childRef` (`start_token`)
+      cleanup across `terminateDescendants` and `inspectCapsule(..., "live")`; (5)
+      excluded pre-existing terminal tombstones in `commitProfile` and added `cleanup_unconfirmed`
+      to `ownedRun`. Verified in isolated worktree: `npm run typecheck`, `npm run
+      build:dist`, and 104 targeted tests (`preload-and-pi-bin`, `store-leases-gc`,
+      `supervisor`) passed with 0 skips; `plugins/codex/dist/**` untouched. Gap: none.'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.surfaces_and_docs
+    name: 'Surfaces & Docs: Doctor Node Diagnostics, Slash-Command Retry Cleanup &
+      Architecture Alignment'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [OBL-1-surfaces] src/surfaces/pi-commands.ts — adopt canonical run-lifecycle
+      & row-action classifiers exported by src/runtime/outbox.ts, removing ad-hoc
+      terminal/cleanup boolean checks.
+
+      - [OBL-5-doctor] src/surfaces/doctor.ts — surface verified `node` interpreter
+      resolution through discoverPiInstallation(env) in doctor diagnostics/output.
+
+      - [OBL-5-commands] src/surfaces/pi-commands.ts — consume ownedRun(taskId).cleanup_unconfirmed
+      so `/larva-subagent --cancel <task_id>` prompts `Retry cleanup?` with cleanup-reconciliation
+      reason on terminal cleanup_unconfirmed rows instead of `Cancel subagent? ...
+      (failed)`.
+
+      - [OBL-5-docs] design/larva-0.9-architecture.md (§3.1(7), §2.3(3)), docs/reference/INTERFACES.md
+      — align architecture and interface documentation for upgrade-resilient `node`
+      discovery, doctor reporting, and live `no-fork` `reserving` rollback semantics.
+
+      - [OBL-6-surfaces] Extend tests/unit/cli-and-doctor.test.ts, tests/integration/pi-extension-surface.test.ts,
+      and tests/integration/mcp-server-surface.test.ts with hermetic regression coverage
+      for doctor `node` reporting, `/larva-subagent --cancel` retry-cleanup prompting
+      on terminal tombstones, and MCP active-scope tombstone visibility.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Depends on Wave 1 compiled exports in src/runtime/outbox.ts, src/runtime/pi-binary.ts
+      (`PiInstallation.nodePath`), and src/runtime/supervisor.ts (`ownedRun().cleanup_unconfirmed`).
+
+      - Keep `src/surfaces/doctor.ts` free of `@earendil-works/pi-tui` references
+      (bundled into `dist/cli.mjs`).
+
+      - Run `npm run build:dist` (NOT `npm run build`) so `plugins/codex/dist/**`
+      remains untouched during parallel Wave 2 execution.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: CLI/Pi surface modules, architecture/interface docs, and surface
+      tests
+
+      material_effects: edits doctor/pi-commands, architecture/interface docs, and
+      CLI/extension/MCP tests; builds untracked dist/
+
+      protected_state: host ~/.larva, host ~/.pi/agent/settings.json, committed plugins/codex/dist/**,
+      package.json, tsconfig.json, contracts/**
+
+      target: /Users/tefx/Projects/larva (branch v0.9)
+
+      rollback_class: git_worktree_revert
+
+      scope.allowed_paths: ["src/surfaces/doctor.ts", "src/surfaces/pi-commands.ts",
+      "design/larva-0.9-architecture.md", "docs/reference/INTERFACES.md", "tests/unit/cli-and-doctor.test.ts",
+      "tests/integration/pi-extension-surface.test.ts", "tests/integration/mcp-server-surface.test.ts"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "contracts/**",
+      "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - Observed pass receipts for `npm run typecheck`, `npm run build:dist`, and
+      `node --test tests/unit/cli-and-doctor.test.ts tests/integration/pi-extension-surface.test.ts
+      tests/integration/mcp-server-surface.test.ts`; zero host state mutations; zero
+      edits outside allowed_paths.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable seam mismatch; mark cross-track
+      issues `[DEFER_TO_CONSOLIDATE]` only when strictly outside allowed_paths.'
+    verification: npm run typecheck && npm run build:dist && node --test tests/unit/cli-and-doctor.test.ts
+      tests/integration/pi-extension-surface.test.ts tests/integration/mcp-server-surface.test.ts
+    evidence_template: Commands run + pass counts for typecheck, build:dist, cli-and-doctor,
+      pi-extension-surface, and mcp-server-surface tests; summary of doctor/pi-commands/doc
+      updates; known gaps.
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - src/runtime/outbox.ts
+    - src/runtime/pi-binary.ts
+    - src/surfaces/doctor.ts
+    - src/surfaces/pi-commands.ts
+    - tests/unit/cli-and-doctor.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.runtime_store_mechanisms
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-10T18:22:36.227620Z'
+    done_at: '2026-12-10T18:28:31.127333+00:00'
+    evidence: 'Implemented Wave 2 (`surfaces_and_docs`), rebased onto integration
+      HEAD, and fast-forwarded at 7c0b3173: (1) adopted `classifyRun` and `runRowAction`
+      in `src/surfaces/pi-commands.ts` and consumed `ownedRun(taskId).cleanup_unconfirmed`
+      so `/larva-subagent --cancel <task_id>` prompts `Retry cleanup?` on terminal
+      `cleanup_unconfirmed` rows; (2) surfaced `pi.node_path` via `discoverPiInstallation(env)`
+      in `src/surfaces/doctor.ts` and `LARVA_CHILD_START_FAILED` diagnostic on missing
+      executable Node; (3) updated `design/larva-0.9-architecture.md` (§2.3(3), §3.1(7),
+      §3.2, §3.3) and `docs/reference/INTERFACES.md`; (4) extended `tests/unit/cli-and-doctor.test.ts`,
+      `tests/integration/pi-extension-surface.test.ts`, and `tests/integration/mcp-server-surface.test.ts`.
+      Verified `npm run typecheck`, `npm run build:dist`, and targeted surface suites
+      passed. Gap noted for `consolidate_and_build`: `DoctorReport.pi` in `src/core/types.ts`
+      and `doctorSummary()` in `src/surfaces/cli-commands.ts` were outside Wave 2
+      `allowed_paths`.'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.tui_and_codex_ui
+    name: 'UI Surfaces: Pi Console TUI Tombstone Badges & Codex Panel Active-Scope
+      Parity'
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [OBL-1-tui] src/ui/pi-subagent-console-tui.ts — adopt canonical run-lifecycle
+      and row-action classifiers exported by src/runtime/outbox.ts, removing duplicated
+      ad-hoc terminal/cleanup boolean combinations.
+
+      - [OBL-5-tui] src/ui/pi-subagent-console-tui.ts:statusBadge — evaluate item.cleanup_unconfirmed
+      ahead of terminal status arms so `failed` and `cancelled` tombstones render
+      `⚠ cln ` (`warning`) alongside `success`.
+
+      - [OBL-5-codex] src/ui/codex-panel-html.ts:activeRow — align active-row classification
+      (`!terminal.has(row.run.status) || Boolean(row.run.cleanup_unconfirmed)`) with
+      `scope: "active"` so the `Active · N` filter button count matches the `Active`-filtered
+      list for all cleanup_unconfirmed tombstones.
+
+      - [OBL-6-ui] Extend tests/unit/codex-ui-and-plugin.test.ts with discriminating
+      regression assertions verifying TUI `⚠ cln ` badge rendering for `success`,
+      `failed`, and `cancelled` cleanup_unconfirmed tombstones, canonical row-action
+      labeling, and Codex panel `Active · N` count/list parity on terminal cleanup_unconfirmed
+      rows.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Depends on Wave 1 compiled exports in src/runtime/outbox.ts.
+
+      - Preserve existing `@earendil-works/pi-tui` isolation: `src/ui/codex-panel-html.ts`
+      is bundled into `dist/mcp-server.mjs` and MUST NOT reference `@earendil-works/pi-tui`.
+
+      - Do NOT run `npm run build` or edit `plugins/codex/dist/**` in this parallel
+      Wave 2 step; skip the `Codex manifests target the 0.9 bundle` parity test here
+      (it runs in consolidate_and_build after all Wave 2 branches merge and `npm run
+      build` refreshes `plugins/codex/dist/**`).
+
+
+      Boundary:
+
+      owner: frontend-engineer
+
+      authority: Pi subagent TUI console, Codex panel HTML UI, and UI unit tests
+
+      material_effects: edits TUI/Codex panel UI modules and codex-ui-and-plugin unit
+      tests
+
+      protected_state: host ~/.larva, host ~/.pi/agent/settings.json, committed plugins/codex/dist/**,
+      package.json, tsconfig.json, contracts/**
+
+      target: /Users/tefx/Projects/larva (branch v0.9)
+
+      rollback_class: git_worktree_revert
+
+      scope.allowed_paths: ["src/ui/pi-subagent-console-tui.ts", "src/ui/codex-panel-html.ts",
+      "tests/unit/codex-ui-and-plugin.test.ts"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "contracts/**",
+      "plugins/codex/dist/**"]
+
+
+      Admit:
+
+      - Observed pass receipts for `npm run typecheck` and `node --test --test-skip-pattern="Codex
+      manifests target the 0\\.9 bundle" tests/unit/codex-ui-and-plugin.test.ts`;
+      zero `@earendil-works/pi-tui` references in src/ui/codex-panel-html.ts; zero
+      edits outside allowed_paths.
+
+
+      Recovery:
+
+      - Revert worktree changes on irreconcilable seam mismatch; mark cross-track
+      issues `[DEFER_TO_CONSOLIDATE]` only when strictly outside allowed_paths.'
+    verification: npm run typecheck && node --test --test-skip-pattern="Codex manifests
+      target the 0\\.9 bundle" tests/unit/codex-ui-and-plugin.test.ts
+    evidence_template: Commands run + pass counts for typecheck and codex-ui-and-plugin
+      tests; summary of statusBadge/outbox classifier adoption and activeRow count/list
+      alignment; known gaps.
+    refs:
+    - src/runtime/outbox.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/codex-panel-html.ts
+    - tests/unit/codex-ui-and-plugin.test.ts
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.runtime_store_mechanisms
+    agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-10T18:22:36.228348Z'
+    done_at: '2026-12-10T18:26:07.020739+00:00'
+    evidence: 'Implemented Wave 2 UI step (`tui_and_codex_ui`) and integrated at 76d7f303:
+      adopted `classifyRun` and `runRowAction` from `src/runtime/outbox.ts` in `src/ui/pi-subagent-console-tui.ts`,
+      moved `cleanup_unconfirmed` check ahead of terminal status arms in `statusBadge`
+      so `success`/`failed`/`cancelled` tombstones all render `⚠ cln ` (`warning`)
+      and offer `Retry cleanup`, aligned `activeRow` in `src/ui/codex-panel-html.ts`
+      with `scope: "active"`, and added regression coverage in `tests/unit/codex-ui-and-plugin.test.ts`.
+      Verified `npm run typecheck`, 30 UI tests (including headless Chrome), and 2
+      targeted Pi integration tests passed with 0 skips; `npm run build` and bundle
+      parity deferred to `consolidate_and_build`. Gap: none.'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.consolidate_and_build
+    name: Consolidation, Codex Bundle Rebuild & Full Hermetic Regression Barrier
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [OBL-5-doctor-parity] Elevate `node_path: string` directly onto `DoctorReport.pi`
+      in `src/core/types.ts` (removing the temporary `DoctorOutput` intersection alias
+      in `src/surfaces/doctor.ts` and `Awaited<ReturnType<typeof runDoctor>>` workaround
+      in `tests/unit/cli-and-doctor.test.ts`), and display `Node: ${pi.node_path}.`
+      in `doctorSummary()` (`src/surfaces/cli-commands.ts`) with a regression assertion
+      in `tests/unit/cli-and-doctor.test.ts` (and verify `docs/reference/INTERFACES.md`
+      / `design/larva-0.9-architecture.md` remain consistent).
+
+      - [OBL-6-consolidate] Reconcile any cross-track seam or `[DEFER_TO_CONSOLIDATE]`
+      items across the merged Wave 1 + Wave 2 tracks without introducing patch-named
+      test files.
+
+      - [OBL-6-build] Rebuild `dist/**` and tracked `plugins/codex/dist/**` cleanly
+      via `npm run build` so committed `plugins/codex/dist/**` matches `dist/**` byte-for-byte
+      and a subsequent `npm run build && git diff --exit-code plugins/codex/` exits
+      0.
+
+      - [OBL-6-verify] Verify `npm run typecheck`, `node scripts/build.mjs --check-only`
+      (pure `src/core/**`, zero `@earendil-works/pi-tui` in `.mjs` bundles or `src/{core,store,runtime,activity}/**`),
+      and full hermetic `npm test` (unit + integration + e2e, including `tests/unit/codex-ui-and-plugin.test.ts`
+      bundle parity) with zero host `~/.larva` or `~/.pi/agent/settings.json` mutation.
+
+
+      Implementation Notes (Non-Binding):
+
+      - After staging/committing the refreshed `plugins/codex/dist/**` artifacts in
+      this step''s worktree commit, re-run `npm run build && git diff --exit-code
+      plugins/codex/` to confirm clean reproducibility.
+
+      - Confirm all 6 obligations `[OBL-1]..[OBL-6]` have live passing tests in the
+      existing domain test files without weakened assertions or synthetic mocks on
+      claimed seams.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: post-merge consolidation, tracked plugins/codex/dist/** bundle rebuild,
+      and full-suite hermetic verification
+
+      material_effects: updates tracked plugins/codex/dist/** and any cross-track
+      seam fixes; runs full typecheck/build/test suite
+
+      protected_state: host ~/.larva, host ~/.pi/agent/settings.json, package.json,
+      tsconfig.json, contracts/**
+
+      target: /Users/tefx/Projects/larva (branch v0.9)
+
+      rollback_class: git_worktree_revert
+
+      scope.allowed_paths: ["plugins/codex/dist/**", "src/core/types.ts", "src/runtime/outbox.ts",
+      "src/runtime/pi-binary.ts", "src/runtime/child-rpc-client.ts", "src/runtime/supervisor.ts",
+      "src/store/capsule.ts", "src/store/session-lease.ts", "src/store/gc.ts", "src/surfaces/cli-commands.ts",
+      "src/surfaces/doctor.ts", "src/surfaces/pi-commands.ts", "src/ui/pi-subagent-console-tui.ts",
+      "src/ui/codex-panel-html.ts", "design/larva-0.9-architecture.md", "docs/reference/INTERFACES.md",
+      "tests/unit/preload-and-pi-bin.test.ts", "tests/unit/store-leases-gc.test.ts",
+      "tests/unit/supervisor.test.ts", "tests/unit/cli-and-doctor.test.ts", "tests/unit/codex-ui-and-plugin.test.ts",
+      "tests/integration/pi-extension-surface.test.ts", "tests/integration/mcp-server-surface.test.ts"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "contracts/**"]
+
+
+      Admit:
+
+      - Observed pass receipts for `npm run typecheck`, `npm run build`, `node scripts/build.mjs
+      --check-only`, full `npm test`, and post-commit `npm run build && git diff --exit-code
+      plugins/codex/`; zero host state mutations.
+
+
+      Recovery:
+
+      - Diagnose and fix cross-track integration defects within allowed_paths; stop
+      and report BLOCKED if an unresolvable contract conflict or protected-file mutation
+      is required.'
+    verification: npm run typecheck && npm run build && node scripts/build.mjs --check-only
+      && npm test && git diff --exit-code plugins/codex/
+    evidence_template: Commands run + pass counts for typecheck, build, build --check-only,
+      full npm test (unit/integration/e2e), and post-commit git diff --exit-code plugins/codex/;
+      summary of any cross-track adjustments; known gaps.
+    refs:
+    - scripts/build.mjs
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - tests/unit/codex-ui-and-plugin.test.ts
+    - src/core/types.ts
+    - src/surfaces/cli-commands.ts
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.surfaces_and_docs
+    - larva_0_9_spawn_settlement_and_node_resilience.tui_and_codex_ui
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-10T18:30:20.386992Z'
+    done_at: '2026-12-10T18:34:59.393908+00:00'
+    evidence: 'Consolidated Wave 1 + Wave 2 and integrated at 0ee30f30: elevated `node_path:
+      string` onto `DoctorReport.pi` in `src/core/types.ts` (removing temporary `DoctorOutput`
+      alias in `src/surfaces/doctor.ts` and type cast in `tests/unit/cli-and-doctor.test.ts`),
+      added `Node: ${pi.node_path}.` to `doctorSummary()` in `src/surfaces/cli-commands.ts`
+      with regression assertions, aligned `docs/reference/INTERFACES.md` and `design/larva-0.9-architecture.md`,
+      and rebuilt `dist/**` and tracked `plugins/codex/dist/**`. Verified `npm run
+      typecheck`, `npm run build`, `node scripts/build.mjs --check-only`, post-commit
+      `npm run build && git diff --exit-code plugins/codex/` (0 drift), and full hermetic
+      `npm test` including Chromium E2E (**355/355 passed, 0 failed, 0 skipped**).
+      Gap: none (terminal gate pending).'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.gate
+    name: Independent FULL Acceptance Gate (Spawn Settlement, Node Resilience & Tombstone
+      Parity)
+    status: done
+    description: 'step_type: gate
+
+      repo_change_policy: no_repo_change
+
+
+      Deliver:
+
+      - Independent FULL acceptance gate (`gate.report.v2`) auditing the entire `ce50a456047f5d80a5658ac3ec05a1511f67e0dc..HEAD`
+      phase diff against [OBL-1]..[OBL-6] and `design/larva-0.9-architecture.md`.
+
+      - Verify: (1) canonical outbox lifecycle/row-action classifiers adopted across
+      supervisor, pi-commands, and pi-subagent-console-tui while retaining genuine
+      cleanup_unconfirmed tombstones in fleet.active / max_active_runs / scope:"active";
+      (2) upgrade-resilient nodePath resolution before capsule/lease writes with zero
+      Node/Pi version checks; (3) EMFILE/ENOENT null-stdio spawn safety & prompt stop()
+      drain; (4) Cut A live no-fork reserving downgrade + assessExited fix + dead-owner
+      spawning retention + Cut B post-fork childRef(start_token) cleanup; (5) doctor,
+      TUI statusBadge, commitProfile, ownedRun/pi-commands, codex-panel-html activeRow,
+      and architecture/interface doc parity; (6) build/bundle parity (`git diff --exit-code
+      plugins/codex/`), pure src/core/**, zero @earendil-works/pi-tui leakage, and
+      discriminating hermetic test coverage with zero protected-file edits (`package.json`,
+      `tsconfig.json`, `contracts/**`).
+
+
+      Implementation Notes (Non-Binding):
+
+      - Read-only review; inspect full enclosing units across all modified production
+      and test files and verify observed command receipts from consolidate_and_build
+      (re-running targeted verification commands in read-only mode if needed).
+
+
+      Boundary:
+
+      owner: gate-reviewer
+
+      authority: read-only phase acceptance verification
+
+      material_effects: none (no repository edits, no host state mutations)
+
+      protected_state: entire repository and host environment
+
+      target: /Users/tefx/Projects/larva (branch v0.9, range ce50a456047f5d80a5658ac3ec05a1511f67e0dc..HEAD)
+
+      rollback_class: read_only_no_effects
+
+      scope.allowed_paths: []
+
+      scope.blocked_paths: ["**"]
+
+
+      Admit:
+
+      - Structured `gate.report.v2` verdict (`PASS` or `FAIL` with exact file:line
+      findings and minimal counterexamples) covering every obligation [OBL-1]..[OBL-6]
+      and hard guardrail.
+
+
+      Recovery:
+
+      - On FAIL, emit structured findings for Orchestrator/Planner repair routing
+      without modifying any files.'
+    verification: npm run typecheck && node scripts/build.mjs --check-only && git
+      diff --exit-code plugins/codex/ && npm test
+    evidence_template: Structured gate.report.v2 verdict (PASS/FAIL), obligation-by-obligation
+      verification [OBL-1]..[OBL-6], guardrail/build/test receipt audit, and any blocking
+      findings.
+    refs:
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - scripts/build.mjs
+    - src/core/types.ts
+    - src/surfaces/cli-commands.ts
+    - src/core/redact.ts
+    - tests/unit/foundation-schema.test.ts
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.consolidate_and_build
+    - larva_0_9_spawn_settlement_and_node_resilience.repair_spawn_secret_redaction
+    - larva_0_9_spawn_settlement_and_node_resilience.repair_forwarded_credential_redaction
+    - larva_0_9_spawn_settlement_and_node_resilience.repair_redact_linear_time
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-10T19:32:07.268245Z'
+    done_at: '2026-12-10T19:36:56.512283+00:00'
+    evidence: 'Independent DELTA Gate PASSED at `03b0714871fece6036bca4c564d263c09e610c83`
+      (`gate.report.v2` `POSITIVE_GATE_EVIDENCE`, validated with `review_report_validator.py
+      --kind gate --binding /tmp/larva-ssnr-gate-binding.json /tmp/larva-ssnr-gate-report.json`:
+      `valid: true, binding_checked: true, errors: []`). All six obligations (`OBL-1`..`OBL-6`)
+      are `PROVEN` with zero findings and zero warnings: 72,000-byte `larva_subagent_send`
+      queued in 7.68 ms with concurrent MCP `ping` in 3.36 ms / 1.83 ms (down from
+      5.4 s); all 48 forwarded credential keys, 55 non-secret exclusions, chained/CLI
+      assignments, async `ENOENT`, sync `ERR_INVALID_ARG_VALUE`, and `EMFILE` / no-fork
+      settlement verified; `npm run typecheck`, `npm run build`, `node scripts/build.mjs
+      --check-only`, `git diff --exit-code plugins/codex/`, and full Chromium-enabled
+      `npm test` passed (361 passed, 0 failed, 0 skipped). Gaps: none.'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.repair_spawn_secret_redaction
+    name: Repair Spawn Error Secret Redaction (OBL-3)
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [OBL-3] src/runtime/child-rpc-client.ts (`spawnFailure`, `launchChild`): strip
+      any `Received ...` inspected-value suffix from Node spawn errors and redact
+      any credential values (including opaque/NUL-bearing env values and escaped forms)
+      so neither `larva_subagent` error responses nor `larva_subagent_status` `startup_failures`
+      expose supplied credentials, while retaining `LARVA_CHILD_START_FAILED` and
+      safe diagnostic codes/reasons (`ERR_INVALID_ARG_VALUE`, `ENOENT`, `EMFILE`).
+
+      - tests/unit/preload-and-pi-bin.test.ts and tests/integration/mcp-server-surface.test.ts:
+      extend unit and packaged `dist/mcp-server.mjs` / `runMcpServer(env)` producer-consumer
+      tests to drive public MCP `larva_subagent` spawn and then `larva_subagent_status`
+      with an explicit credential-bearing environment rejected synchronously by Node;
+      assert both responses retain `LARVA_CHILD_START_FAILED` + `ERR_INVALID_ARG_VALUE`
+      with zero leakage of the supplied value or its escaped form, while retaining
+      real `ENOENT`/`EMFILE` diagnostics and no-fork settlement assertions.
+
+      - Rebuild committed Codex bundle artifacts (`plugins/codex/dist/**`) via `npm
+      run build`, run `npm run typecheck`, `node scripts/build.mjs --check-only`,
+      full hermetic `npm test` (with Chromium), and verify post-commit `npm run build
+      && git diff --exit-code plugins/codex/` is clean.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Gate finding (`OBL-3`): `spawnFailure` (`src/runtime/child-rpc-client.ts:98-106`)
+      forwards Node''s `ERR_INVALID_ARG_VALUE` message through `sanitizeRpcError`/`redactCredentials`,
+      missing Node''s `Received ''<value>''` representation (e.g., `ANTHROPIC_API_KEY`
+      containing a trailing NUL byte) and exposing the credential in both `larva_subagent`
+      errors and `larva_subagent_status` `startup_failures`.
+
+      - Preserve existing `ENOENT`/`EMFILE` null-stdio spawn safety, no-fork settlement
+      behavior, pure `src/core/**`, and zero `@earendil-works/pi-tui` references in
+      `.mjs` bundles.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: bounded post-gate implementation repair
+
+      material_effects: modifies src/runtime/child-rpc-client.ts, targeted unit/integration
+      tests, and rebuilt plugins/codex/dist/**
+
+      protected_state: plan.yaml, package.json, tsconfig.json, contracts/**, host
+      ~/.larva, host ~/.pi/agent/settings.json
+
+      target: /Users/tefx/Projects/larva
+
+      rollback_class: git_revertable_worktree
+
+      scope.allowed_paths: ["src/runtime/child-rpc-client.ts", "tests/unit/preload-and-pi-bin.test.ts",
+      "tests/integration/mcp-server-surface.test.ts", "plugins/codex/dist/**"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "contracts/**"]
+
+
+      Admit:
+
+      - Observed passing receipts for `npm run typecheck`, targeted unit/integration
+      tests, `npm run build`, `node scripts/build.mjs --check-only`, full hermetic
+      `npm test`, and clean post-commit `npm run build && git diff --exit-code plugins/codex/`.
+
+
+      Recovery:
+
+      - If resolving `OBL-3` requires modifying files outside `scope.allowed_paths`,
+      stop without editing out-of-scope or blocked paths and report `BLOCKED` with
+      exact evidence.'
+    verification: npm run typecheck && node --test tests/unit/preload-and-pi-bin.test.ts
+      tests/integration/mcp-server-surface.test.ts && npm run build && node scripts/build.mjs
+      --check-only && npm test && git diff --exit-code plugins/codex/
+    refs:
+    - src/runtime/child-rpc-client.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    - design/larva-0.9-architecture.md
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.consolidate_and_build
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-10T18:44:08.031506Z'
+    done_at: '2026-12-10T18:50:38.957306+00:00'
+    evidence: 'Fixed OBL-3 spawn error secret redaction and integrated at f3544557:
+      `spawnFailure` in `src/runtime/child-rpc-client.ts` strips Node''s `. Received
+      ...` inspected tail and redacts literal, `util.inspect`, and `JSON.stringify`
+      forms of credential-key `env` values (passed for both synchronous throws and
+      async `''error''` events) before `sanitizeRpcError`. Extended `tests/unit/preload-and-pi-bin.test.ts`
+      and `tests/integration/mcp-server-surface.test.ts` (packaged `dist/mcp-server.mjs`
+      `runMcpServer(env)` -> `larva_subagent` -> `larva_subagent_status` with NUL-bearing
+      `ANTHROPIC_API_KEY`, confirming `LARVA_CHILD_START_FAILED`/`ERR_INVALID_ARG_VALUE`
+      retention, zero secret/escape leakage, and zero child/capsule/lease residue).
+      Verified `npm run typecheck`, `npm run build`, `node scripts/build.mjs --check-only`,
+      post-commit `npm run build && git diff --exit-code plugins/codex/`, and full
+      hermetic `npm test` with Chromium (**357 passed, 0 failed, 0 skipped**). Gap:
+      none (DELTA gate pending).'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.repair_forwarded_credential_redaction
+    name: Repair Forwarded Credential Key Redaction in Spawn Failures (OBL-3)
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [OBL-3] src/core/redact.ts (`SECRET_NAMES`, `isCredentialKey`, `redactCredentials`):
+      keep `src/core/**` pure with zero side-effect I/O; cover all credential-bearing
+      provider env keys forwarded by `plugins/codex/.mcp.json` (`*_API_KEY`, `*_SECRET_ACCESS_KEY`,
+      `*_ACCESS_KEY_ID`, `*_SECRET_KEY`, `*_OAUTH_TOKEN`, `*_SESSION_TOKEN`, `*_GITHUB_TOKEN`,
+      `*_AUTHORIZATION_TOKEN`, `*_AUTH_TOKEN`, `*_BEARER_TOKEN*`, `HF_TOKEN`, etc.)
+      while preserving non-secret guards (`ANTHROPIC_AUTH_TOKEN_STATUS`, `AWS_BEARER_TIMEOUT`,
+      `AUTH_TOKEN`, `tokenizer`, and config/path vars such as `AWS_PROFILE`, `AWS_REGION`,
+      `*_TOKEN_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`).
+
+      - [OBL-3] src/runtime/child-rpc-client.ts (`spawnFailure`): redact raw, inspected,
+      and JSON-escaped values of credential-bearing env vars across both sync and
+      async spawn errors without mangling short non-secret error words, while preserving
+      `LARVA_CHILD_START_FAILED`, `ERR_INVALID_ARG_VALUE`, `ENOENT`, `EMFILE` diagnostics,
+      and no-fork settlement.
+
+      - tests/unit/foundation-schema.test.ts, tests/unit/preload-and-pi-bin.test.ts,
+      and tests/integration/mcp-server-surface.test.ts: assert all forwarded credential
+      siblings in `plugins/codex/.mcp.json` pass `isCredentialKey` while non-credential
+      siblings stay `false`, and add a packaged `dist/mcp-server.mjs` `runMcpServer(env)`
+      async `ENOENT` probe with an opaque synthetic `AWS_SECRET_ACCESS_KEY` canary
+      verifying both `larva_subagent` and `larva_subagent_status` preserve `LARVA_CHILD_START_FAILED`
+      + `ENOENT` with zero literal or escaped canary leakage and zero child/capsule/lease
+      residue.
+
+      - Run `npm run typecheck`, `npm run build`, `node scripts/build.mjs --check-only`,
+      full hermetic `npm test` (with Chromium), and verify post-commit `npm run build
+      && git diff --exit-code plugins/codex/` is clean.
+
+
+      Implementation Notes (Non-Binding):
+
+      - DELTA gate finding (`OBL-3`): `spawnFailure` selects env values via `isCredentialKey(key)`
+      in `src/core/redact.ts`, which missed `AWS_SECRET_ACCESS_KEY` and sibling forwarded
+      credential keys in `plugins/codex/.mcp.json` (`AWS_ACCESS_KEY_ID`, `AWS_SESSION_TOKEN`,
+      `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `COPILOT_GITHUB_TOKEN`,
+      `HF_TOKEN`). A packaged `runMcpServer(env)` async `ENOENT` whose resolved executable
+      path contained an opaque synthetic `AWS_SECRET_ACCESS_KEY` canary exposed the
+      canary in both `larva_subagent` and `larva_subagent_status` `startup_failures`.
+
+      - Guard `spawnFailure` replacement against tiny/trivial non-secret tokens (e.g.,
+      single-character or very short values colliding with error words) while redacting
+      real credential values in raw, `util.inspect`, and `JSON.stringify` forms.
+
+      - Preserve pure `src/core/**` (no I/O) and zero `@earendil-works/pi-tui` references
+      in `.mjs` bundles or `src/{core,store,runtime,activity}/**`.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: bounded post-gate implementation repair
+
+      material_effects: modifies src/core/redact.ts, src/runtime/child-rpc-client.ts,
+      targeted unit/integration tests, and rebuilt plugins/codex/dist/**
+
+      protected_state: plan.yaml, package.json, tsconfig.json, contracts/**, host
+      ~/.larva, host ~/.pi/agent/settings.json
+
+      target: /Users/tefx/Projects/larva
+
+      rollback_class: git_revertable_worktree
+
+      scope.allowed_paths: ["src/core/redact.ts", "src/runtime/child-rpc-client.ts",
+      "tests/unit/foundation-schema.test.ts", "tests/unit/preload-and-pi-bin.test.ts",
+      "tests/integration/mcp-server-surface.test.ts", "plugins/codex/dist/**"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "contracts/**"]
+
+
+      Admit:
+
+      - Observed passing receipts for `npm run typecheck`, targeted unit/integration
+      tests, `npm run build`, `node scripts/build.mjs --check-only`, full hermetic
+      `npm test` (with Chromium), and clean post-commit `npm run build && git diff
+      --exit-code plugins/codex/`.
+
+
+      Recovery:
+
+      - If resolving `OBL-3` requires modifying files outside `scope.allowed_paths`,
+      stop without editing out-of-scope or blocked paths and report `BLOCKED` with
+      exact evidence.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/preload-and-pi-bin.test.ts tests/integration/mcp-server-surface.test.ts
+      && npm run build && node scripts/build.mjs --check-only && npm test && git diff
+      --exit-code plugins/codex/
+    refs:
+    - src/core/redact.ts
+    - src/runtime/child-rpc-client.ts
+    - plugins/codex/.mcp.json
+    - tests/unit/foundation-schema.test.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    - design/larva-0.9-architecture.md
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.repair_spawn_secret_redaction
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-10T18:58:19.496443Z'
+    done_at: '2026-12-10T19:07:57.609344+00:00'
+    evidence: 'Fixed OBL-3 forwarded credential key redaction across `src/core/redact.ts`
+      and `src/runtime/child-rpc-client.ts` and integrated at b131eb23: expanded `SECRET_NAMES`/`isCredentialKey`
+      to cover all credential-bearing provider keys forwarded by `plugins/codex/.mcp.json`
+      (`AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SESSION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`,
+      `ANTHROPIC_OAUTH_TOKEN`, `COPILOT_GITHUB_TOKEN`, `HF_TOKEN`, etc.) while keeping
+      `AUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN_STATUS`, `AWS_BEARER_TIMEOUT`, `tokenizer`,
+      and non-secret config/path keys (`AWS_PROFILE`, `AWS_REGION`, `*_TOKEN_FILE`,
+      `GOOGLE_APPLICATION_CREDENTIALS`) false; restricted `. Received ...` stripping
+      in `spawnFailure` to `code === "ERR_INVALID_ARG_VALUE"` while redacting raw/inspected/JSON-escaped
+      credential values before clipping. Extended `tests/unit/foundation-schema.test.ts`,
+      `tests/unit/preload-and-pi-bin.test.ts`, and `tests/integration/mcp-server-surface.test.ts`
+      (including packaged MCP async `ENOENT` with `AWS_SECRET_ACCESS_KEY` canary).
+      Verified `npm run typecheck`, `npm run build`, `node scripts/build.mjs --check-only`,
+      post-commit `npm run build && git diff --exit-code plugins/codex/`, and full
+      hermetic `npm test` with Google Chrome (**358 passed, 0 failed, 0 skipped**).
+      Gap: none (DELTA gate pending).'
+  - id: larva_0_9_spawn_settlement_and_node_resilience.repair_redact_linear_time
+    name: Repair Linear-Time Credential Redaction & Chained Assignment Scanner (OBL-3)
+    status: done
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n[REQUIRES_SKILL:\
+      \ dse-closure]\n\nDeliver:\n- [OBL-3] Replace regex-nested key alternation in\
+      \ `src/core/redact.ts` (resolving `[REPAIR_REGRESSION]` on `OBL-3` at `d645f4e3735ab53c07bd2adc739678f944df70bd`,\
+      \ where nested quantifier backtracking delayed 72,000-byte `larva_subagent_send`\
+      \ / concurrent MCP `ping` by 5.4s, and closing 4 chained-assignment/CLI-flag\
+      \ counterexamples) with a pure, zero-dependency, guaranteed O(N) linear-time\
+      \ `isCredentialKey` + `redactAssignments` single-pass scanner per upstream `software-architect`\
+      \ Tier 2 `PIVOT_PI_DOWN` ruling:\n  - Quantifier-free O(|key|) `isCredentialKey(key)`:\
+      \ exact `Set` + `/^[a-z0-9_-]+$/` + `/[-_]api[_-]?key$/` + underscore-only (`!s.includes(\"\
+      -\") && !s.endsWith(\"_file\")`) `/_(?:secret(?:_key|_access_key)?|access_key_id|password|(?:oauth|session|github|authorization|auth|access|refresh|api)_token)$/`\
+      \ or `s.includes(\"_bearer_token\")`.\n  - Single-pass O(N) `redactAssignments(text)`\
+      \ scanner: scan candidate key `[A-Za-z0-9_][A-Za-z0-9_-]*` ending on `[A-Za-z0-9_]`\
+      \ with optional matching surrounding `\"` or `'` followed by `\\s*[:=]`; for\
+      \ unquoted hyphenated runs check `isCredentialKey(fullKey)` first, else at most\
+      \ O(1) constant suffix checks (`-access-token`, `-refresh-token`, and segment\
+      \ after `lastIndexOf(\"-\")`, never looping across dashes); on non-credential\
+      \ keys advance scanner index ONLY past the `:` / `=` separator (`p + 1`) without\
+      \ consuming RHS (preserving redaction of `env=OPENAI_API_KEY=...`, `?foo=1&api_key=...`,\
+      \ `note=\"unclosed OPENAI_API_KEY=\"...\"`, `--api-key=...`, `foo--secret=...`,\
+      \ `foo--access-token=...`, `x-api-key: ...`); consume quoted / `Bearer` / `Basic`\
+      \ / `\\S+` RHS (preserving O(N) worst-case even on repeated unclosed quotes)\
+      \ iff credential key matched; retain linear URL `user:pass@` and `Bearer`/`Basic`/`sk-`/`AIza`\
+      \ passes.\n- [OBL-3] Verify shared-caller invariants in `src/runtime/child-rpc-client.ts`\
+      \ (and `tests/unit/preload-and-pi-bin.test.ts`), adjusting only if needed while\
+      \ keeping `src/core/**` pure (zero side-effect I/O, zero runtime npm deps) and\
+      \ zero `@earendil-works/pi-tui` references in `.mjs` bundles or `src/{core,store,runtime,activity}/**`.\n\
+      - Extend `tests/unit/foundation-schema.test.ts` and `tests/integration/mcp-server-surface.test.ts`\
+      \ with the full accumulated counterexample matrix:\n  - All 48 forwarded `plugins/codex/.mcp.json`\
+      \ keys + non-secret exclusions.\n  - Chained/embedded/CLI-flag assignments (`env=OPENAI_API_KEY=...`,\
+      \ `?foo=1&api_key=...`, `note=\"unclosed OPENAI_API_KEY=\"...\"`, `--api-key=...`,\
+      \ `foo--secret=...`, `foo--access-token=...`, `x-api-key: ...`).\n  - 72,000-byte\
+      \ adversarial linear-time patterns (including repeated unclosed quotes and long\
+      \ hyphen/underscore runs).\n  - Real packaged MCP `larva_subagent_send` 72 KB\
+      \ payload + concurrent MCP `ping` liveness.\n- Rebuild tracked Codex dist bundles\
+      \ (`plugins/codex/dist/{child-rpc-preload.mjs,mcp-server.mjs,pi-extension.js}`)\
+      \ via `npm run build` and verify `npm run typecheck`, `npm run build`, `node\
+      \ scripts/build.mjs --check-only`, post-commit `git diff --exit-code plugins/codex/`,\
+      \ and full hermetic `npm test`.\n\nImplementation Notes (Non-Binding):\n- Upstream\
+      \ `software-architect` Tier 2 arbitration (`PIVOT_PI_DOWN`) locked the exact\
+      \ linear-time scanner algorithm to eliminate polynomial/exponential regex backtracking\
+      \ in `SECRET_ASSIGNMENT` while fixing chained-assignment and CLI-flag redaction\
+      \ misses without introducing any external dependencies.\n- Guard unclosed-quote\
+      \ RHS consumption so repeated unclosed `\"` or `'` characters in adversarial\
+      \ inputs never cause quadratic rescanning (e.g., track/bound or fallback cleanly\
+      \ in O(N) total work across the entire string).\n\nBoundary:\nowner: senior-engineer\n\
+      authority: bounded post-gate implementation repair\nmaterial_effects: modifies\
+      \ src/core/redact.ts, tests/unit/foundation-schema.test.ts, tests/integration/mcp-server-surface.test.ts,\
+      \ rebuilt plugins/codex/dist/{child-rpc-preload.mjs,mcp-server.mjs,pi-extension.js},\
+      \ and optionally src/runtime/child-rpc-client.ts / tests/unit/preload-and-pi-bin.test.ts\
+      \ if shared-caller invariants require adjustment\nprotected_state: plan.yaml,\
+      \ package.json, tsconfig.json, contracts/**, host ~/.larva, host ~/.pi/agent/settings.json\n\
+      target: /Users/tefx/Projects/larva\nrollback_class: git_revertable_worktree\n\
+      scope.allowed_paths: [\"src/core/redact.ts\", \"src/runtime/child-rpc-client.ts\"\
+      , \"tests/unit/foundation-schema.test.ts\", \"tests/unit/preload-and-pi-bin.test.ts\"\
+      , \"tests/integration/mcp-server-surface.test.ts\", \"plugins/codex/dist/**\"\
+      ]\nscope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      , \"contracts/**\"]\n\nAdmit:\n- Observed passing receipts for `npm run typecheck`,\
+      \ targeted `node --test` suites, `npm run build`, `node scripts/build.mjs --check-only`,\
+      \ full hermetic `npm test`, and clean post-commit `git diff --exit-code plugins/codex/`.\n\
+      \nRecovery:\n- If resolving `OBL-3` requires modifying files outside `scope.allowed_paths`,\
+      \ stop without editing out-of-scope or blocked paths and report `BLOCKED` with\
+      \ exact evidence."
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/preload-and-pi-bin.test.ts tests/integration/mcp-server-surface.test.ts
+      && npm run build && node scripts/build.mjs --check-only && npm test && git diff
+      --exit-code plugins/codex/
+    evidence_template: '## Verification
+
+      - Commit/diff summary: <files changed & scanner invariants verified>
+
+      - `npm run typecheck`: <result>
+
+      - Targeted tests (`tests/unit/foundation-schema.test.ts`, `tests/unit/preload-and-pi-bin.test.ts`,
+      `tests/integration/mcp-server-surface.test.ts`): <pass/fail counts & 72KB +
+      concurrent ping timing>
+
+      - `npm run build && node scripts/build.mjs --check-only`: <result>
+
+      - `git diff --exit-code plugins/codex/` (post-commit): <clean/exit 0>
+
+      - Full `npm test`: <pass/fail/skip counts>
+
+      - Gaps: <none or explicit gaps>'
+    refs:
+    - src/core/redact.ts
+    - src/runtime/child-rpc-client.ts
+    - plugins/codex/.mcp.json
+    - tests/unit/foundation-schema.test.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    - design/larva-0.9-architecture.md
+    depends_on:
+    - larva_0_9_spawn_settlement_and_node_resilience.repair_forwarded_credential_redaction
+    agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-10T19:24:50.268115Z'
+    done_at: '2026-12-10T19:32:01.469127+00:00'
+    evidence: 'Implemented Tier 2 PIVOT_PI_DOWN linear-time credential redaction (`08dc268e8515690a4813e4197bee84bbf0afaf52`)
+      and integrated onto `v0.9`:
+
+      - Replaced nested-quantifier `SECRET_NAMES` alternation in `src/core/redact.ts`
+      with quantifier-free O(|key|) `isCredentialKey` + single-pass O(N) `redactAssignments`
+      scanner (`tokens = /\w[\w-]*/g`, O(1) suffix checks `-access-token`/`-refresh-token`/`lastIndexOf("-")`,
+      non-consumption `tokens.lastIndex = separator.lastIndex` on non-secret keys
+      so embedded/chained credentials and CLI flags are visited, and disjoint quoted-RHS
+      scanning).
+
+      - Extended `tests/unit/foundation-schema.test.ts` and `tests/integration/mcp-server-surface.test.ts`
+      with chained/embedded/CLI-flag counterexamples, 72 KB adversarial token runs,
+      and real packaged MCP `larva_subagent_send` (72 KB) + concurrent `ping` liveness
+      check (**2.56 ms** send ack / **0.76 ms** ping standalone; **23.81 ms** / **11.65
+      ms** under full-suite load, vs 5,407 ms prior regression).
+
+      - Verified `npm run typecheck`, `npm run build`, `node scripts/build.mjs --check-only`,
+      post-commit `npm run build && git diff --exit-code plugins/codex/` (clean),
+      62/62 targeted tests, and full hermetic `npm test` with Chromium (**361 passed,
+      0 failed, 0 skipped**). Gap: none (DELTA gate pending).'

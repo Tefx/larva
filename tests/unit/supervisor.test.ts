@@ -1,23 +1,24 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawn as spawnProcess } from "node:child_process";
+import { spawn as spawnProcess, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { unlinkSync } from "node:fs";
+import { chmodSync, readFileSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { access, appendFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeRpcError } from "../../src/runtime/child-rpc-client.ts";
-import { mcpWaitOutput, RunOutbox, terminalOutput } from "../../src/runtime/outbox.ts";
+import { classifyRun, mcpWaitOutput, runRowAction, RunOutbox, terminalOutput } from "../../src/runtime/outbox.ts";
 import { childSettlementBarrier } from "../../src/runtime/settlement-barrier.ts";
 import { runtimeSubagents, SubagentSupervisor, type NativeBinding } from "../../src/runtime/supervisor.ts";
 import type { RunSnapshot, SubagentAcceptedReceipt } from "../../src/core/types.ts";
 import { createSessionLeaseStore } from "../../src/store/session-lease.ts";
 import * as capsule from "../../src/store/capsule.ts";
+import { runGc } from "../../src/store/gc.ts";
 import { captureProcessIdentity, probeProcessIdentity } from "../../src/store/process-identity.ts";
 
 // A real owned Node subprocess with a test-only Pi protocol peer. Its separate control
@@ -160,6 +161,101 @@ test("ordered admission: syntax, roots and recorded workspace precede lineage, c
   assert.equal(f.peers.length, 1); assert.ok((await s.status()).startup_failures.length > 0);
   const disk = await s.status({ scope: "disk" }); assert.equal(disk.disk_sessions?.find(x => x.task_id === receipt.task_id)?.lock_state, "active_local");
   assert.equal((await s.status({ task_id: id })).disk_sessions?.[0].cwd, work);
+}));
+
+test("missing Node is rejected before the first capsule or lease write", { timeout: 5000 }, () => fixture(async f => {
+  const repo = fileURLToPath(new URL("../../", import.meta.url));
+  const source = import.meta.resolve("../../src/runtime/supervisor.ts");
+  // Deny access to installed executables and deny all writes, without changing
+  // host PATH, permissions, or the runner's own executable.
+  const deps = await realpath(join(repo, "node_modules"));
+  const proc = spawnSync(process.execPath, ["--permission", `--allow-fs-read=${repo}`, `--allow-fs-read=${f.home}`,
+    `--allow-fs-read=${deps}`, "--input-type=module", "--eval", `
+    import assert from 'node:assert/strict';
+    import { SubagentSupervisor } from ${JSON.stringify(source)};
+    const s = new SubagentSupervisor({ env: process.env });
+    await assert.rejects(s.spawn(${JSON.stringify({ ...input, cwd: f.work })}, { surface: 'mcp' }), {
+      code: 'LARVA_CHILD_START_FAILED', message: /No executable Node.js found/,
+    });
+    assert.deepEqual(s.captureFleet(), []);
+  `], { env: { HOME: f.home, PI_CODING_AGENT_DIR: f.agent, LARVA_HOME: f.home, LARVA_PI_CLI_SCRIPT: f.env.LARVA_PI_CLI_SCRIPT },
+    cwd: f.home, encoding: "utf8", timeout: 4000 });
+  assert.equal(proc.status, 0, proc.stderr || proc.error?.message || "Node discovery probe failed");
+  assert.deepEqual(await readdir(f.root), []);
+  await assert.rejects(access(join(f.home, "state", "capsules")), err("ENOENT"));
+}));
+
+test("post-intent abort and spawn failures retire nested no-fork capsules and resume leases", { timeout: 5000 }, () => fixture(async f => {
+  await f.config({ subagent: { max_active_runs: 1 } });
+  const ancestor = await f.spawn(), parent = f.peers[0].hello.root;
+  const descendants = join(parent, "descendants");
+  const task_id = join(f.root, "resume.jsonl");
+  await f.header(task_id, f.work);
+  const leases = createSessionLeaseStore(f.home);
+  for (const mode of ["abort", "no-pid", "sync-throw"]) {
+    const controller = new AbortController();
+    const nested = f.make({ env: { ...f.env, LARVA_PI_CAPSULE_ROOT: parent,
+      get TEST_LAUNCH_BOUNDARY() {
+        const [name] = readdirSync(descendants);
+        assert.ok(name, "parent link was published");
+        const owner = JSON.parse(readFileSync(join(parent, "..", name.slice(0, -5), "owner.json"), "utf8"));
+        assert.equal(owner.state, "spawning");
+        assert.ok(owner.owner_start_token);
+        if (mode === "abort") controller.abort();
+        else if (mode === "no-pid") rmdirSync(f.work); // Native spawn ENOENT after workspace admission.
+        return mode === "sync-throw" ? "\0" : "1"; // Node rejects an invalid env before fork.
+      },
+    } });
+    try {
+      await assert.rejects(nested.spawn({ ...input, task_id }, mcp, controller.signal), mode === "abort"
+        ? err("LARVA_CHILD_CANCELLED") : { code: "LARVA_CHILD_START_FAILED", message: mode === "no-pid" ? /ENOENT/ : /ERR_INVALID_ARG_VALUE/ });
+    } finally { if (mode === "no-pid") await mkdir(f.work, { recursive: true }); }
+    assert.deepEqual((await nested.status({ scope: "active" })).runs, []);
+    assert.equal(nested.ownedRun(task_id), undefined);
+    assert.equal((await nested.status({ task_id })).disk_sessions?.[0].lock_state, "unlocked");
+    assert.deepEqual(await readdir(descendants), []);
+    assert.deepEqual(await readdir(join(parent, "..")), [basename(parent)]);
+    assert.equal(f.peers.length, 1);
+  }
+  await f.supervisor.cancel({ task_ids: [ancestor.task_id], reason: "finish parent" });
+  const report = await runGc({ leases, capsules: capsule });
+  assert.deepEqual([report.deleted_capsules, report.unreconciled_capsules], [0, []]);
+  assert.deepEqual(await readdir(join(parent, "..")), []);
+}));
+
+test("markRunning write failure reaps the fork using in-memory ownership", { timeout: 5000 }, () => fixture(async f => {
+  const task_id = join(f.root, "forked.jsonl"), caps = join(f.home, "state", "capsules");
+  const witness = join(f.home, "forked.json");
+  await f.header(task_id, f.work);
+  await writeFile(f.env.LARVA_PI_CLI_SCRIPT!, `
+    import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    process.stdin.resume();
+    process.stdin.once('end', () => {
+      const root = process.env.LARVA_PI_CAPSULE_ROOT;
+      const owner = JSON.parse(readFileSync(join(root, 'owner.json'), 'utf8'));
+      chmodSync(root, 0o700);
+      writeFileSync(${JSON.stringify(witness)}, JSON.stringify({ pid: process.pid, owner }));
+    });
+  `);
+  let box: string | undefined;
+  const s = f.make({ env: { ...f.env,
+    get TEST_LAUNCH_BOUNDARY() {
+      box = join(caps, readdirSync(caps)[0]);
+      chmodSync(box, 0o500); // Readable spawning proof, but markRunning's atomic write fails.
+      return "1";
+    },
+  } });
+  try {
+    await assert.rejects(f.spawn({ task_id }, s), err("LARVA_CHILD_START_FAILED"));
+    const { pid, owner } = JSON.parse(await readFile(witness, "utf8"));
+    assert.equal(owner.state, "spawning");
+    assert.equal(owner.child_pid, null);
+    assert.equal(await probeProcessIdentity(pid), "exited");
+    assert.deepEqual((await s.status({ scope: "active" })).runs, []);
+    assert.deepEqual(await readdir(caps), []);
+    await assert.rejects(access(`${task_id}.lock`), err("ENOENT"));
+  } finally { if (box) await lstat(box).then(() => chmodSync(box!, 0o700), () => {}); }
 }));
 
 test("exact status preserves observed missing handles but rejects an installed alias at the same path", () => fixture(async f => {
@@ -817,11 +913,26 @@ test("an artifact write failure is not a first_error execution failure", () => f
 }));
 
 test("unconfirmed descendant cleanup preserves lease and capsule evidence without interrupting another run", () => fixture(async f => {
+  await f.config({ subagent: { max_active_runs: 2 } });
   const a = await f.spawn(), b = await f.spawn(); const box = f.peers[0].hello.root;
+  const initiallyLive = f.supervisor.ownedRun(a.task_id)!;
+  assert.equal(classifyRun(initiallyLive), "live");
+  assert.equal(runRowAction(initiallyLive), "cancel");
+  assert.equal(runRowAction({ ...initiallyLive, status: "cancelling" }), undefined);
+  const before = f.supervisor.captureFleet();
   await writeFile(join(box, "descendants", "live.json"), JSON.stringify({ pid: process.pid }));
   const result = await f.supervisor.cancel({ task_ids: [a.task_id], reason: "cancel first" });
   assert.equal(result.isError, true); assert.equal(result.results[0].outcome, "cleanup_unconfirmed");
-  assert.equal((await f.supervisor.status({ task_id: a.task_id })).runs[0].cleanup_unconfirmed, true);
+  const tombstone = f.supervisor.ownedRun(a.task_id)!;
+  assert.equal(tombstone.cleanup_unconfirmed, true);
+  assert.equal(classifyRun(tombstone), "unsettled");
+  assert.equal(runRowAction(tombstone), "retry_cleanup");
+  assert.ok((await f.supervisor.status({ scope: "active" })).runs.some(row => row.run_epoch === a.run_epoch));
+  const after = f.supervisor.captureFleet();
+  assert.deepEqual(after, before);
+  assert.equal((await f.supervisor.commitProfile("default", before)).find(row => row.task_id === a.task_id)?.state, "ended_during_switch");
+  assert.deepEqual((await f.supervisor.commitProfile("default", after)).map(row => row.task_id), [b.task_id]);
+  await assert.rejects(f.spawn(), { code: "LARVA_CHILD_START_FAILED", message: /cannot admit another child/ });
   for (const path of [join(box, "owner.json"), join(box, "descendants", "live.json"), `${a.task_id}.lock/lease.json`]) await access(path);
   assert.equal((await f.supervisor.status({ task_id: b.task_id })).runs[0].status, "running");
   assert.deepEqual(f.supervisor.liveCounts(), { running: 1, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 1 });
@@ -839,6 +950,11 @@ test("unconfirmed descendant cleanup preserves lease and capsule evidence withou
   } finally { off(); }
   assert.deepEqual(await f.supervisor.shutdown(), { settled: true });
   assert.deepEqual(f.supervisor.liveCounts(), { running: 0, stalled: 0, awaiting_input: 0, cancelling: 0, unconfirmed: 0 });
+  const settled = (await f.supervisor.status({ task_id: a.task_id })).runs[0];
+  assert.equal(classifyRun(settled), "settled");
+  assert.equal(runRowAction(settled), undefined);
+  assert.equal(f.supervisor.ownedRun(a.task_id), undefined);
+  assert.deepEqual(await f.supervisor.commitProfile("default", after).then(rows => rows.map(row => row.task_id)), [b.task_id]);
   await assert.rejects(access(`${a.task_id}.lock`), err("ENOENT"));
 }));
 

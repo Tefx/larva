@@ -26,7 +26,7 @@ import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } fr
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { boundedUsageIdentity, canonicalUsage, fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, sanitizeUsageNote, selectAssistantModel, type ChildRpcClient } from "./child-rpc-client.ts";
-import { completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
+import { classifyRun, completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
 import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
 
@@ -180,10 +180,11 @@ function versionedMemorySlice(text: string, epoch: string, query: RunTextSliceQu
   return page.state === "ok" ? { ...page, source_version } : page;
 }
 
-async function terminateDescendants(home: string, root: string, rpc: ChildRpcClient, stopping: Promise<boolean>): Promise<void> {
+async function terminateDescendants(home: string, root: string, child: number | ProcessIdentity, stopping: Promise<boolean>): Promise<void> {
+  const rootPid = typeof child === "number" ? child : child.pid;
   const census = async () => {
-    const { identities, complete } = await capsule.inspectDescendantPids(home, root);
-    return { complete, live: identities.filter(({ pid }) => pid !== rpc.pid && pid !== process.pid && pid !== process.ppid) };
+    const { identities, complete } = await capsule.inspectDescendantPids(home, root, child);
+    return { complete, live: identities.filter(({ pid }) => pid !== rootPid && pid !== process.pid && pid !== process.ppid) };
   };
   const signal = async ({ pid, start_token }: ProcessIdentity, sig: NodeJS.Signals) => {
     if (await probeProcessIdentity(pid, start_token) !== "alive_same") return;
@@ -318,7 +319,9 @@ class Fleet {
 }
 
 function livePartition(s: RunSnapshot) {
-  if (s.cleanup_unconfirmed) return "unconfirmed";
+  const lifecycle = classifyRun(s);
+  if (lifecycle === "unsettled") return "unconfirmed";
+  if (lifecycle === "settled") return;
   if (s.status === "running" && s.phase === "stall_suspected") return "stalled";
   if (s.status === "running" || s.status === "accepted") return "running";
   if (s.status === "awaiting_input" || s.status === "cancelling") return s.status;
@@ -375,6 +378,8 @@ export class SubagentSupervisor {
   readonly #baseCwd = process.cwd();
   readonly #personas: PersonaStore;
   readonly #leases: ReturnType<typeof createSessionLeaseStore>;
+  // Profile fencing needs the pre-switch state; other fleet consumers need only epoch guards.
+  readonly #terminalFleetCaptures = new WeakSet<RunEpochGuard>();
 
   constructor(options: Options = {}) {
     this.#opts = options;
@@ -700,6 +705,7 @@ export class SubagentSupervisor {
   async #drive(run: Run, spec: PersonaSpec, input: McpSubagentToolInput, chain: Awaited<ReturnType<typeof lineage>>, config: LarvaConfig, home: string) {
     const s = run.s, id = s.task_id, fleet = this.#fleet;
     let lease: Lease | undefined, box: Awaited<ReturnType<typeof capsule.createCapsule>> | undefined, manifest: string | undefined;
+    let childRef: number | ProcessIdentity | undefined;
     let accepted = false, failure: unknown;
     const check = () => { if (run.abort) throw run.abort; };
     const times = resolveWatchdogTimeouts(input, config.subagent);
@@ -742,13 +748,15 @@ export class SubagentSupervisor {
       if (phaseChanged) this.#notify();
     };
     try {
+      check();
+      const installation = await discoverPiInstallation(this.#env);
+      check();
       lease = await this.#leases.acquire(id);
       if (input.task_id !== undefined) {
         const h = await readSessionHeader(this.home, id);
         if (await directory(h.cwd, "LARVA_CHILD_START_FAILED") !== s.cwd) throw new LarvaError("LARVA_SESSION_INVALID", "Session changed during admission.");
       }
       check();
-      const installation = await discoverPiInstallation(this.#env);
       let generation = fleet.generation;
       let routing = await this.#routing(home);
       let route = resolveModelRoute(spec.model, routing.map);
@@ -767,17 +775,22 @@ export class SubagentSupervisor {
       }
       await lease.markSpawning(box.root);
       check();
-      const rpc = run.rpc = launchChild({ piScript: installation.path,
+      const launch = { nodePath: installation.nodePath, piScript: installation.path,
         extension: this.#opts.extension ?? fileURLToPath(new URL("./pi-extension.js", import.meta.url)),
         preload: this.#opts.preload ?? fileURLToPath(new URL("./child-rpc-preload.mjs", import.meta.url)), extensionSources: box.extension_sources,
         env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile }, home, basePiAgentDir,
         capsule: box.root, agentDir: box.agent_dir, cwd: s.cwd,
-        taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking },
-        progress, telemetry, frame => this.#attributeUsage(run, frame));
-      if (rpc.pid === undefined) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
-      const child = await captureProcessIdentity(rpc.pid);
-      await lease.markRunning(child ?? rpc.pid);
-      if (manifest) await capsule.writeMetadata(manifest, { capsule_root: box.root, ...(child ?? { pid: rpc.pid }) });
+        taskId: id, depth: chain.depth + 1, ancestors: chain.ancestors, persona: spec.id, route, thinking: spec.thinking };
+      check();
+      const rpc = run.rpc = launchChild(launch, progress, telemetry, frame => this.#attributeUsage(run, frame));
+      if (rpc.pid === undefined) {
+        await rpc.settled; // Wait for Node's asynchronous spawn diagnostic.
+        throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
+      }
+      childRef = rpc.pid;
+      childRef = await captureProcessIdentity(childRef) ?? childRef;
+      await lease.markRunning(childRef);
+      if (manifest) await capsule.writeMetadata(manifest, { capsule_root: box.root, ...(typeof childRef === "number" ? { pid: childRef } : childRef) });
       check();
       if (input.task_id !== undefined) await rpc.resume(id);
       await rpc.configureSteering();
@@ -825,11 +838,16 @@ export class SubagentSupervisor {
         try {
           if (!exitConfirmed) {
             const rpc = run.rpc;
-            if (box && rpc && stopping && (failure || run.abort)) await terminateDescendants(home, box.root, rpc, stopping);
+            if (box && childRef !== undefined && stopping && (failure || run.abort)) {
+              await terminateDescendants(home, box.root, childRef, stopping);
+            }
             if (stopping && !await stopping && !rpc?.exited) throw new Error("Unconfirmed child exit.");
             if (rpc && !rpc.stdoutDrained) throw new Error("Unconfirmed child stdout drain.");
             run.usageIds = undefined;
-            if (box && !(await capsule.inspectCapsule(home, box.root, rpc?.pid, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
+            if (box) {
+              if (childRef === undefined) await capsule.restoreUnforkedCapsule(box.root);
+              if (!(await capsule.inspectCapsule(home, box.root, childRef, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
+            }
             exitConfirmed = true;
           }
           // Retire the parent link first, and retain capsule evidence until
@@ -1037,7 +1055,7 @@ export class SubagentSupervisor {
       }
       if (!s) return { task_id, outcome: "not_found" as const };
       if (!run || (epoch !== undefined && epoch !== s.run_epoch)) return { task_id, outcome: "already_terminal" as const };
-      const terminal = isTerminal(s.status);
+      const terminal = classifyRun(s) !== "live";
       if (!terminal) this.#abort(run, input.reason.trim());
       return { task_id, outcome: !await (run.reconcile?.() ?? run.cleaned.promise) ? "cleanup_unconfirmed" as const : terminal ? "already_terminal" as const : "cancelled" as const };
     }));
@@ -1075,12 +1093,19 @@ export class SubagentSupervisor {
   /** Capture the exact owned target for confirmation without consulting its transcript. */
   ownedRun(taskId: string) {
     const s = this.#fleet.active.get(taskId)?.s;
-    if (s) return { task_id: s.task_id, run_epoch: s.run_epoch, persona_id: s.persona_id, status: s.status };
+    if (s) {
+      const { task_id, run_epoch, persona_id, status, cleanup_unconfirmed } = s;
+      return { task_id, run_epoch, persona_id, status, ...(cleanup_unconfirmed !== undefined && { cleanup_unconfirmed }) };
+    }
   }
 
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
   captureFleet(): RunEpochGuard[] {
-    return [...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch }));
+    return [...this.#fleet.active.values()].map(({ s }) => {
+      const guard = { task_id: s.task_id, run_epoch: s.run_epoch };
+      if (classifyRun(s) !== "live") this.#terminalFleetCaptures.add(guard);
+      return guard;
+    });
   }
   /** Omit the map to use disk routing; explicitly pass undefined to pin its absence. */
   async commitProfile(profile: string, fleet = this.captureFleet(), ...committedMap: [map?: ModelMapDoc]): Promise<(RunEpochGuard & { state: FleetOutcome })[]> {
@@ -1089,7 +1114,7 @@ export class SubagentSupervisor {
     this.#fleet.map = map ? structuredClone(map) : committedMap.length ? null : undefined;
     this.#fleet.profile = profile;
     ++this.#fleet.generation;
-    return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
+    return Promise.all(fleet.filter(guard => !this.#terminalFleetCaptures.has(guard)).map(async ({ task_id, run_epoch }) => {
       const run = this.#fleet.active.get(task_id);
       let state: FleetOutcome;
       if (!run || run.s.run_epoch !== run_epoch || isTerminal(run.s.status)) state = "ended_during_switch";

@@ -3,7 +3,7 @@ import { matchesKey, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-t
 import { inspectSubagentActivity } from "../activity/inspector.ts";
 import { toErrorEnvelope } from "../core/errors.ts";
 import type { ActivityCallItem, ActivityQuery, ActivitySegment, DiskSessionSummary, RunSnapshot, SubagentStatusOutput } from "../core/types.ts";
-import { isTerminal } from "../runtime/outbox.ts";
+import { classifyRun, isTerminal, runRowAction } from "../runtime/outbox.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
@@ -13,11 +13,13 @@ type Row = RunSnapshot | DiskSessionSummary;
 const scopes = ["Active", "Recent", "Disk"] as const;
 const tabs = ["Summary", "Prompt", "Output", "Timeline", "Metadata"] as const;
 const tabKeys = ["1", "2", "3", "4", "5"] as const;
-const actionReason = (label: string) => label === "Cancel" ? "Cancelled from the Subagent Console." : "Retry cleanup from the Subagent Console.";
+type RowAction = NonNullable<ReturnType<typeof runRowAction>>;
+const actions = {
+  cancel: { label: "Cancel", heading: "⚠ CANCEL SUBAGENT?", reason: "Cancelled from the Subagent Console." },
+  retry_cleanup: { label: "Retry cleanup", heading: "⚠ RETRY CLEANUP?", reason: "Retry cleanup from the Subagent Console." },
+} satisfies Record<RowAction, { label: string; heading: string; reason: string }>;
 const terminalMarker = { success: "✓", failed: "✗", cancelled: "⚠" } as const;
 const key = (row: Row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
-const actionFor = (row: Row | undefined) => row && "run_epoch" in row
-  ? row.cleanup_unconfirmed ? "Retry cleanup" : !isTerminal(row.status) && row.status !== "cancelling" ? "Cancel" : undefined : undefined;
 function time(value: string): string {
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return terminalText(value);
@@ -29,12 +31,13 @@ function time(value: string): string {
 }
 
 function statusBadge(item: RunSnapshot): { badge: string; color: "accent" | "warning" | "success" | "error" } {
+  if (classifyRun(item) === "unsettled") return { badge: "⚠ cln ", color: "warning" };
   switch (item.status) {
     case "accepted": return { badge: "… acc ", color: "accent" };
     case "running": return item.phase === "stall_suspected" ? { badge: "⚠ stl ", color: "warning" } : { badge: "▶ run ", color: "accent" };
     case "awaiting_input": return { badge: "? ask ", color: "warning" };
     case "cancelling": return { badge: "■ cxl ", color: "warning" };
-    case "success": return item.cleanup_unconfirmed ? { badge: "⚠ cln ", color: "warning" } : { badge: "✓ ok  ", color: "success" };
+    case "success": return { badge: "✓ ok  ", color: "success" };
     case "failed": return { badge: "✗ err ", color: "error" };
     case "cancelled": return { badge: "⚠ cnc ", color: "warning" };
   }
@@ -78,7 +81,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
       let closed = false, generation = 0;
       let refresh: () => Promise<void>;
       let selected: string | undefined, scroll = 0, viewport = 1;
-      let action: ({ row: RunSnapshot; label: string } & ({ kind: "confirm"; offset: number } | { kind: "pending" })) | undefined;
+      let action: ({ row: RunSnapshot; operation: RowAction } & ({ kind: "confirm"; offset: number } | { kind: "pending" })) | undefined;
       let actionStatus: string | undefined;
       type Hit = { row: Row; start: number; end: number; actionEnd: number };
       let pressed: { row: Row; button: boolean; x: number; y: number } | undefined;
@@ -171,16 +174,17 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
         scroll = Math.max(0, scroll + delta); repaint();
       };
       const ask = (target: Row | undefined) => {
-        const label = actionFor(target);
-        if (!label || !target || !("run_epoch" in target)) return;
-        action = { kind: "confirm", row: target, label, offset: 0 }; actionStatus = undefined; repaint();
+        if (!target || !("run_epoch" in target)) return;
+        const operation = runRowAction(target);
+        if (!operation) return;
+        action = { kind: "confirm", row: target, operation, offset: 0 }; actionStatus = undefined; repaint();
       };
-      const cancel = async (target: RunSnapshot, label: string) => {
-        action = { kind: "pending", row: target, label }; repaint();
+      const cancel = async (target: RunSnapshot, operation: RowAction) => {
+        action = { kind: "pending", row: target, operation }; repaint();
         try {
           const { task_id, run_epoch } = target;
-          const { results } = await supervisor.cancel({ task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }],
-            reason: actionReason(label) });
+          const { label, reason } = actions[operation];
+          const { results } = await supervisor.cancel({ task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }], reason });
           actionStatus = `${label}: ${results[0].outcome.replaceAll("_", " ")}`;
         } catch (error) { actionStatus = toErrorEnvelope(error).error.message; }
         finally { action = undefined; if (!closed) { void refresh(); repaint(); } }
@@ -293,8 +297,8 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           const lines: string[] = [];
           hitRows.clear();
           if (action?.kind === "confirm") {
-            const heading = action.label === "Cancel" ? "⚠ CANCEL SUBAGENT?" : "⚠ RETRY CLEANUP?";
-            const details = terminalLines(`${action.label}: ${action.row.persona_id} · ${action.row.task_id}\nReason: ${actionReason(action.label)}\nEnter/y confirm · Esc/n back`, inner);
+            const { heading, label, reason } = actions[action.operation];
+            const details = terminalLines(`${label}: ${action.row.persona_id} · ${action.row.task_id}\nReason: ${reason}\nEnter/y confirm · Esc/n back`, inner);
             action.offset = Math.min(action.offset, Math.max(0, details.length - room));
             return frame.render(`${heading} · ↑↓ details`, details.slice(action.offset, action.offset + room));
           }
@@ -317,7 +321,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           const failures = snapshot?.startup_failures ?? [];
           const failureLines = () => failures.flatMap(f => terminalLines(`Startup failed · ${f.persona_id} · ${time(f.updated_at)} · ${f.error.message}`, inner)
             .map(line => theme.fg("warning", line)));
-          const status = action ? `${action.label} in progress…` : actionStatus ?? (detailLoading ? "Loading recorded activity…" : undefined);
+          const status = action ? `${actions[action.operation].label} in progress…` : actionStatus ?? (detailLoading ? "Loading recorded activity…" : undefined);
           if (status && room > lines.length) lines.push(accent(terminalText(status)));
           const footer = room >= 5;
           viewport = Math.max(0, room - lines.length - Number(footer));
@@ -332,8 +336,9 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
             // Use the whole batch for collision suffixes, even when only one row is visible.
             let compactLabels: string[] | undefined;
             for (const [i, item] of list.slice(first, first + viewport).entries()) {
-              const button = actionFor(item);
               const isRun = "run_epoch" in item;
+              const operation = isRun ? runRowAction(item) : undefined;
+              const button = operation && actions[operation].label;
               const clock = `${time(isRun ? item.started_at : item.updated_at)} `;
               const tail = isRun ? `${progressTag(item)} · ${terminalText(item.task_preview || item.phase)}`
                 : ` ${terminalText(item.lock_state)} · ${terminalText(item.cwd)}`;
@@ -380,7 +385,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
           pressed = undefined;
           if (action) {
             if (action.kind === "confirm") {
-              if (matchesKey(data, "y") || matchesKey(data, "enter")) void cancel(action.row, action.label);
+              if (matchesKey(data, "y") || matchesKey(data, "enter")) void cancel(action.row, action.operation);
               else if ((["n", "escape", "ctrl+c"] as const).some(k => matchesKey(data, k))) { action = undefined; repaint(); }
               else if (matchesKey(data, "up") || matchesKey(data, "down")) {
                 action.offset = Math.max(0, action.offset + (matchesKey(data, "up") ? -1 : 1)); repaint();

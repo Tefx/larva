@@ -84,6 +84,7 @@ test("cold lease acquisition and GC share canonical paths across a symlinked hom
   assert.ok(owner.root);
   assert.equal(owner.root, await realpath(owner.root));
   assert.equal((await capsules.inspectCapsule(home, owner.root))?.state, "spawning");
+  await assert.rejects(capsules.restoreUnforkedCapsule(owner.root), /without live ownership/);
   await agedFile(task, 83, DAY * 3);
   for (const leases of [aliased, canonical]) {
     assert.equal((await leases.inspect(task)).disposition, "uncertain");
@@ -376,12 +377,14 @@ test("GC preserves a pre-spawn grandchild reservation until the active ancestor 
     const [home, pi_agent_dir, ancestor, task] = process.argv.slice(1);
     const options = { home, pi_agent_dir, extension_sources: [] };
     const unrelated = await capsules.createCapsule(options);
-    await createSessionLeaseStore(home).acquire(task);
+    const lease = await createSessionLeaseStore(home).acquire(task);
     const grandchild = await capsules.createCapsule(options);
     const manifest = join(ancestor, "descendants", basename(grandchild.root) + ".json");
     await capsules.writeMetadata(manifest, { capsule_root: grandchild.root });
+    await lease.markSpawning(grandchild.root);
+    await capsules.restoreUnforkedCapsule(grandchild.root);
     console.log(JSON.stringify({ pid: process.pid, grandchild: grandchild.root, unrelated: unrelated.root, manifest }));
-    // Exit after publishing the intent, before markSpawning or fork.
+    // Crash cut: the capsule proves no fork, but the spawning lease and parent link remain.
   `, home, piAgentDir, ancestor.root, nestedTask], { timeout: 10_000 });
   const { pid, grandchild, unrelated, manifest } = JSON.parse(stdout) as {
     pid: number; grandchild: string; unrelated: string; manifest: string;
@@ -389,7 +392,11 @@ test("GC preserves a pre-spawn grandchild reservation until the active ancestor 
   assert.equal(await probeProcessIdentity(pid), "exited");
   await lease.markRunning(pid);
   assert.equal((await leases.inspect(task)).disposition, "active");
-  assert.equal((await leases.inspect(nestedTask)).disposition, "stale");
+  const inspection = await leases.inspect(nestedTask);
+  assert.equal(inspection.disposition, "stale");
+  assert.ok("record" in inspection);
+  assert.equal(inspection.record.state, "spawning");
+  assert.equal((await leases.diskLockState(nestedTask)), "unlocked");
   const proof = await capsules.inspectCapsule(home, grandchild);
   assert.equal(proof?.state, "reserving");
   assert.equal(proof?.all_exited, true);

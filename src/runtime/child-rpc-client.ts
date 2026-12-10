@@ -1,8 +1,8 @@
 /// <reference lib="es2024.promise" />
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
-import { stripVTControlCharacters } from "node:util";
+import { inspect, stripVTControlCharacters } from "node:util";
 import type { Usage } from "@earendil-works/pi-ai";
 import { ALL_LARVA_ERROR_CODES, isLarvaError, LarvaError } from "../core/errors.ts";
 import { BASE_PI_AGENT_DIR_ENV } from "../core/paths.ts";
@@ -77,27 +77,47 @@ export function fitsPrompt(message: string): boolean {
 }
 
 export type ChildLaunch = {
-  piScript: string; extension: string; preload: string; extensionSources: readonly string[];
+  nodePath: string; piScript: string; extension: string; preload: string; extensionSources: readonly string[];
   env: NodeJS.ProcessEnv; home: string; basePiAgentDir: string; capsule: string; agentDir: string; cwd: string; taskId: string;
   depth: number; ancestors: readonly string[]; persona: string; route: ResolvedModelRoute; thinking: ThinkingLevel;
 };
 
 /** Synchronous spawn: caller must already have published lease state 'spawning'. */
 export function launchChild(options: ChildLaunch, progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void): ChildRpcClient {
-  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
-  const child = spawn(process.execPath, [piScript, "--mode", "rpc", "--no-extensions", "-e", extension,
-    ...extensionSources.flatMap(source => ["-e", source]), "--larva-persona", persona, "--larva-mode", "manual",
-    "--provider", route.provider, "--model", route.model_id, "--thinking", thinking, "--session-dir", dirname(taskId), "--session", taskId], {
-    cwd, stdio: "pipe", env: { ...env, NODE_OPTIONS: [`--import=${pathToFileURL(preload).href}`, env.NODE_OPTIONS].filter(Boolean).join(" "),
-      LARVA_HOME: home, LARVA_PI_LAUNCHED: "1", LARVA_PI_INITIAL_PERSONA_ID: persona, LARVA_PI_CAPSULE_ROOT: capsule,
-      [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir, PI_CODING_AGENT_DIR: agentDir,
-      LARVA_PI_SUBAGENT_DEPTH: String(depth), LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors) },
-  });
-  return new ChildRpcClient(child, progress, telemetry, usage);
+  const { nodePath, piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId, depth, ancestors, persona, route, thinking } = options;
+  let child: ChildProcess;
+  try {
+    child = spawn(nodePath, [piScript, "--mode", "rpc", "--no-extensions", "-e", extension,
+      ...extensionSources.flatMap(source => ["-e", source]), "--larva-persona", persona, "--larva-mode", "manual",
+      "--provider", route.provider, "--model", route.model_id, "--thinking", thinking, "--session-dir", dirname(taskId), "--session", taskId], {
+      cwd, stdio: "pipe", env: { ...env, NODE_OPTIONS: [`--import=${pathToFileURL(preload).href}`, env.NODE_OPTIONS].filter(Boolean).join(" "),
+        LARVA_HOME: home, LARVA_PI_LAUNCHED: "1", LARVA_PI_INITIAL_PERSONA_ID: persona, LARVA_PI_CAPSULE_ROOT: capsule,
+        [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir, PI_CODING_AGENT_DIR: agentDir,
+        LARVA_PI_SUBAGENT_DEPTH: String(depth), LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors) },
+    });
+  } catch (error) { throw spawnFailure(error, env); }
+  return new ChildRpcClient(child, progress, telemetry, usage, env);
+}
+
+function spawnFailure(error: unknown, env: NodeJS.ProcessEnv = {}): LarvaError {
+  const code = isRecord(error) && typeof error.code === "string" ? error.code : "";
+  let message = error instanceof Error ? error.message : "";
+  // Only strip Node's validation suffix. A native spawn path may itself contain
+  // ". Received ", and truncating it could expose a partial credential.
+  if (code === "ERR_INVALID_ARG_VALUE") message = message.replace(/\. Received [\s\S]*$/, ".");
+  if (message) {
+    const secrets = Object.entries(env).flatMap(([key, value]) => value && isCredentialKey(key)
+      ? [value, inspect(value, { maxStringLength: Infinity }).slice(1, -1), JSON.stringify(value).slice(1, -1)] : []);
+    // Redact only credential values, before normalization or clipping. Keep the
+    // structured Node error code outside literal replacement.
+    for (const secret of secrets.sort((a, b) => b.length - a.length)) message = message.replaceAll(secret, "[REDACTED]");
+  }
+  const detail = sanitizeRpcError(`${code} ${message}`);
+  return new LarvaError("LARVA_CHILD_START_FAILED", detail ? `Could not launch the Pi child: ${detail}` : "Could not launch the Pi child.");
 }
 
 export class ChildRpcClient {
-  readonly #child: ChildProcessWithoutNullStreams;
+  readonly #child: ChildProcess;
   readonly #terminal = Promise.withResolvers<void>();
   readonly #exit = Promise.withResolvers<void>();
   readonly #readinessDeadline = performance.now() + 60_000;
@@ -113,16 +133,17 @@ export class ChildRpcClient {
   get stdoutDrained() { return this.#stdoutDrained; }
   #settlement: "open" | "parked" | "closed" = "open";
   #ready = false;
-  get pid() { return this.#child.pid; }
+  get pid(): number | undefined { return this.#child.pid; }
   get exited() { return this.#child.exitCode !== null || this.#child.signalCode !== null; }
   get settled() { return this.#terminal.promise; }
 
-  constructor(child: ChildProcessWithoutNullStreams, progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void) {
+  constructor(child: ChildProcess, progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void, env?: NodeJS.ProcessEnv) {
     this.#child = child;
+    child.on("error", error => this.#fail(spawnFailure(error, env)));
     this.settled.catch(() => {}); // May fail during startup, before a collector attaches.
     let stderr = Buffer.alloc(0), discarding = false;
     let diagnostic: LarvaError | undefined, readError: Error | undefined;
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       if (this.#ready || diagnostic) return;
       for (let start = 0; start < chunk.length;) {
         const lf = chunk.indexOf(10, start), end = lf < 0 ? chunk.length : lf;
@@ -133,22 +154,27 @@ export class ChildRpcClient {
         stderr = Buffer.alloc(0); discarding = false; start = lf + 1;
       }
     });
-    child.on("error", () => this.#fail(new LarvaError("LARVA_CHILD_START_FAILED", "Could not launch the Pi child.")));
     // Startup can close stdin/stdout before the diagnostic on stderr arrives.
-    child.stdin.on("error", () => { if (this.#ready && !this.#stopError) this.#fail(protocol("Child RPC input closed.")); });
+    child.stdin?.on("error", () => { if (this.#ready && !this.#stopError) this.#fail(protocol("Child RPC input closed.")); });
     child.once("exit", () => this.#exit.resolve());
     const fault = (error: unknown) => {
       readError ??= isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
       if (this.#ready && !this.#stopError) this.#fail(readError);
     };
-    this.#drain = this.#read(progress, telemetry, usage, fault).catch(fault).finally(() => {
+    if (this.pid === undefined || !child.stdout) {
       this.#stdoutDrained = true;
-      this.#usageOpen = false;
-      if (this.#ready || this.#stopError) this.#fail(this.#stopError ?? readError ?? protocol("Child RPC stream closed."));
-    });
+      this.#drain = Promise.resolve();
+    } else {
+      this.#drain = this.#read(child.stdout, progress, telemetry, usage, fault).catch(fault).finally(() => {
+        this.#stdoutDrained = true;
+        this.#usageOpen = false;
+        if (this.#ready || this.#stopError) this.#fail(this.#stopError ?? readError ?? protocol("Child RPC stream closed."));
+      });
+    }
     child.once("close", (code: number | null) => {
       this.#exit.resolve();
       void this.#drain.then(() => {
+        if (this.pid === undefined) { this.#fail(spawnFailure(undefined)); return; }
         const startup = !this.#ready && code !== null && code !== 0
           ? diagnostic ?? (!discarding ? startupError(stderr) : undefined) : undefined;
         this.#fail(startup ?? readError ?? protocol("Child exited before RPC completed."));
@@ -169,7 +195,7 @@ export class ChildRpcClient {
     this.#terminal.resolve();
   }
 
-  async #read(progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void, fault: (error: unknown) => void) {
+  async #read(stdout: AsyncIterable<Buffer>, progress: () => void, telemetry: (frame: Frame) => void, usage: (frame: Frame) => void, fault: (error: unknown) => void) {
     const buffer = Buffer.allocUnsafe(MAX_RECORD);
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let used = 0, discarding = false, faulted = false;
@@ -252,7 +278,7 @@ export class ChildRpcClient {
             (["text_delta", "thinking_delta", "toolcall_delta"].includes(String(e.type)) && typeof e.delta === "string" && e.delta.trim())) progress();
       }
     };
-    for await (const chunk of this.#child.stdout as AsyncIterable<Buffer>) {
+    for await (const chunk of stdout) {
       for (let start = 0; start < chunk.length;) {
         const lf = chunk.indexOf(10, start), end = lf === -1 ? chunk.length : lf;
         if (!discarding && end - start > MAX_RECORD - used) {
@@ -272,6 +298,9 @@ export class ChildRpcClient {
 
   async #command(type: string, fields: Frame = {}, timeoutMs = 30_000, accepted?: (status: "queued" | "started") => void): Promise<Frame> {
     if (this.#error || this.#stopError) throw this.#error ?? this.#stopError;
+    const { stdin } = this.#child;
+    if (this.pid === undefined) { await this.settled; throw spawnFailure(undefined); }
+    if (!stdin || !this.#child.stdout) throw protocol("Child RPC pipes are unavailable.");
     if (accepted && this.#settlement === "closed") throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     if (timeoutMs <= 0) throw protocol(`Child ${type} timed out.`);
     const id = String(++this.#sequence);
@@ -281,7 +310,7 @@ export class ChildRpcClient {
     this.#requests.set(id, { type, accepted, ...response, ...(type === "get_last_assistant_text" && { chunks: [] }) });
     const timer = setTimeout(() => response.reject(protocol(`Child ${type} timed out.`)), timeoutMs);
     try {
-      this.#child.stdin.write(`${line}\n`);
+      stdin.write(`${line}\n`);
       if (type === "prompt") this.#usageOpen = true;
       return await response.promise;
     } finally { clearTimeout(timer); this.#requests.delete(id); this.#releaseSettlement(); }
@@ -342,8 +371,9 @@ export class ChildRpcClient {
 
   async #stop(abort: boolean): Promise<boolean> {
     const child = this.#child;
-    if (abort && child.stdin.writable) child.stdin.write('{"type":"abort"}\n');
-    child.stdin.end();
+    if (this.pid === undefined) return true;
+    if (abort && child.stdin?.writable) child.stdin.write('{"type":"abort"}\n');
+    child.stdin?.end();
     const withinGrace = async (done: Promise<void>) => {
       let timer: NodeJS.Timeout | undefined;
       try { return await Promise.race([done.then(() => true), new Promise<boolean>(r => { timer = setTimeout(() => r(false), GRACE_MS); })]); }

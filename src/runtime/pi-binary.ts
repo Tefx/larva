@@ -13,8 +13,9 @@ const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 const MAX_MANIFEST_BYTES = 1_048_576;
 
 export type PiInstallation = {
-  /** Canonical package bin.pi script. Launch with process.execPath, not a PATH wrapper. */
+  /** Canonical package bin.pi script, not a PATH wrapper. */
   path: string;
+  nodePath: string;
   version?: string;
   registryEntry?: string;
 };
@@ -36,7 +37,9 @@ async function registryEntry(directory: string, pkg: Record<string, unknown>): P
   }
 }
 
-async function inspectPiScript(candidate: string): Promise<PiInstallation | undefined> {
+type PiPackage = Omit<PiInstallation, "nodePath">;
+
+async function inspectPiScript(candidate: string): Promise<PiPackage | undefined> {
   try {
     const path = await realpath(candidate);
     if (!(await stat(path)).isFile()) return undefined;
@@ -67,7 +70,7 @@ async function inspectPiScript(candidate: string): Promise<PiInstallation | unde
   }
 }
 
-async function inspectManagedLauncher(candidate: string): Promise<PiInstallation | undefined> {
+async function inspectManagedLauncher(candidate: string): Promise<PiPackage | undefined> {
   try {
     const launcher = await realpath(candidate);
     if (basename(launcher) !== "pi" || basename(dirname(launcher)) !== "bin"
@@ -85,8 +88,37 @@ async function inspectManagedLauncher(candidate: string): Promise<PiInstallation
   }
 }
 
+function binDirectories(env: NodeJS.ProcessEnv, beforePath: string[] = [], afterPath: string[] = []) {
+  return new Set([...beforePath, ...(env.PATH ?? "").split(delimiter), ...afterPath,
+    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].filter(isAbsolute));
+}
+
+async function executableFile(candidate: string): Promise<string | undefined> {
+  try {
+    if (!(await stat(candidate)).isFile()) return;
+    await access(candidate, constants.X_OK);
+    return await realpath(candidate);
+  } catch { /* Missing or unusable executable. */ }
+}
+
+async function discoverNode(env: NodeJS.ProcessEnv, execPath: string): Promise<string> {
+  const current = await executableFile(execPath);
+  if (current) return current;
+  const data = env.XDG_DATA_HOME || (env.HOME && join(env.HOME, ".local", "share"));
+  for (const directory of binDirectories(env, data ? [join(data, "pi-node", "current", "bin")] : [])) {
+    const node = await executableFile(join(directory, "node"));
+    if (node) return node;
+  }
+  throw new LarvaError("LARVA_CHILD_START_FAILED", "No executable Node.js found; reinstall Node.js or add its bin directory to PATH.");
+}
+
 /** Prefer explicit override, then PATH, then standard user/system bin locations. */
-export async function discoverPiInstallation(env: NodeJS.ProcessEnv = process.env): Promise<PiInstallation> {
+export async function discoverPiInstallation(env: NodeJS.ProcessEnv = process.env, execPath = process.execPath): Promise<PiInstallation> {
+  const pi = await discoverPiPackage(env);
+  return { ...pi, nodePath: await discoverNode(env, execPath) };
+}
+
+async function discoverPiPackage(env: NodeJS.ProcessEnv): Promise<PiPackage> {
   const override = env.LARVA_PI_CLI_SCRIPT;
   if (override !== undefined) {
     if (override.trim() && isAbsolute(override) && !override.includes("\0")) {
@@ -96,10 +128,7 @@ export async function discoverPiInstallation(env: NodeJS.ProcessEnv = process.en
     throw new LarvaError("LARVA_CHILD_START_FAILED", "LARVA_PI_CLI_SCRIPT must be an absolute path to a verified Pi package bin.pi script.");
   }
   const home = env.HOME || homedir();
-  const directories = new Set([...(env.PATH ?? "").split(delimiter), join(home, ".local", "bin"),
-    join(home, ".pi", "agent", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]);
-  for (const directory of directories) {
-    if (!isAbsolute(directory)) continue;
+  for (const directory of binDirectories(env, [], [join(home, ".local", "bin"), join(home, ".pi", "agent", "bin")])) {
     const candidate = join(directory, "pi");
     try {
       await access(candidate, constants.X_OK);

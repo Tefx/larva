@@ -391,7 +391,7 @@ export type DoctorReport = {
   ok: boolean;
   larva_home: string;
   profile: string;
-  pi: { path: string; version?: string } | null;
+  pi: { path: string; node_path: string; version?: string } | null;
   personas_checked: number;
   diagnostics: (ErrorInfo & { path?: string; persona_id?: string })[];
 };

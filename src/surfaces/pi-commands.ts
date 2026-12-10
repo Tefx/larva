@@ -4,6 +4,7 @@ import { isCanonicalSessionPathSyntax } from "../core/paths.ts";
 import { isLarvaError, LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
 import { modelMapProfilePath } from "../core/paths.ts";
+import { classifyRun, runRowAction } from "../runtime/outbox.ts";
 import type { ModelMapOutcome, SessionContext } from "../runtime/session-context.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { loadDiskModelMap } from "../store/model-map.ts";
@@ -150,7 +151,7 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
     }),
   });
   pi.registerCommand("larva-subagent", {
-    description: "Open the subagent workbench, inspect a task, or cancel a task",
+    description: "Open the subagent workbench, inspect a task, cancel a task, or retry cleanup",
     handler: handle("larva-subagent", async (args, ctx) => {
       const { supervisor } = current();
       const cancel = /^--cancel(?:\s|$)/.test(args);
@@ -169,11 +170,20 @@ export function registerPiCommands(pi: ExtensionAPI, current: () => {
           });
           data = { results: [{ task_id: taskId, outcome: status?.runs.length ? "already_terminal" : "not_found" }], isError: false };
         } else {
-          const pinned = { task_id: target.task_id, run_epoch: target.run_epoch };
-          const approved = ctx.mode !== "tui" || await ctx.ui.confirm("Cancel subagent?",
-            `${subagentIdentity(target)} (${terminalText(target.status)})\n${terminalText(taskId)}`);
-          data = approved ? await supervisor.cancel({ task_ids: [taskId], reason: "Cancelled by user command.",
-            expected_run_epochs: [pinned] }) : { status: "dismissed", task_id: taskId };
+          const action = runRowAction(target);
+          if (!action) {
+            data = classifyRun(target) === "live" ? { status: target.status, task_id: taskId }
+              : { results: [{ task_id: taskId, outcome: "already_terminal" }], isError: false };
+          } else {
+            const pinned = { task_id: target.task_id, run_epoch: target.run_epoch };
+            const retry = action === "retry_cleanup";
+            const reason = retry ? "Retry cleanup reconciliation requested by user command." : "Cancelled by user command.";
+            const body = retry ? `${subagentIdentity(target)}\n${terminalText(taskId)}\n${reason}`
+              : `${subagentIdentity(target)} (${terminalText(target.status)})\n${terminalText(taskId)}`;
+            const approved = ctx.mode !== "tui" || await ctx.ui.confirm(retry ? "Retry cleanup?" : "Cancel subagent?", body);
+            data = approved ? await supervisor.cancel({ task_ids: [taskId], reason,
+              expected_run_epochs: [pinned] }) : { status: "dismissed", task_id: taskId };
+          }
         }
       } else if (ctx.mode === "tui") {
         await openSubagentConsole(ctx, supervisor, taskId);

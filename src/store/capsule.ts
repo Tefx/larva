@@ -122,8 +122,10 @@ export async function createCapsule(options: CapsuleOptions): Promise<CreatedCap
   const home = await canonicalPath(options.home);
   const capsules = getLarvaHomePaths(home).capsules;
   const root = join(capsules, `child-${process.pid}-${randomBytes(16).toString("hex")}`);
+  const identity = await captureProcessIdentity(process.pid);
+  if (!identity) throw new LarvaError("LARVA_CHILD_START_FAILED", "Could not verify the live Pi child owner process identity.");
   await privateDirectory(capsules);
-  const [extension_sources, settings, models, identity] = await Promise.all([
+  const [extension_sources, settings, models] = await Promise.all([
     resolveExtensionSources(options.extension_sources, {
       larvaHome: home,
       userHome: options.user_home ?? homedir(),
@@ -137,7 +139,6 @@ export async function createCapsule(options: CapsuleOptions): Promise<CreatedCap
     }),
     snapshotPiConfig(options.pi_agent_dir, "settings.json"),
     snapshotPiConfig(options.pi_agent_dir, "models.json"),
-    captureProcessIdentity(),
   ]);
   const agent_dir = join(root, "agent");
   const settings_path = join(agent_dir, "settings.json");
@@ -152,7 +153,7 @@ export async function createCapsule(options: CapsuleOptions): Promise<CreatedCap
     if (models !== undefined) await writeFile(join(stagedAgent, "models.json"), models, { mode: 0o600, flag: "wx" });
     await projectPiResources(options.pi_agent_dir, stagedAgent);
     await writeMetadata(join(staged, "owner.json"), {
-      owner_pid: process.pid, owner_start_token: identity?.start_token, state: "reserving", child_pid: null,
+      owner_pid: process.pid, owner_start_token: identity.start_token, state: "reserving", child_pid: null,
     } satisfies CapsuleOwner);
     await rename(staged, root);
     return { root, agent_dir, settings_path, models_path, extension_sources };
@@ -186,6 +187,19 @@ export async function readCapsuleOwner(root: string): Promise<CapsuleOwner> {
     throw new Error("Invalid capsule owner metadata.");
   }
   return { owner_pid, owner_start_token, state, child_pid, child_start_token };
+}
+
+/** Only the live owner with positive no-fork proof may withdraw spawn intent. */
+export async function restoreUnforkedCapsule(root: string): Promise<void> {
+  const owner = await readCapsuleOwner(root);
+  if (owner.state === "reserving") return; // Includes failure before either intent write.
+  if (owner.state !== "spawning" || owner.owner_pid !== process.pid
+      || await probeProcessIdentity(owner.owner_pid, owner.owner_start_token) !== "alive_same") {
+    throw new Error("Cannot withdraw capsule spawn intent without live ownership.");
+  }
+  await writeMetadata(join(root, "owner.json"), {
+    owner_pid: owner.owner_pid, owner_start_token: owner.owner_start_token, state: "reserving", child_pid: null,
+  } satisfies CapsuleOwner);
 }
 
 type DescendantRecord = { child?: ProcessReference; linked?: { root: string; owner: number } };
@@ -276,7 +290,7 @@ function readCapsuleChildren(owner: CapsuleOwner, expected?: number | ProcessRef
 const probe = ({ pid, start_token }: ProcessReference) => probeProcessIdentity(pid, start_token);
 
 /** Discover only live, verified identities. A census is not itself an exit proof. */
-export async function inspectDescendantPids(home: string, root: string): Promise<{
+export async function inspectDescendantPids(home: string, root: string, rootChild?: number | ProcessReference): Promise<{
   identities: ProcessIdentity[]; pids: number[]; complete: boolean;
 }> {
   const seen = new Set<string>();
@@ -328,7 +342,7 @@ export async function inspectDescendantPids(home: string, root: string): Promise
     const owner = capsuleParentPid(canonicalHome, root);
     if (owner === undefined) throw new Error("Invalid capsule path.");
     await requireStateDirectory(dirname(root));
-    await visit(canonicalHome, root, owner, 0);
+    await visit(canonicalHome, root, owner, 0, typeof rootChild === "number" ? { pid: rootChild } : rootChild);
   } catch {
     complete = false;
   }

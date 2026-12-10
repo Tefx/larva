@@ -16,21 +16,71 @@ function clipCodePoints(text, maxCodePoints) {
 }
 
 // src/core/redact.ts
-var SECRET_NAMES = "(?:(?:[a-z0-9]+[_-])*api[_-]?key|key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization|[a-z0-9_]*_(?:auth_token|bearer_token[a-z0-9_]*))";
-var SECRET_KEY = new RegExp(`^${SECRET_NAMES}$`, "i");
-var SECRET_ASSIGNMENT = new RegExp(String.raw`["']?\b${SECRET_NAMES}\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+\S+|\S+)`, "gi");
+var EXACT_KEYS = /* @__PURE__ */ new Set([
+  "key",
+  "token",
+  "secret",
+  "password",
+  "authorization",
+  "hf_token",
+  "api_key",
+  "api-key",
+  "apikey",
+  "access_token",
+  "access-token",
+  "accesstoken",
+  "refresh_token",
+  "refresh-token",
+  "refreshtoken"
+]);
 function isCredentialKey(key) {
-  return SECRET_KEY.test(key);
+  const s = key.toLowerCase();
+  if (EXACT_KEYS.has(s)) return true;
+  if (!/^[a-z0-9_-]+$/.test(s)) return false;
+  return /[-_]api[_-]?key$/.test(s) || !s.includes("-") && !s.endsWith("_file") && (s.includes("_bearer_token") || /_(?:secret(?:_key|_access_key)?|access_key_id|password|(?:oauth|session|github|authorization|auth|access|refresh|api)_token)$/.test(s));
+}
+function redactAssignments(text) {
+  const tokens = /\w[\w-]*/g, separator = /\s*[:=]/y;
+  const value = /\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+\S+|\S+)/iy;
+  const parts = [];
+  let copied = 0, token;
+  while ((token = tokens.exec(text)) !== null) {
+    const key = token[0];
+    if (key.endsWith("-")) continue;
+    let start = token.index;
+    const quote = text[start - 1];
+    const quoted = start > copied && (quote === '"' || quote === "'") && text[tokens.lastIndex] === quote;
+    separator.lastIndex = tokens.lastIndex + (quoted ? 1 : 0);
+    if (!separator.test(text)) continue;
+    tokens.lastIndex = separator.lastIndex;
+    if (isCredentialKey(key)) {
+      if (quoted) start--;
+    } else {
+      if (quoted) continue;
+      const dash = key.lastIndexOf("-");
+      if (dash < 0) continue;
+      const compound = /-(access-token|refresh-token)$/i.exec(key);
+      if (compound) start += compound.index + 1;
+      else if (isCredentialKey(key.slice(dash + 1))) start += dash + 1;
+      else continue;
+    }
+    value.lastIndex = tokens.lastIndex;
+    if (!value.test(text)) continue;
+    parts.push(text.slice(copied, start), "[REDACTED]");
+    tokens.lastIndex = copied = value.lastIndex;
+  }
+  return parts.length ? parts.join("") + text.slice(copied) : text;
 }
 function redactCredentials(text) {
-  return text.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@").replace(SECRET_ASSIGNMENT, "[REDACTED]").replace(/\b(?:Bearer|Basic)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{16,}/gi, "[REDACTED]");
+  const urls = text.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@");
+  return redactAssignments(urls).replace(/\b(?:Bearer|Basic)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{16,}/gi, "[REDACTED]");
 }
 
 // src/runtime/child-rpc-client.ts
 import { spawn } from "node:child_process";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
-import { stripVTControlCharacters } from "node:util";
+import { inspect, stripVTControlCharacters } from "node:util";
 
 // src/core/errors.ts
 import { types } from "node:util";

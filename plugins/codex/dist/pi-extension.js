@@ -7404,6 +7404,15 @@ function isValidPersonaId(value) {
 function isTerminal(status) {
   return status === "success" || status === "failed" || status === "cancelled";
 }
+function classifyRun(row) {
+  if (!isTerminal(row.status)) return "live";
+  return row.cleanup_unconfirmed === true ? "unsettled" : "settled";
+}
+function runRowAction(row) {
+  const lifecycle = classifyRun(row);
+  if (lifecycle === "unsettled") return "retry_cleanup";
+  if (lifecycle === "live" && row.status !== "cancelling") return "cancel";
+}
 function waitStatusMatches(status, mode) {
   return mode === "first_error" ? status === "failed" || status === "cancelled" : isTerminal(status);
 }
@@ -8240,14 +8249,64 @@ function resolveWatchdogTimeouts(input, config) {
 }
 
 // src/core/redact.ts
-var SECRET_NAMES = "(?:(?:[a-z0-9]+[_-])*api[_-]?key|key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization|[a-z0-9_]*_(?:auth_token|bearer_token[a-z0-9_]*))";
-var SECRET_KEY = new RegExp(`^${SECRET_NAMES}$`, "i");
-var SECRET_ASSIGNMENT = new RegExp(String.raw`["']?\b${SECRET_NAMES}\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+\S+|\S+)`, "gi");
+var EXACT_KEYS = /* @__PURE__ */ new Set([
+  "key",
+  "token",
+  "secret",
+  "password",
+  "authorization",
+  "hf_token",
+  "api_key",
+  "api-key",
+  "apikey",
+  "access_token",
+  "access-token",
+  "accesstoken",
+  "refresh_token",
+  "refresh-token",
+  "refreshtoken"
+]);
 function isCredentialKey(key2) {
-  return SECRET_KEY.test(key2);
+  const s = key2.toLowerCase();
+  if (EXACT_KEYS.has(s)) return true;
+  if (!/^[a-z0-9_-]+$/.test(s)) return false;
+  return /[-_]api[_-]?key$/.test(s) || !s.includes("-") && !s.endsWith("_file") && (s.includes("_bearer_token") || /_(?:secret(?:_key|_access_key)?|access_key_id|password|(?:oauth|session|github|authorization|auth|access|refresh|api)_token)$/.test(s));
+}
+function redactAssignments(text2) {
+  const tokens = /\w[\w-]*/g, separator = /\s*[:=]/y;
+  const value = /\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+\S+|\S+)/iy;
+  const parts = [];
+  let copied = 0, token3;
+  while ((token3 = tokens.exec(text2)) !== null) {
+    const key2 = token3[0];
+    if (key2.endsWith("-")) continue;
+    let start = token3.index;
+    const quote = text2[start - 1];
+    const quoted = start > copied && (quote === '"' || quote === "'") && text2[tokens.lastIndex] === quote;
+    separator.lastIndex = tokens.lastIndex + (quoted ? 1 : 0);
+    if (!separator.test(text2)) continue;
+    tokens.lastIndex = separator.lastIndex;
+    if (isCredentialKey(key2)) {
+      if (quoted) start--;
+    } else {
+      if (quoted) continue;
+      const dash = key2.lastIndexOf("-");
+      if (dash < 0) continue;
+      const compound = /-(access-token|refresh-token)$/i.exec(key2);
+      if (compound) start += compound.index + 1;
+      else if (isCredentialKey(key2.slice(dash + 1))) start += dash + 1;
+      else continue;
+    }
+    value.lastIndex = tokens.lastIndex;
+    if (!value.test(text2)) continue;
+    parts.push(text2.slice(copied, start), "[REDACTED]");
+    tokens.lastIndex = copied = value.lastIndex;
+  }
+  return parts.length ? parts.join("") + text2.slice(copied) : text2;
 }
 function redactCredentials(text2) {
-  return text2.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@").replace(SECRET_ASSIGNMENT, "[REDACTED]").replace(/\b(?:Bearer|Basic)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{16,}/gi, "[REDACTED]");
+  const urls = text2.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED]@");
+  return redactAssignments(urls).replace(/\b(?:Bearer|Basic)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{16,}/gi, "[REDACTED]");
 }
 
 // src/core/paths.ts
@@ -9723,6 +9782,7 @@ __export(capsule_exports, {
   privateDirectory: () => privateDirectory,
   readCapsuleOwner: () => readCapsuleOwner,
   readMetadata: () => readMetadata,
+  restoreUnforkedCapsule: () => restoreUnforkedCapsule,
   verifyBaseModelsForCapsule: () => verifyBaseModelsForCapsule,
   writeMetadata: () => writeMetadata
 });
@@ -9865,8 +9925,10 @@ async function createCapsule(options) {
   const home = await canonicalPath(options.home);
   const capsules = getLarvaHomePaths(home).capsules;
   const root = join7(capsules, `child-${process.pid}-${randomBytes(16).toString("hex")}`);
+  const identity2 = await captureProcessIdentity(process.pid);
+  if (!identity2) throw new LarvaError("LARVA_CHILD_START_FAILED", "Could not verify the live Pi child owner process identity.");
   await privateDirectory(capsules);
-  const [extension_sources, settings, models, identity2] = await Promise.all([
+  const [extension_sources, settings, models] = await Promise.all([
     resolveExtensionSources(options.extension_sources, {
       larvaHome: home,
       userHome: options.user_home ?? homedir2(),
@@ -9879,8 +9941,7 @@ async function createCapsule(options) {
       }
     }),
     snapshotPiConfig(options.pi_agent_dir, "settings.json"),
-    snapshotPiConfig(options.pi_agent_dir, "models.json"),
-    captureProcessIdentity()
+    snapshotPiConfig(options.pi_agent_dir, "models.json")
   ]);
   const agent_dir = join7(root, "agent");
   const settings_path = join7(agent_dir, "settings.json");
@@ -9896,7 +9957,7 @@ async function createCapsule(options) {
     await projectPiResources(options.pi_agent_dir, stagedAgent);
     await writeMetadata(join7(staged, "owner.json"), {
       owner_pid: process.pid,
-      owner_start_token: identity2?.start_token,
+      owner_start_token: identity2.start_token,
       state: "reserving",
       child_pid: null
     });
@@ -9931,6 +9992,19 @@ async function readCapsuleOwner(root) {
     throw new Error("Invalid capsule owner metadata.");
   }
   return { owner_pid, owner_start_token, state, child_pid, child_start_token };
+}
+async function restoreUnforkedCapsule(root) {
+  const owner = await readCapsuleOwner(root);
+  if (owner.state === "reserving") return;
+  if (owner.state !== "spawning" || owner.owner_pid !== process.pid || await probeProcessIdentity(owner.owner_pid, owner.owner_start_token) !== "alive_same") {
+    throw new Error("Cannot withdraw capsule spawn intent without live ownership.");
+  }
+  await writeMetadata(join7(root, "owner.json"), {
+    owner_pid: owner.owner_pid,
+    owner_start_token: owner.owner_start_token,
+    state: "reserving",
+    child_pid: null
+  });
 }
 async function* readDescendants(home, dir, names) {
   for (const name of names) {
@@ -10002,7 +10076,7 @@ function readCapsuleChildren(owner, expected) {
   return children.filter(({ pid, start_token }, index) => start_token === void 0 ? !children.some((other, i) => other.pid === pid && (other.start_token !== void 0 || i < index)) : !children.slice(0, index).some((other) => other.pid === pid && other.start_token === start_token));
 }
 var probe = ({ pid, start_token }) => probeProcessIdentity(pid, start_token);
-async function inspectDescendantPids(home, root) {
+async function inspectDescendantPids(home, root, rootChild) {
   const seen = /* @__PURE__ */ new Set();
   const identities = /* @__PURE__ */ new Map();
   const records = descendantCensus();
@@ -10055,7 +10129,7 @@ async function inspectDescendantPids(home, root) {
     const owner = capsuleParentPid(canonicalHome, root);
     if (owner === void 0) throw new Error("Invalid capsule path.");
     await requireStateDirectory(dirname3(root));
-    await visit2(canonicalHome, root, owner, 0);
+    await visit2(canonicalHome, root, owner, 0, typeof rootChild === "number" ? { pid: rootChild } : rootChild);
   } catch {
     complete = false;
   }
@@ -10064,7 +10138,7 @@ async function inspectDescendantPids(home, root) {
 async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
   const seen = /* @__PURE__ */ new Set();
   const records = descendantCensus();
-  async function inspect(canonicalHome, root2, ppid, expected, depth) {
+  async function inspect2(canonicalHome, root2, ppid, expected, depth) {
     if (depth > MAX_TREE_DEPTH || seen.has(root2) || !(await lstat2(root2)).isDirectory()) {
       throw new Error("Invalid capsule tree.");
     }
@@ -10102,7 +10176,7 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
         if (!child || await probe(child) !== "exited" || await probeProcessIdentity(linked.owner) !== "exited") return proof;
         continue;
       }
-      if (!(await inspect(canonicalHome, linked.root, linked.owner, child, depth + 1)).all_exited) return proof;
+      if (!(await inspect2(canonicalHome, linked.root, linked.owner, child, depth + 1)).all_exited) return proof;
     }
     proof.all_exited = true;
     return proof;
@@ -10112,7 +10186,7 @@ async function inspectCapsule(home, root, leaseChild, ownerMode = "exited") {
     const ppid = capsuleParentPid(canonicalHome, root);
     if (ppid !== void 0) {
       await requireStateDirectory(dirname3(root));
-      return await inspect(canonicalHome, root, ppid, leaseChild, 0);
+      return await inspect2(canonicalHome, root, ppid, leaseChild, 0);
     }
   } catch {
   }
@@ -10510,9 +10584,9 @@ function createSessionLeaseStore(home, io = capsule_exports) {
     if (record2.capsule_root === null) return "stale";
     const child = record2.child_pid === null ? null : { pid: record2.child_pid, start_token: record2.child_start_token };
     const proof = await io.inspectCapsule(canonicalHome, record2.capsule_root, child);
-    return proof?.all_exited && proof.has_child ? "stale" : "uncertain";
+    return proof?.all_exited ? "stale" : "uncertain";
   }
-  async function inspect(taskId2) {
+  async function inspect2(taskId2) {
     const { path, canonicalHome } = await lockPath(taskId2);
     if (Buffer.byteLength(basename8(taskId2)) > MAX_SESSION_NAME_BYTES) return { disposition: "invalid" };
     const observed = await read(path, canonicalHome);
@@ -10527,7 +10601,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
     return { disposition: await assessExited(record2, canonicalHome), record: record2 };
   }
   async function diskLockState(taskId2) {
-    const lease = await inspect(taskId2);
+    const lease = await inspect2(taskId2);
     if (lease.disposition === "missing" || lease.disposition === "stale") return "unlocked";
     if (lease.disposition !== "active") return "unreconciled";
     return lease.record.owner_pid === process.pid ? "active_local" : "active_external";
@@ -10612,6 +10686,9 @@ function createSessionLeaseStore(home, io = capsule_exports) {
       markSpawning: (capsule_root) => mutate(async (current) => {
         if (current.state !== "reserving" || io.capsuleParentPid(canonicalHome, capsule_root) !== process.pid) throw busy();
         const owner = await ownedCapsule(capsule_root, "reserving");
+        if (!owner_start_token || current.owner_start_token !== owner_start_token || owner.owner_start_token !== owner_start_token || await probeProcessIdentity(owner_pid, owner_start_token) !== "alive_same") {
+          throw new LarvaError("LARVA_CHILD_START_FAILED", "Could not verify the live Pi child owner process identity.");
+        }
         await io.writeMetadata(join9(capsule_root, "owner.json"), { ...owner, state: "spawning" });
         await publish({ ...current, state: "spawning", capsule_root });
       }),
@@ -10634,7 +10711,7 @@ function createSessionLeaseStore(home, io = capsule_exports) {
   return {
     home,
     acquire,
-    inspect,
+    inspect: inspect2,
     diskLockState,
     async reclaim(taskId2, observedId) {
       const target = await lockPath(taskId2);
@@ -11069,7 +11146,7 @@ var PersonaStore = class {
 import { spawn } from "node:child_process";
 import { dirname as dirname8 } from "node:path";
 import { pathToFileURL } from "node:url";
-import { stripVTControlCharacters } from "node:util";
+import { inspect, stripVTControlCharacters } from "node:util";
 var MAX_RECORD = 1048576;
 var GRACE_MS = 1500;
 var protocol = (message2) => new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", message2);
@@ -11140,46 +11217,62 @@ function fitsPrompt(message2) {
   return message2.length < MAX_RECORD && Buffer.byteLength(JSON.stringify({ type: "prompt", id: "0".repeat(24), message: message2 })) <= MAX_RECORD;
 }
 function launchChild(options, progress, telemetry, usage) {
-  const { piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId: taskId2, depth, ancestors, persona, route, thinking } = options;
-  const child = spawn(process.execPath, [
-    piScript,
-    "--mode",
-    "rpc",
-    "--no-extensions",
-    "-e",
-    extension,
-    ...extensionSources.flatMap((source) => ["-e", source]),
-    "--larva-persona",
-    persona,
-    "--larva-mode",
-    "manual",
-    "--provider",
-    route.provider,
-    "--model",
-    route.model_id,
-    "--thinking",
-    thinking,
-    "--session-dir",
-    dirname8(taskId2),
-    "--session",
-    taskId2
-  ], {
-    cwd,
-    stdio: "pipe",
-    env: {
-      ...env,
-      NODE_OPTIONS: [`--import=${pathToFileURL(preload).href}`, env.NODE_OPTIONS].filter(Boolean).join(" "),
-      LARVA_HOME: home,
-      LARVA_PI_LAUNCHED: "1",
-      LARVA_PI_INITIAL_PERSONA_ID: persona,
-      LARVA_PI_CAPSULE_ROOT: capsule,
-      [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir,
-      PI_CODING_AGENT_DIR: agentDir,
-      LARVA_PI_SUBAGENT_DEPTH: String(depth),
-      LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors)
-    }
-  });
-  return new ChildRpcClient(child, progress, telemetry, usage);
+  const { nodePath, piScript, extension, preload, extensionSources, env, home, basePiAgentDir, capsule, agentDir, cwd, taskId: taskId2, depth, ancestors, persona, route, thinking } = options;
+  let child;
+  try {
+    child = spawn(nodePath, [
+      piScript,
+      "--mode",
+      "rpc",
+      "--no-extensions",
+      "-e",
+      extension,
+      ...extensionSources.flatMap((source) => ["-e", source]),
+      "--larva-persona",
+      persona,
+      "--larva-mode",
+      "manual",
+      "--provider",
+      route.provider,
+      "--model",
+      route.model_id,
+      "--thinking",
+      thinking,
+      "--session-dir",
+      dirname8(taskId2),
+      "--session",
+      taskId2
+    ], {
+      cwd,
+      stdio: "pipe",
+      env: {
+        ...env,
+        NODE_OPTIONS: [`--import=${pathToFileURL(preload).href}`, env.NODE_OPTIONS].filter(Boolean).join(" "),
+        LARVA_HOME: home,
+        LARVA_PI_LAUNCHED: "1",
+        LARVA_PI_INITIAL_PERSONA_ID: persona,
+        LARVA_PI_CAPSULE_ROOT: capsule,
+        [BASE_PI_AGENT_DIR_ENV]: basePiAgentDir,
+        PI_CODING_AGENT_DIR: agentDir,
+        LARVA_PI_SUBAGENT_DEPTH: String(depth),
+        LARVA_PI_ANCESTOR_TASK_IDS: JSON.stringify(ancestors)
+      }
+    });
+  } catch (error) {
+    throw spawnFailure(error, env);
+  }
+  return new ChildRpcClient(child, progress, telemetry, usage, env);
+}
+function spawnFailure(error, env = {}) {
+  const code = isRecord(error) && typeof error.code === "string" ? error.code : "";
+  let message2 = error instanceof Error ? error.message : "";
+  if (code === "ERR_INVALID_ARG_VALUE") message2 = message2.replace(/\. Received [\s\S]*$/, ".");
+  if (message2) {
+    const secrets = Object.entries(env).flatMap(([key2, value]) => value && isCredentialKey(key2) ? [value, inspect(value, { maxStringLength: Infinity }).slice(1, -1), JSON.stringify(value).slice(1, -1)] : []);
+    for (const secret of secrets.sort((a, b) => b.length - a.length)) message2 = message2.replaceAll(secret, "[REDACTED]");
+  }
+  const detail2 = sanitizeRpcError(`${code} ${message2}`);
+  return new LarvaError("LARVA_CHILD_START_FAILED", detail2 ? `Could not launch the Pi child: ${detail2}` : "Could not launch the Pi child.");
 }
 var ChildRpcClient = class {
   #child;
@@ -11209,13 +11302,14 @@ var ChildRpcClient = class {
   get settled() {
     return this.#terminal.promise;
   }
-  constructor(child, progress, telemetry, usage) {
+  constructor(child, progress, telemetry, usage, env) {
     this.#child = child;
+    child.on("error", (error) => this.#fail(spawnFailure(error, env)));
     this.settled.catch(() => {
     });
     let stderr = Buffer.alloc(0), discarding = false;
     let diagnostic, readError;
-    child.stderr.on("data", (chunk) => {
+    child.stderr?.on("data", (chunk) => {
       if (this.#ready || diagnostic) return;
       for (let start = 0; start < chunk.length; ) {
         const lf = chunk.indexOf(10, start), end = lf < 0 ? chunk.length : lf;
@@ -11228,8 +11322,7 @@ var ChildRpcClient = class {
         start = lf + 1;
       }
     });
-    child.on("error", () => this.#fail(new LarvaError("LARVA_CHILD_START_FAILED", "Could not launch the Pi child.")));
-    child.stdin.on("error", () => {
+    child.stdin?.on("error", () => {
       if (this.#ready && !this.#stopError) this.#fail(protocol("Child RPC input closed."));
     });
     child.once("exit", () => this.#exit.resolve());
@@ -11237,14 +11330,23 @@ var ChildRpcClient = class {
       readError ??= isLarvaError(error) ? error : protocol("Malformed or oversized child RPC frame.");
       if (this.#ready && !this.#stopError) this.#fail(readError);
     };
-    this.#drain = this.#read(progress, telemetry, usage, fault).catch(fault).finally(() => {
+    if (this.pid === void 0 || !child.stdout) {
       this.#stdoutDrained = true;
-      this.#usageOpen = false;
-      if (this.#ready || this.#stopError) this.#fail(this.#stopError ?? readError ?? protocol("Child RPC stream closed."));
-    });
+      this.#drain = Promise.resolve();
+    } else {
+      this.#drain = this.#read(child.stdout, progress, telemetry, usage, fault).catch(fault).finally(() => {
+        this.#stdoutDrained = true;
+        this.#usageOpen = false;
+        if (this.#ready || this.#stopError) this.#fail(this.#stopError ?? readError ?? protocol("Child RPC stream closed."));
+      });
+    }
     child.once("close", (code) => {
       this.#exit.resolve();
       void this.#drain.then(() => {
+        if (this.pid === void 0) {
+          this.#fail(spawnFailure(void 0));
+          return;
+        }
         const startup = !this.#ready && code !== null && code !== 0 ? diagnostic ?? (!discarding ? startupError(stderr) : void 0) : void 0;
         this.#fail(startup ?? readError ?? protocol("Child exited before RPC completed."));
       });
@@ -11261,7 +11363,7 @@ var ChildRpcClient = class {
     this.#settlement = "closed";
     this.#terminal.resolve();
   }
-  async #read(progress, telemetry, usage, fault) {
+  async #read(stdout, progress, telemetry, usage, fault) {
     const buffer = Buffer.allocUnsafe(MAX_RECORD);
     const decoder4 = new TextDecoder("utf-8", { fatal: true });
     let used = 0, discarding = false, faulted = false;
@@ -11341,7 +11443,7 @@ var ChildRpcClient = class {
         if (e.type === "thinking_start" || e.type === "thinking_end" || ["text_delta", "thinking_delta", "toolcall_delta"].includes(String(e.type)) && typeof e.delta === "string" && e.delta.trim()) progress();
       }
     };
-    for await (const chunk of this.#child.stdout) {
+    for await (const chunk of stdout) {
       for (let start = 0; start < chunk.length; ) {
         const lf = chunk.indexOf(10, start), end = lf === -1 ? chunk.length : lf;
         if (!discarding && end - start > MAX_RECORD - used) {
@@ -11367,6 +11469,12 @@ var ChildRpcClient = class {
   }
   async #command(type, fields2 = {}, timeoutMs = 3e4, accepted) {
     if (this.#error || this.#stopError) throw this.#error ?? this.#stopError;
+    const { stdin } = this.#child;
+    if (this.pid === void 0) {
+      await this.settled;
+      throw spawnFailure(void 0);
+    }
+    if (!stdin || !this.#child.stdout) throw protocol("Child RPC pipes are unavailable.");
     if (accepted && this.#settlement === "closed") throw new LarvaError("LARVA_SESSION_NOT_ACTIVE", "Child session is not active.");
     if (timeoutMs <= 0) throw protocol(`Child ${type} timed out.`);
     const id = String(++this.#sequence);
@@ -11376,7 +11484,7 @@ var ChildRpcClient = class {
     this.#requests.set(id, { type, accepted, ...response, ...type === "get_last_assistant_text" && { chunks: [] } });
     const timer = setTimeout(() => response.reject(protocol(`Child ${type} timed out.`)), timeoutMs);
     try {
-      this.#child.stdin.write(`${line}
+      stdin.write(`${line}
 `);
       if (type === "prompt") this.#usageOpen = true;
       return await response.promise;
@@ -11431,8 +11539,9 @@ var ChildRpcClient = class {
   }
   async #stop(abort) {
     const child = this.#child;
-    if (abort && child.stdin.writable) child.stdin.write('{"type":"abort"}\n');
-    child.stdin.end();
+    if (this.pid === void 0) return true;
+    if (abort && child.stdin?.writable) child.stdin.write('{"type":"abort"}\n');
+    child.stdin?.end();
     const withinGrace = async (done) => {
       let timer;
       try {
@@ -11518,7 +11627,39 @@ async function inspectManagedLauncher(candidate) {
     return void 0;
   }
 }
-async function discoverPiInstallation(env = process.env) {
+function binDirectories(env, beforePath = [], afterPath = []) {
+  return new Set([
+    ...beforePath,
+    ...(env.PATH ?? "").split(delimiter),
+    ...afterPath,
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin"
+  ].filter(isAbsolute3));
+}
+async function executableFile(candidate) {
+  try {
+    if (!(await stat4(candidate)).isFile()) return;
+    await access2(candidate, constants7.X_OK);
+    return await realpath5(candidate);
+  } catch {
+  }
+}
+async function discoverNode(env, execPath) {
+  const current = await executableFile(execPath);
+  if (current) return current;
+  const data = env.XDG_DATA_HOME || env.HOME && join11(env.HOME, ".local", "share");
+  for (const directory2 of binDirectories(env, data ? [join11(data, "pi-node", "current", "bin")] : [])) {
+    const node = await executableFile(join11(directory2, "node"));
+    if (node) return node;
+  }
+  throw new LarvaError("LARVA_CHILD_START_FAILED", "No executable Node.js found; reinstall Node.js or add its bin directory to PATH.");
+}
+async function discoverPiInstallation(env = process.env, execPath = process.execPath) {
+  const pi = await discoverPiPackage(env);
+  return { ...pi, nodePath: await discoverNode(env, execPath) };
+}
+async function discoverPiPackage(env) {
   const override = env.LARVA_PI_CLI_SCRIPT;
   if (override !== void 0) {
     if (override.trim() && isAbsolute3(override) && !override.includes("\0")) {
@@ -11528,16 +11669,7 @@ async function discoverPiInstallation(env = process.env) {
     throw new LarvaError("LARVA_CHILD_START_FAILED", "LARVA_PI_CLI_SCRIPT must be an absolute path to a verified Pi package bin.pi script.");
   }
   const home = env.HOME || homedir3();
-  const directories = /* @__PURE__ */ new Set([
-    ...(env.PATH ?? "").split(delimiter),
-    join11(home, ".local", "bin"),
-    join11(home, ".pi", "agent", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin"
-  ]);
-  for (const directory2 of directories) {
-    if (!isAbsolute3(directory2)) continue;
+  for (const directory2 of binDirectories(env, [], [join11(home, ".local", "bin"), join11(home, ".pi", "agent", "bin")])) {
     const candidate = join11(directory2, "pi");
     try {
       await access2(candidate, constants7.X_OK);
@@ -11845,10 +11977,11 @@ function versionedMemorySlice(text2, epoch, query) {
   const page = readRunTextSlice(text2, query);
   return page.state === "ok" ? { ...page, source_version } : page;
 }
-async function terminateDescendants(home, root, rpc, stopping) {
+async function terminateDescendants(home, root, child, stopping) {
+  const rootPid = typeof child === "number" ? child : child.pid;
   const census = async () => {
-    const { identities, complete } = await inspectDescendantPids(home, root);
-    return { complete, live: identities.filter(({ pid }) => pid !== rpc.pid && pid !== process.pid && pid !== process.ppid) };
+    const { identities, complete } = await inspectDescendantPids(home, root, child);
+    return { complete, live: identities.filter(({ pid }) => pid !== rootPid && pid !== process.pid && pid !== process.ppid) };
   };
   const signal = async ({ pid, start_token }, sig) => {
     if (await probeProcessIdentity(pid, start_token) !== "alive_same") return;
@@ -11858,13 +11991,13 @@ async function terminateDescendants(home, root, rpc, stopping) {
     }
   };
   const deadline = performance.now() + GRACE_MS;
-  for (const child of (await census()).live) await signal(child, "SIGTERM");
+  for (const child2 of (await census()).live) await signal(child2, "SIGTERM");
   await stopping;
   let observed = await census();
   if (observed.live.length) {
     if (deadline > performance.now()) await delay2(deadline - performance.now());
     observed = await census();
-    for (const child of observed.live) await signal(child, "SIGKILL");
+    for (const child2 of observed.live) await signal(child2, "SIGKILL");
     const confirmation = performance.now() + GRACE_MS;
     while (observed.live.length && performance.now() < confirmation) {
       await delay2(25);
@@ -11998,7 +12131,9 @@ var Fleet = class {
   }
 };
 function livePartition(s) {
-  if (s.cleanup_unconfirmed) return "unconfirmed";
+  const lifecycle = classifyRun(s);
+  if (lifecycle === "unsettled") return "unconfirmed";
+  if (lifecycle === "settled") return;
   if (s.status === "running" && s.phase === "stall_suspected") return "stalled";
   if (s.status === "running" || s.status === "accepted") return "running";
   if (s.status === "awaiting_input" || s.status === "cancelling") return s.status;
@@ -12081,6 +12216,8 @@ var SubagentSupervisor = class {
   #baseCwd = process.cwd();
   #personas;
   #leases;
+  // Profile fencing needs the pre-switch state; other fleet consumers need only epoch guards.
+  #terminalFleetCaptures = /* @__PURE__ */ new WeakSet();
   constructor(options = {}) {
     this.#opts = options;
     this.#env = options.env ?? process.env;
@@ -12469,6 +12606,7 @@ var SubagentSupervisor = class {
   async #drive(run, spec, input, chain, config, home) {
     const s = run.s, id = s.task_id, fleet = this.#fleet;
     let lease, box, manifest;
+    let childRef;
     let accepted = false, failure;
     const check = () => {
       if (run.abort) throw run.abort;
@@ -12520,13 +12658,15 @@ var SubagentSupervisor = class {
       if (phaseChanged) this.#notify();
     };
     try {
+      check();
+      const installation = await discoverPiInstallation(this.#env);
+      check();
       lease = await this.#leases.acquire(id);
       if (input.task_id !== void 0) {
         const h = await readSessionHeader(this.home, id);
         if (await directory(h.cwd, "LARVA_CHILD_START_FAILED") !== s.cwd) throw new LarvaError("LARVA_SESSION_INVALID", "Session changed during admission.");
       }
       check();
-      const installation = await discoverPiInstallation(this.#env);
       let generation = fleet.generation;
       let routing = await this.#routing(home);
       let route = resolveModelRoute(spec.model, routing.map);
@@ -12547,33 +12687,35 @@ var SubagentSupervisor = class {
       }
       await lease.markSpawning(box.root);
       check();
-      const rpc = run.rpc = launchChild(
-        {
-          piScript: installation.path,
-          extension: this.#opts.extension ?? fileURLToPath2(new URL("./pi-extension.js", import.meta.url)),
-          preload: this.#opts.preload ?? fileURLToPath2(new URL("./child-rpc-preload.mjs", import.meta.url)),
-          extensionSources: box.extension_sources,
-          env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile },
-          home,
-          basePiAgentDir,
-          capsule: box.root,
-          agentDir: box.agent_dir,
-          cwd: s.cwd,
-          taskId: id,
-          depth: chain.depth + 1,
-          ancestors: chain.ancestors,
-          persona: spec.id,
-          route,
-          thinking: spec.thinking
-        },
-        progress,
-        telemetry,
-        (frame) => this.#attributeUsage(run, frame)
-      );
-      if (rpc.pid === void 0) throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
-      const child = await captureProcessIdentity(rpc.pid);
-      await lease.markRunning(child ?? rpc.pid);
-      if (manifest) await writeMetadata(manifest, { capsule_root: box.root, ...child ?? { pid: rpc.pid } });
+      const launch = {
+        nodePath: installation.nodePath,
+        piScript: installation.path,
+        extension: this.#opts.extension ?? fileURLToPath2(new URL("./pi-extension.js", import.meta.url)),
+        preload: this.#opts.preload ?? fileURLToPath2(new URL("./child-rpc-preload.mjs", import.meta.url)),
+        extensionSources: box.extension_sources,
+        env: { ...this.#env, LARVA_PI_TASK_ID: id, LARVA_PI_MODEL_MAP_PROFILE: routing.profile },
+        home,
+        basePiAgentDir,
+        capsule: box.root,
+        agentDir: box.agent_dir,
+        cwd: s.cwd,
+        taskId: id,
+        depth: chain.depth + 1,
+        ancestors: chain.ancestors,
+        persona: spec.id,
+        route,
+        thinking: spec.thinking
+      };
+      check();
+      const rpc = run.rpc = launchChild(launch, progress, telemetry, (frame) => this.#attributeUsage(run, frame));
+      if (rpc.pid === void 0) {
+        await rpc.settled;
+        throw new LarvaError("LARVA_CHILD_START_FAILED", "Child did not start.");
+      }
+      childRef = rpc.pid;
+      childRef = await captureProcessIdentity(childRef) ?? childRef;
+      await lease.markRunning(childRef);
+      if (manifest) await writeMetadata(manifest, { capsule_root: box.root, ...typeof childRef === "number" ? { pid: childRef } : childRef });
       check();
       if (input.task_id !== void 0) await rpc.resume(id);
       await rpc.configureSteering();
@@ -12621,11 +12763,16 @@ var SubagentSupervisor = class {
         try {
           if (!exitConfirmed) {
             const rpc = run.rpc;
-            if (box && rpc && stopping && (failure || run.abort)) await terminateDescendants(home, box.root, rpc, stopping);
+            if (box && childRef !== void 0 && stopping && (failure || run.abort)) {
+              await terminateDescendants(home, box.root, childRef, stopping);
+            }
             if (stopping && !await stopping && !rpc?.exited) throw new Error("Unconfirmed child exit.");
             if (rpc && !rpc.stdoutDrained) throw new Error("Unconfirmed child stdout drain.");
             run.usageIds = void 0;
-            if (box && !(await inspectCapsule(home, box.root, rpc?.pid, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
+            if (box) {
+              if (childRef === void 0) await restoreUnforkedCapsule(box.root);
+              if (!(await inspectCapsule(home, box.root, childRef, "live"))?.all_exited) throw new Error("Unconfirmed capsule exit.");
+            }
             exitConfirmed = true;
           }
           if (manifest) {
@@ -12882,7 +13029,7 @@ var SubagentSupervisor = class {
       }
       if (!s) return { task_id, outcome: "not_found" };
       if (!run || epoch !== void 0 && epoch !== s.run_epoch) return { task_id, outcome: "already_terminal" };
-      const terminal = isTerminal(s.status);
+      const terminal = classifyRun(s) !== "live";
       if (!terminal) this.#abort(run, input.reason.trim());
       return { task_id, outcome: !await (run.reconcile?.() ?? run.cleaned.promise) ? "cleanup_unconfirmed" : terminal ? "already_terminal" : "cancelled" };
     }));
@@ -12918,11 +13065,18 @@ var SubagentSupervisor = class {
   /** Capture the exact owned target for confirmation without consulting its transcript. */
   ownedRun(taskId2) {
     const s = this.#fleet.active.get(taskId2)?.s;
-    if (s) return { task_id: s.task_id, run_epoch: s.run_epoch, persona_id: s.persona_id, status: s.status };
+    if (s) {
+      const { task_id, run_epoch, persona_id, status, cleanup_unconfirmed } = s;
+      return { task_id, run_epoch, persona_id, status, ...cleanup_unconfirmed !== void 0 && { cleanup_unconfirmed } };
+    }
   }
   /** Capture the fleet BEFORE the parent's asynchronous route transaction, then commit only on parent success. */
   captureFleet() {
-    return [...this.#fleet.active.values()].map(({ s }) => ({ task_id: s.task_id, run_epoch: s.run_epoch }));
+    return [...this.#fleet.active.values()].map(({ s }) => {
+      const guard = { task_id: s.task_id, run_epoch: s.run_epoch };
+      if (classifyRun(s) !== "live") this.#terminalFleetCaptures.add(guard);
+      return guard;
+    });
   }
   /** Omit the map to use disk routing; explicitly pass undefined to pin its absence. */
   async commitProfile(profile, fleet = this.captureFleet(), ...committedMap) {
@@ -12931,7 +13085,7 @@ var SubagentSupervisor = class {
     this.#fleet.map = map ? structuredClone(map) : committedMap.length ? null : void 0;
     this.#fleet.profile = profile;
     ++this.#fleet.generation;
-    return Promise.all(fleet.map(async ({ task_id, run_epoch }) => {
+    return Promise.all(fleet.filter((guard) => !this.#terminalFleetCaptures.has(guard)).map(async ({ task_id, run_epoch }) => {
       const run = this.#fleet.active.get(task_id);
       let state;
       if (!run || run.s.run_epoch !== run_epoch || isTerminal(run.s.status)) state = "ended_during_switch";
@@ -13798,10 +13952,12 @@ async function inspectActivity(larvaHome, input, display) {
 var scopes = ["Active", "Recent", "Disk"];
 var tabs = ["Summary", "Prompt", "Output", "Timeline", "Metadata"];
 var tabKeys = ["1", "2", "3", "4", "5"];
-var actionReason = (label) => label === "Cancel" ? "Cancelled from the Subagent Console." : "Retry cleanup from the Subagent Console.";
+var actions = {
+  cancel: { label: "Cancel", heading: "\u26A0 CANCEL SUBAGENT?", reason: "Cancelled from the Subagent Console." },
+  retry_cleanup: { label: "Retry cleanup", heading: "\u26A0 RETRY CLEANUP?", reason: "Retry cleanup from the Subagent Console." }
+};
 var terminalMarker = { success: "\u2713", failed: "\u2717", cancelled: "\u26A0" };
 var key = (row) => JSON.stringify([row.task_id, "run_epoch" in row ? row.run_epoch : null]);
-var actionFor = (row) => row && "run_epoch" in row ? row.cleanup_unconfirmed ? "Retry cleanup" : !isTerminal(row.status) && row.status !== "cancelling" ? "Cancel" : void 0 : void 0;
 function time(value) {
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return terminalText(value);
@@ -13811,6 +13967,7 @@ function time(value) {
   return date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth() && date.getDate() === today.getDate() ? `${clock}:${pad(date.getSeconds())}` : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`;
 }
 function statusBadge(item) {
+  if (classifyRun(item) === "unsettled") return { badge: "\u26A0 cln ", color: "warning" };
   switch (item.status) {
     case "accepted":
       return { badge: "\u2026 acc ", color: "accent" };
@@ -13821,7 +13978,7 @@ function statusBadge(item) {
     case "cancelling":
       return { badge: "\u25A0 cxl ", color: "warning" };
     case "success":
-      return item.cleanup_unconfirmed ? { badge: "\u26A0 cln ", color: "warning" } : { badge: "\u2713 ok  ", color: "success" };
+      return { badge: "\u2713 ok  ", color: "success" };
     case "failed":
       return { badge: "\u2717 err ", color: "error" };
     case "cancelled":
@@ -13989,22 +14146,20 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
         repaint();
       };
       const ask = (target) => {
-        const label = actionFor(target);
-        if (!label || !target || !("run_epoch" in target)) return;
-        action = { kind: "confirm", row: target, label, offset: 0 };
+        if (!target || !("run_epoch" in target)) return;
+        const operation = runRowAction(target);
+        if (!operation) return;
+        action = { kind: "confirm", row: target, operation, offset: 0 };
         actionStatus = void 0;
         repaint();
       };
-      const cancel = async (target, label) => {
-        action = { kind: "pending", row: target, label };
+      const cancel = async (target, operation) => {
+        action = { kind: "pending", row: target, operation };
         repaint();
         try {
           const { task_id, run_epoch } = target;
-          const { results } = await supervisor.cancel({
-            task_ids: [task_id],
-            expected_run_epochs: [{ task_id, run_epoch }],
-            reason: actionReason(label)
-          });
+          const { label, reason } = actions[operation];
+          const { results } = await supervisor.cancel({ task_ids: [task_id], expected_run_epochs: [{ task_id, run_epoch }], reason });
           actionStatus = `${label}: ${results[0].outcome.replaceAll("_", " ")}`;
         } catch (error) {
           actionStatus = toErrorEnvelope(error).error.message;
@@ -14149,9 +14304,9 @@ async function openSubagentConsole(ctx, supervisor, taskId2) {
           const lines = [];
           hitRows.clear();
           if (action?.kind === "confirm") {
-            const heading = action.label === "Cancel" ? "\u26A0 CANCEL SUBAGENT?" : "\u26A0 RETRY CLEANUP?";
-            const details = terminalLines(`${action.label}: ${action.row.persona_id} \xB7 ${action.row.task_id}
-Reason: ${actionReason(action.label)}
+            const { heading, label, reason } = actions[action.operation];
+            const details = terminalLines(`${label}: ${action.row.persona_id} \xB7 ${action.row.task_id}
+Reason: ${reason}
 Enter/y confirm \xB7 Esc/n back`, inner);
             action.offset = Math.min(action.offset, Math.max(0, details.length - room));
             return frame.render(`${heading} \xB7 \u2191\u2193 details`, details.slice(action.offset, action.offset + room));
@@ -14173,7 +14328,7 @@ Enter/y confirm \xB7 Esc/n back`, inner);
           if (divider >= 0) lines.push("");
           const failures = snapshot?.startup_failures ?? [];
           const failureLines = () => failures.flatMap((f) => terminalLines(`Startup failed \xB7 ${f.persona_id} \xB7 ${time(f.updated_at)} \xB7 ${f.error.message}`, inner).map((line) => theme.fg("warning", line)));
-          const status = action ? `${action.label} in progress\u2026` : actionStatus ?? (detailLoading ? "Loading recorded activity\u2026" : void 0);
+          const status = action ? `${actions[action.operation].label} in progress\u2026` : actionStatus ?? (detailLoading ? "Loading recorded activity\u2026" : void 0);
           if (status && room > lines.length) lines.push(accent(terminalText(status)));
           const footer = room >= 5;
           viewport = Math.max(0, room - lines.length - Number(footer));
@@ -14187,8 +14342,9 @@ Enter/y confirm \xB7 Esc/n back`, inner);
             const labels = subagentIdentities(list);
             let compactLabels;
             for (const [i, item] of list.slice(first, first + viewport).entries()) {
-              const button = actionFor(item);
               const isRun = "run_epoch" in item;
+              const operation = isRun ? runRowAction(item) : void 0;
+              const button = operation && actions[operation].label;
               const clock = `${time(isRun ? item.started_at : item.updated_at)} `;
               const tail2 = isRun ? `${progressTag(item)} \xB7 ${terminalText(item.task_preview || item.phase)}` : ` ${terminalText(item.lock_state)} \xB7 ${terminalText(item.cwd)}`;
               const selectedRow = item === active;
@@ -14231,7 +14387,7 @@ Enter/y confirm \xB7 Esc/n back`, inner);
           pressed = void 0;
           if (action) {
             if (action.kind === "confirm") {
-              if (matchesKey2(data, "y") || matchesKey2(data, "enter")) void cancel(action.row, action.label);
+              if (matchesKey2(data, "y") || matchesKey2(data, "enter")) void cancel(action.row, action.operation);
               else if (["n", "escape", "ctrl+c"].some((k) => matchesKey2(data, k))) {
                 action = void 0;
                 repaint();
@@ -14354,7 +14510,7 @@ function registerPiCommands(pi, current, modelMap) {
     }
   };
   const completions = (names, query) => names.filter((name) => name.startsWith(query.trim().toLowerCase())).map((value) => ({ value, label: value }));
-  const inspect = (args, ctx) => args === "--status" || !args && ctx.mode !== "tui";
+  const inspect2 = (args, ctx) => args === "--status" || !args && ctx.mode !== "tui";
   const guard = (state, ctx) => {
     const revision = state.treeRevision;
     return () => {
@@ -14367,7 +14523,7 @@ function registerPiCommands(pi, current, modelMap) {
   const choosePersona = handle("larva-persona", async (id, ctx) => {
     const state = current(), { session, personas } = state;
     const active = session.activePersona?.id ?? null;
-    if (inspect(id, ctx)) return reportPiOutcome(ctx, "larva-persona", { persona_id: active });
+    if (inspect2(id, ctx)) return reportPiOutcome(ctx, "larva-persona", { persona_id: active });
     const check = guard(state, ctx);
     check();
     const selected = id || await selectPersona(ctx, await personas.list(), active);
@@ -14395,7 +14551,7 @@ function registerPiCommands(pi, current, modelMap) {
     getArgumentCompletions: (query) => completions(query.startsWith("-") ? ["--status"] : modes, query),
     handler: handle("larva-mode", async (args, ctx) => {
       const state = current(), { session } = state;
-      if (inspect(args, ctx)) return reportPiOutcome(ctx, "larva-mode", { mode: session.switchMode });
+      if (inspect2(args, ctx)) return reportPiOutcome(ctx, "larva-mode", { mode: session.switchMode });
       if (!args) {
         const check = guard(state, ctx);
         check();
@@ -14429,7 +14585,7 @@ function registerPiCommands(pi, current, modelMap) {
     },
     handler: handle("larva-model-map", async (profile, ctx) => {
       const report = (data) => reportPiOutcome(ctx, "larva-model-map", data);
-      if (inspect(profile, ctx)) return report(await modelMap());
+      if (inspect2(profile, ctx)) return report(await modelMap());
       if (!profile) {
         const state = current(), check = guard(state, ctx);
         check();
@@ -14468,7 +14624,7 @@ function registerPiCommands(pi, current, modelMap) {
     })
   });
   pi.registerCommand("larva-subagent", {
-    description: "Open the subagent workbench, inspect a task, or cancel a task",
+    description: "Open the subagent workbench, inspect a task, cancel a task, or retry cleanup",
     handler: handle("larva-subagent", async (args, ctx) => {
       const { supervisor } = current();
       const cancel = /^--cancel(?:\s|$)/.test(args);
@@ -14486,17 +14642,24 @@ function registerPiCommands(pi, current, modelMap) {
           });
           data = { results: [{ task_id: taskId2, outcome: status?.runs.length ? "already_terminal" : "not_found" }], isError: false };
         } else {
-          const pinned = { task_id: target.task_id, run_epoch: target.run_epoch };
-          const approved = ctx.mode !== "tui" || await ctx.ui.confirm(
-            "Cancel subagent?",
-            `${subagentIdentity(target)} (${terminalText(target.status)})
-${terminalText(taskId2)}`
-          );
-          data = approved ? await supervisor.cancel({
-            task_ids: [taskId2],
-            reason: "Cancelled by user command.",
-            expected_run_epochs: [pinned]
-          }) : { status: "dismissed", task_id: taskId2 };
+          const action = runRowAction(target);
+          if (!action) {
+            data = classifyRun(target) === "live" ? { status: target.status, task_id: taskId2 } : { results: [{ task_id: taskId2, outcome: "already_terminal" }], isError: false };
+          } else {
+            const pinned = { task_id: target.task_id, run_epoch: target.run_epoch };
+            const retry = action === "retry_cleanup";
+            const reason = retry ? "Retry cleanup reconciliation requested by user command." : "Cancelled by user command.";
+            const body = retry ? `${subagentIdentity(target)}
+${terminalText(taskId2)}
+${reason}` : `${subagentIdentity(target)} (${terminalText(target.status)})
+${terminalText(taskId2)}`;
+            const approved = ctx.mode !== "tui" || await ctx.ui.confirm(retry ? "Retry cleanup?" : "Cancel subagent?", body);
+            data = approved ? await supervisor.cancel({
+              task_ids: [taskId2],
+              reason,
+              expected_run_epochs: [pinned]
+            }) : { status: "dismissed", task_id: taskId2 };
+          }
         }
       } else if (ctx.mode === "tui") {
         await openSubagentConsole(ctx, supervisor, taskId2);

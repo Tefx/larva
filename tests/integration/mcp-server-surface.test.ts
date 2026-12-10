@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -311,6 +311,53 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
     const absent = await c.call(cancel, { ...cancelArgs, expected_run_epochs: [] });
     assert.equal(absent.isError, false);
     assert.equal(absent.structuredContent.results[0].outcome, "not_found");
+    c.child.stdin.end();
+    assert.deepEqual(await c.exit, { code: 0, signal: null, stderr: "" });
+  });
+}));
+
+for (const mode of ["validation", "async ENOENT"] as const) test(`packaged MCP redacts ${mode} in both tool replies and startup history`, () => fixture(async f => {
+  const secret = "opaque-mcp-launch-fixture";
+  const main = join(f.home, "run-with-env.mjs");
+  const bundle = pathToFileURL(await f.bundle()).href;
+  // Pass the NUL in a JS object; it cannot cross the server's OS environment.
+  const env = mode === "validation" ? { ANTHROPIC_API_KEY: `${secret}\0` } : { AWS_SECRET_ACCESS_KEY: secret };
+  if (mode === "async ENOENT") {
+    // Restrict discovery to this fixture rather than changing process.execPath.
+    // Node finds an executable file, but the OS cannot start its missing interpreter.
+    const bin = join(f.home, "bin"), executable = join(bin, secret);
+    await mkdir(bin);
+    await writeFile(executable, `#!${join(f.home, "missing-interpreter")}\n`, { mode: 0o700 });
+    await symlink(executable, join(bin, "node"));
+    f.env.PATH = bin;
+    f.env.NODE_OPTIONS = ["--permission", `--allow-fs-read=${f.home}`, `--allow-fs-write=${f.home}`,
+      "--allow-child-process", "--disable-warning=ExperimentalWarning", "--disable-warning=SecurityWarning"].map(option => JSON.stringify(option)).join(" ");
+  }
+  await writeFile(main, `import { runMcpServer } from ${JSON.stringify(bundle)};
+    process.exit(await runMcpServer({ ...process.env, ...${JSON.stringify(env)} }));`);
+  await withServer(f, main, async c => {
+    await c.request("initialize", init);
+    const spawnReply = await c.call("larva_subagent", { ...input, cwd: f.work });
+    assert.equal(spawnReply.isError, true);
+    const status = await c.call("larva_subagent_status", { scope: "active" });
+    assert.equal(status.isError, false);
+    assert.deepEqual(status.structuredContent.runs, []);
+    assert.equal(status.structuredContent.startup_failures.length, 1);
+    for (const [reply, error] of [
+      [spawnReply, spawnReply.structuredContent.error],
+      [status, status.structuredContent.startup_failures[0].error],
+    ]) {
+      assert.equal(error.code, "LARVA_CHILD_START_FAILED");
+      const diagnostic = mode === "validation" ? /ERR_INVALID_ARG_VALUE.*ANTHROPIC_API_KEY/ : /ENOENT spawn .*\/bin\/\[REDACTED\] ENOENT/;
+      assert.match(error.message, diagnostic);
+      const wire = JSON.stringify(reply);
+      assert.ok(!wire.includes(secret));
+      assert.doesNotMatch(wire, /Received|\\(?:x00|u0000)/);
+    }
+    // The fixture child writes a transcript and PID here if it starts; the
+    // supervisor publishes the lease here before calling Node's spawn.
+    assert.deepEqual(await readdir(join(f.home, "state", "sessions")), []);
+    assert.deepEqual(await readdir(join(f.home, "state", "capsules")), []);
     c.child.stdin.end();
     assert.deepEqual(await c.exit, { code: 0, signal: null, stderr: "" });
   });
@@ -864,7 +911,13 @@ for (const how of ["EOF", "SIGTERM"] as const) {
       const cancelled = await c.call("larva_subagent_cancel", { task_ids: [first.task_id], reason: "cancel", expected_run_epochs: [{ task_id: first.task_id, run_epoch: first.run_epoch }] });
       assert.equal(cancelled.isError, true);
       assert.deepEqual(cancelled.structuredContent.results, [{ task_id: first.task_id, outcome: "cleanup_unconfirmed" }]);
-      assert.equal((await c.call("larva_subagent_status", { task_id: second.task_id })).structuredContent.runs[0].status, "running");
+      const active = await c.call("larva_subagent_status", { scope: "active" });
+      assert.equal(active.isError, false);
+      const [tombstone, live] = [first, second].map(({ task_id }) =>
+        active.structuredContent.runs.find((row: { task_id: string }) => row.task_id === task_id));
+      assert.deepEqual([tombstone?.run_epoch, tombstone?.status, tombstone?.cleanup_unconfirmed],
+        [first.run_epoch, "cancelled", true]);
+      assert.deepEqual([live?.run_epoch, live?.status], [second.run_epoch, "running"]);
       if (how === "EOF") c.child.stdin.end(); else c.child.kill(how);
       assert.deepEqual(await c.exit, { code: 1, signal: null, stderr: "" });
       await access(evidence);
@@ -874,6 +927,28 @@ for (const how of ["EOF", "SIGTERM"] as const) {
     });
   }));
 }
+
+test("packaged MCP acknowledges a 72 KB follow-up and serves a concurrent ping", t => fixture(async f => {
+  await withServer(f, join(repo, "plugins/codex/dist/mcp-server.mjs"), async c => {
+    const { structuredContent: { task_id, run_epoch } } = await c.call("larva_subagent", { ...input, cwd: f.work });
+    const message = "env=OPENAI_API_KEY=placeholder attachment=".padEnd(72_000, "a");
+    const start = performance.now();
+    const send = c.call("larva_subagent_send", { task_id, expected_run_epoch: run_epoch, delivery: "follow_up", message });
+    const ping = c.request("ping");
+    const [sendMs, pingMs] = await Promise.all([
+      send.then(reply => {
+        assert.deepEqual(reply.structuredContent, { task_id, run_epoch, delivery: "follow_up", status: "queued" });
+        return performance.now() - start;
+      }),
+      ping.then(reply => { assert.deepEqual(reply.result, {}); return performance.now() - start; }),
+    ]);
+    t.diagnostic(`72 KB send ${sendMs.toFixed(2)} ms; concurrent ping ${pingMs.toFixed(2)} ms`);
+    // Either reply can arrive first; the send receipt is downstream of redaction.
+    assert.ok(Math.max(sendMs, pingMs) < 500);
+    const status = await c.call("larva_subagent_status", { task_id });
+    assert.match(status.structuredContent.runs[0].interactions.at(-1).message, /^env=\[REDACTED\] attachment=a/);
+  });
+}));
 
 test("MCP EOF detaches a send already queued on an owned child and reaps the child", () => fixture(async f => {
   await withServer(f, await f.bundle(), async c => {

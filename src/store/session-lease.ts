@@ -120,7 +120,7 @@ export function createSessionLeaseStore(home: string, io: LeaseIO = capsule) {
     if (record.capsule_root === null) return "stale";
     const child = record.child_pid === null ? null : { pid: record.child_pid, start_token: record.child_start_token };
     const proof = await io.inspectCapsule(canonicalHome, record.capsule_root, child);
-    return proof?.all_exited && proof.has_child ? "stale" : "uncertain";
+    return proof?.all_exited ? "stale" : "uncertain";
   }
 
   async function inspect(taskId: string): Promise<Inspection> {
@@ -241,6 +241,10 @@ export function createSessionLeaseStore(home: string, io: LeaseIO = capsule) {
       markSpawning: capsule_root => mutate(async current => {
         if (current.state !== "reserving" || io.capsuleParentPid(canonicalHome, capsule_root) !== process.pid) throw busy();
         const owner = await ownedCapsule(capsule_root, "reserving");
+        if (!owner_start_token || current.owner_start_token !== owner_start_token || owner.owner_start_token !== owner_start_token
+            || await probeProcessIdentity(owner_pid, owner_start_token) !== "alive_same") {
+          throw new LarvaError("LARVA_CHILD_START_FAILED", "Could not verify the live Pi child owner process identity.");
+        }
         // Write capsule intent first. An interruption between these writes may
         // retain an orphan, but can never erase ambiguous spawn evidence.
         await io.writeMetadata(join(capsule_root, "owner.json"), { ...owner, state: "spawning" });

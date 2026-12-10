@@ -173,6 +173,7 @@ function doctorSummary(report: DoctorReport): string {
     `Larva health check ${report.ok ? "passed" : "failed"}.`,
     `Home: ${report.larva_home || "unresolved"}; profile: ${report.profile}; personas checked: ${report.personas_checked}.`,
     `Pi: ${pi ? `${pi.path}${pi.version ? ` (${pi.version})` : ""}` : "unavailable"}.`,
+    ...(pi ? [`Node: ${pi.node_path}.`] : []),
     ...report.diagnostics.map(({ path, persona_id, code, message }) =>
       `${path ?? persona_id ?? "Doctor"}: ${code}: ${message}`),
   ].join("\n");

@@ -133,7 +133,7 @@ export async function runDoctor({ env = process.env, profile }: DoctorOptions = 
   });
   try {
     const pi = await discoverPiInstallation(env);
-    report.pi = { path: pi.path, ...(pi.version === undefined ? {} : { version: pi.version }) };
+    report.pi = { path: pi.path, node_path: pi.nodePath, ...(pi.version === undefined ? {} : { version: pi.version }) };
     if (baseModels && selected !== undefined && personas.length) {
       const findModel = await loadModelRegistry(pi, baseAgent);
       for (const persona of personas) {

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 import { build } from "esbuild";
 import { LarvaError } from "../../src/core/errors.ts";
+import { ChildRpcClient, launchChild, previewToolArgs, sanitizeRpcError } from "../../src/runtime/child-rpc-client.ts";
 import { discoverPiInstallation } from "../../src/runtime/pi-binary.ts";
 import { childSettlementBarrier, PARENT_UPLINK_STATUS_KEY } from "../../src/runtime/settlement-barrier.ts";
 
@@ -155,7 +157,7 @@ test("preload projects oversized event frames and chunks oversized get_last_assi
         toolName: 'bash',
         isError: false,
         durationMs: 12,
-        args: { token: 'secret-token', command: 'echo ok' },
+        args: { token: 'secret-token', AWS_SECRET_ACCESS_KEY: 'opaque-key', AWS_WEB_IDENTITY_TOKEN_FILE: '/fixture/token', command: 'echo ok' },
         result: { content: [{ type: 'text', text: huge }] },
       });
       send({ type: 'response', command: 'prompt', id: 'p1', success: true, data: { disposition: 'started' } });
@@ -165,7 +167,12 @@ test("preload projects oversized event frames and chunks oversized get_last_assi
     assert.equal(child.status, 0, child.stderr);
     const frames = child.stdout.trimEnd().split("\n").map(line => JSON.parse(line));
     const toolEnd = frames.find(f => f.type === "tool_execution_end");
-    assert.deepEqual(toolEnd.args, { token: "[REDACTED]", command: "echo ok" });
+    assert.deepEqual(toolEnd.args, { token: "[REDACTED]", AWS_SECRET_ACCESS_KEY: "[REDACTED]",
+      AWS_WEB_IDENTITY_TOKEN_FILE: "/fixture/token", command: "echo ok" });
+    assert.deepEqual(JSON.parse(previewToolArgs({ args: toolEnd.args, HF_TOKEN: "opaque-hf" })!),
+      { args: toolEnd.args, HF_TOKEN: "[REDACTED]" });
+    assert.equal(sanitizeRpcError('Request failed: AWS_SESSION_TOKEN="opaque session" AWS_REGION=local'),
+      "Request failed: [REDACTED] AWS_REGION=local");
     assert.equal(toolEnd.result.content[0].text.length, 1000);
     const chunks = frames.filter(f => f.type === "larva_assistant_text_chunk");
     assert.ok(chunks.length > 1);
@@ -342,7 +349,7 @@ test("Pi discovery verifies authoritative overrides, then chooses the first veri
     symlinkSync(fake, join(fakePath, "pi"));
     symlinkSync(verified, join(verifiedPath, "pi"));
     const PATH = ["relative", "", fakePath, verifiedPath, npmBin].join(delimiter);
-    assert.deepEqual(await discoverPiInstallation({ PATH }), { path: verified, version: piPackage.version });
+    assert.deepEqual(await discoverPiInstallation({ PATH }), { path: verified, nodePath: realpathSync(process.execPath), version: piPackage.version });
     assert.equal((await discoverPiInstallation({ PATH, LARVA_PI_CLI_SCRIPT: join(npmBin, "pi") })).path, realpathSync(join(npmBin, "pi")));
     for (const LARVA_PI_CLI_SCRIPT of ["", "   ", "./pi", fake, wrongBin, join(root, "missing")]) {
       await assert.rejects(discoverPiInstallation({ PATH, LARVA_PI_CLI_SCRIPT }), startFailure);
@@ -350,6 +357,115 @@ test("Pi discovery verifies authoritative overrides, then chooses the first veri
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Node discovery prefers the running executable, then managed Node, then PATH", async t => {
+  const root = temporaryRoot();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const LARVA_PI_CLI_SCRIPT = packageBin(join(root, "package"), piPackage);
+  const PATH = join(root, "bin"), data = join(root, "explicit-data");
+  const xdgBin = join(data, "pi-node", "current", "bin");
+  const homeBin = join(root, ".local", "share", "pi-node", "current", "bin");
+  for (const dir of [PATH, xdgBin, homeBin]) mkdirSync(dir, { recursive: true });
+  const node = (bin: string, name = "node") => {
+    const path = join(bin, name);
+    writeFileSync(path, "not executed", { mode: 0o700 });
+    return path;
+  };
+  const xdgNode = node(xdgBin, "node-real"), homeNode = node(homeBin), pathNode = node(PATH);
+  symlinkSync(xdgNode, join(xdgBin, "node"));
+  const env = { LARVA_PI_CLI_SCRIPT, PATH, HOME: root, XDG_DATA_HOME: data };
+  const execPath = join(root, "removed-node");
+  symlinkSync(join(root, "missing-target"), execPath);
+  assert.equal((await discoverPiInstallation(env)).nodePath, realpathSync(process.execPath));
+  assert.equal((await discoverPiInstallation(env, execPath)).nodePath, xdgNode);
+  assert.equal((await discoverPiInstallation({ ...env, XDG_DATA_HOME: "" }, execPath)).nodePath, homeNode);
+  rmSync(join(xdgBin, "node"));
+  mkdirSync(join(xdgBin, "node")); // An X_OK directory is not an executable file.
+  assert.equal((await discoverPiInstallation(env, execPath)).nodePath, pathNode);
+  chmodSync(homeNode, 0o600);
+  assert.equal((await discoverPiInstallation({ ...env, XDG_DATA_HOME: "" }, execPath)).nodePath, pathNode);
+});
+
+test("synchronous spawn validation drops the inspected credential before reporting the failure", () => {
+  const root = temporaryRoot();
+  try {
+    const secret = "opaque-launch-fixture";
+    const piScript = join(root, "pi.mjs");
+    writeFileSync(piScript, `import { writeFileSync } from 'node:fs'; writeFileSync('forked', 'unexpected child');`);
+    assert.throws(() => launchChild({
+      nodePath: process.execPath, piScript, extension: piScript, preload, extensionSources: [],
+      env: { ANTHROPIC_API_KEY: `${secret}\0`, AWS_REGION: "a", AWS_PROFILE: "ERR" }, home: root, basePiAgentDir: root, capsule: root, agentDir: root,
+      cwd: root, taskId: join(root, "session.jsonl"), depth: 1, ancestors: [], persona: "fixture",
+      route: { provider: "local", model_id: "one" }, thinking: "off",
+    }, () => {}, () => {}, () => {}), (error: unknown) => {
+      assert.ok(error instanceof LarvaError);
+      assert.equal(error.code, "LARVA_CHILD_START_FAILED");
+      assert.match(error.message, /ERR_INVALID_ARG_VALUE.*ANTHROPIC_API_KEY/);
+      assert.ok(!error.message.includes(secret));
+      assert.doesNotMatch(error.message, /Received|\0|\\(?:x00|u0000)/);
+      return true;
+    });
+    assert.deepEqual(readdirSync(root), ["pi.mjs"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("ENOENT without a PID preserves the spawn error and stops without a drain wait", async () => {
+  const root = temporaryRoot();
+  try {
+    const secrets = { ANTHROPIC_API_KEY: "api\x01fixture", AWS_SECRET_ACCESS_KEY: "aws. Received fixture",
+      ANTHROPIC_OAUTH_TOKEN: "oauth\x01fixture", HF_TOKEN: "hf\x01fixture",
+      COPILOT_GITHUB_TOKEN: "copilot\x01fixture", AWS_SESSION_TOKEN: "session\x01fixture" };
+    for (const [key, value] of Object.entries(secrets)) {
+      const spellings = [...new Set([value, inspect(value).slice(1, -1), JSON.stringify(value).slice(1, -1)])];
+      const env = { [key]: value, AWS_REGION: "a", AWS_PROFILE: "ENO" };
+      const child = spawn(join(root, `plain-${spellings.join("-")}-sk-test-do-not-disclose`), [], { stdio: "pipe", env });
+      const rpc = new ChildRpcClient(child, () => {}, () => {}, () => {}, env);
+      assert.equal(rpc.pid, undefined);
+      assert.equal(rpc.stdoutDrained, true);
+      const start = performance.now();
+      assert.equal(await rpc.stop(true), true);
+      assert.ok(performance.now() - start < 500);
+      await assert.rejects(rpc.settled, {
+        code: "LARVA_CHILD_START_FAILED",
+        message: `Could not launch the Pi child: ENOENT spawn ${root}/plain-${spellings.map(() => "[REDACTED]").join("-")}-[REDACTED] ENOENT`,
+      }, key);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("EMFILE with null stdio is handled without an uncaught spawn error", () => {
+  const module = import.meta.resolve("../../src/runtime/child-rpc-client.ts");
+  const root = temporaryRoot();
+  try {
+    const proc = spawnSync("/bin/sh", ["-c", 'ulimit -n 64 && exec "$@"', "sh", process.execPath, "--input-type=module", "--eval", `
+      import assert from 'node:assert/strict';
+      import { spawn } from 'node:child_process';
+      import { openSync, closeSync } from 'node:fs';
+      import { ChildRpcClient } from ${JSON.stringify(module)};
+      const fds = [];
+      try {
+        for (;;) fds.push(openSync('/dev/null', 'r'));
+      } catch (error) { assert.equal(error.code, 'EMFILE'); }
+      let rpc;
+      try {
+        const env = { AWS_REGION: 'a', AWS_PROFILE: 'EMF' };
+        const child = spawn(process.execPath, ['-e', ''], { stdio: 'pipe', env });
+        rpc = new ChildRpcClient(child, () => {}, () => {}, () => {}, env);
+        assert.equal(child.pid, undefined);
+        assert.ok(child.stdin == null && child.stdout == null && child.stderr == null);
+      } finally {
+        for (const fd of fds) closeSync(fd);
+      }
+      assert.equal(rpc.pid, undefined);
+      assert.equal(rpc.stdoutDrained, true);
+      const start = performance.now();
+      assert.equal(await rpc.stop(true), true);
+      assert.ok(performance.now() - start < 500);
+      await assert.rejects(rpc.settled, error => error.code === 'LARVA_CHILD_START_FAILED' && error.message.includes('EMFILE'));
+    `], { cwd: root, env: { HOME: root, PI_CODING_AGENT_DIR: root, LARVA_HOME: root }, encoding: "utf8", timeout: 5000 });
+    assert.equal(proc.status, 0, proc.stderr || proc.error?.message || "EMFILE probe failed");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("managed launcher discovery verifies the selected release and refuses traversal or bin symlink escape", async () => {

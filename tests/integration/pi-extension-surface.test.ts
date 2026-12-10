@@ -2274,7 +2274,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const observeCancel = (value?: string) => cancelBadges.push(value);
   nextHost.events.on(badgeEvent, observeCancel);
   await writeFile(evidence, JSON.stringify({ pid: process.pid }));
-  const cancelPaused = () => runTool(nextHost, "_cancel", { task_ids: [paused.task_id], reason: "Cancel paused run" });
+  const retryCleanup = () => nextHost.commands.get("larva-subagent").handler(`--cancel ${paused.task_id}`, nextHost.ctx);
   try {
     const args = { task_ids: [paused.task_id, missing], reason: "Cancel paused run\n界👩🏽‍💻 Context\nFinal line" };
     const cancelled = await runTool(nextHost, "_cancel", args);
@@ -2286,8 +2286,25 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     assert.doesNotMatch(view.collapsed, /Final line/);
     assert.match(view.expanded, /Final line[\s\S]*bob #\S+ · cleanup unconfirmed[\s\S]*#missing · not found/);
     assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 ❗");
+    const target = nextSupervisor.ownedRun(paused.task_id);
+    assert.equal(target?.status, "cancelled");
+    assert.equal(target?.cleanup_unconfirmed, true);
+    const prompts: [string, string][] = [];
+    let approved = false;
+    nextHost.ctx.ui.confirm = async (title, body) => { prompts.push([title, body]); return approved; };
+    await retryCleanup();
+    assert.equal(prompts[0]?.[0], "Retry cleanup?");
+    assert.match(prompts[0][1], /Retry cleanup reconciliation/);
+    await access(`${paused.task_id}.lock`);
+    approved = true;
+    await retryCleanup();
+    assert.deepEqual(prompts, [prompts[0], prompts[0]]);
+    assert.equal(nextHost.notifications.at(-1), "larva-subagent: cleanup unconfirmed");
+    await access(`${paused.task_id}.lock`);
   } finally { await rm(evidence, { force: true }); }
-  assert.equal((await cancelPaused()).details.results[0].outcome, "already_terminal");
+  const retried = await runTool(nextHost, "_cancel", { task_ids: [paused.task_id], reason: "Reconcile after removing the blocker" });
+  assert.equal(retried.details.results[0].outcome, "already_terminal");
+  await assert.rejects(access(`${paused.task_id}.lock`), { code: "ENOENT" });
   assert.equal(cancelBadges[0], "🤖 1 🛑");
   assert.equal(cancelBadges.at(-1), undefined);
   nextHost.events.off(badgeEvent, observeCancel);

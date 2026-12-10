@@ -13,6 +13,7 @@ import { setKittyProtocolActive, visibleWidth } from "@earendil-works/pi-tui";
 import { inspectSubagentActivity, mcpActivityResult } from "../../src/activity/inspector.ts";
 import type { ActivityQuery, RunSnapshot, SubagentStatusToolInput } from "../../src/core/types.ts";
 import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
+import { createMcpTools } from "../../src/surfaces/mcp-tools.ts";
 import { piToolRenderers } from "../../src/ui/pi-message-views.ts";
 import { confirmPersonaSwitch } from "../../src/ui/pi-selector-tui.ts";
 import { openSubagentConsole } from "../../src/ui/pi-subagent-console-tui.ts";
@@ -201,13 +202,15 @@ test("Pi console aligns status badges and shows local start times and short run 
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 1, 12) });
   const app = overlay(24);
   const tool = { tool_call_id: "read-1", name: "read", status: "running" } as const;
-  const cases: [Partial<RunSnapshot>, string, string][] = [
-    [{ status: "accepted", phase: "starting" }, "… acc ", " [starting]"],
-    [{ active_tool: tool }, "▶ run ", " [read]"],
-    [{ phase: "stall_suspected" }, "⚠ stl ", " [stall suspected]"],
-    [{ status: "awaiting_input", phase: "awaiting_input" }, "? ask ", " [awaiting input]"],
+  const cases: [Partial<RunSnapshot>, string, string, string?][] = [
+    [{ status: "accepted", phase: "starting" }, "… acc ", " [starting]", "Cancel"],
+    [{ active_tool: tool }, "▶ run ", " [read]", "Cancel"],
+    [{ phase: "stall_suspected" }, "⚠ stl ", " [stall suspected]", "Cancel"],
+    [{ status: "awaiting_input", phase: "awaiting_input" }, "? ask ", " [awaiting input]", "Cancel"],
     [{ status: "cancelling", phase: "cancelling" }, "■ cxl ", ""],
-    [{ status: "success", phase: "success", cleanup_unconfirmed: true }, "⚠ cln ", ""],
+    [{ status: "success", phase: "success", cleanup_unconfirmed: true }, "⚠ cln ", "", "Retry cleanup"],
+    [{ status: "failed", phase: "failed", cleanup_unconfirmed: true }, "⚠ cln ", "", "Retry cleanup"],
+    [{ status: "cancelled", phase: "cancelled", cleanup_unconfirmed: true }, "⚠ cln ", "", "Retry cleanup"],
     [{ status: "success", phase: "success", active_tool: tool }, "✓ ok  ", ""],
     [{ status: "failed", phase: "failed" }, "✗ err ", ""],
     [{ status: "cancelled", phase: "cancelled" }, "⚠ cnc ", ""],
@@ -216,21 +219,24 @@ test("Pi console aligns status badges and shows local start times and short run 
   const labels = ["03:04:05", "12-31 23:54", "01-01 03:04"];
   const runs = cases.map(([state], i) => run({ task_id: `/example/sessions/run-${i}.jsonl`,
     started_at: timestamps[i % timestamps.length].toISOString(), task_preview: `Inspect files ${i}`, ...state }));
-  const active = runs.slice(0, 5);
+  const active = runs.slice(0, 8);
   const closing = openSubagentConsole(app.ctx, {
     status: async ({ scope }: SubagentStatusToolInput) => ({ runs: scope === "active" ? active : runs, startup_failures: [] }),
     captureFleet: () => active.map(({ task_id, run_epoch }) => ({ task_id, run_epoch })),
     subscribe: () => () => {},
   } as unknown as SubagentSupervisor);
   try {
-    for (const [heading, count] of [[/○ Active \(5\)   ● Recent   ○ Disk/, runs.length], [/● Active \(5\)   ○ Recent   ○ Disk/, active.length]] as const) {
+    for (const [heading, count] of [[/○ Active \(8\)   ● Recent   ○ Disk/, runs.length], [/● Active \(8\)   ○ Recent   ○ Disk/, active.length]] as const) {
       await turn();
-      const screen = app.render(100).join("\n");
+      const lines = app.render(100), screen = lines.join("\n");
       assert.match(screen, heading);
       assert.doesNotMatch(screen, /\/example\/sessions\/|\.jsonl/);
-      for (const [i, [, badge, tag]] of cases.slice(0, count).entries()) {
+      for (const [i, [, badge, tag, action]] of cases.slice(0, count).entries()) {
         const body = `${badge}${labels[i % labels.length]} reviewer #run-${i}${tag} · Inspect files ${i}`;
-        assert.ok(screen.includes(body), `missing status, local timestamp or progress tag: ${body}`);
+        const line = lines.find(line => line.includes(body));
+        assert.ok(line, `missing status, local timestamp or progress tag: ${body}`);
+        if (action) assert.ok(line.includes(`[${action}] ${body}`), line);
+        else assert.doesNotMatch(line, /\[(?:Cancel|Retry cleanup)\]/);
         assert.equal(visibleWidth(badge), 6);
       }
       if (count === runs.length) app.key("[");
@@ -666,6 +672,39 @@ test("standalone workbench switches scopes, shows disk metadata and does not can
   assert.deepEqual(app.lastCall(panelTool).params?.arguments, { scope: "disk" });
 });
 
+test("Codex Active count and filtered list include all terminal cleanup tombstones", async t => {
+  const home = mkdtempSync(join(tmpdir(), "larva-panel-active-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const active = [run(), ...(["success", "failed", "cancelled"] as const).map(status => run({
+    task_id: `/example/sessions/${status}.jsonl`, status, phase: status, cleanup_unconfirmed: true,
+  }))];
+  const settled = run({ task_id: second, status: "success", phase: "success" });
+  const mcp = createMcpTools({
+    home,
+    captureFleet: () => active.map(({ task_id, run_epoch }) => ({ task_id, run_epoch })),
+    status: async ({ scope }: SubagentStatusToolInput) => ({
+      runs: scope === "active" ? active : [...active, settled], startup_failures: [],
+    }),
+  } as unknown as SubagentSupervisor, new PersonaStore(home), 8 * 1024 * 1024);
+  const app = mount(renderCodexPanelHtml());
+  t.after(() => app.teardown());
+  await app.init(["fullscreen"]);
+  const reply = async (scope: string) => {
+    const request = app.lastCall(panelTool);
+    assert.deepEqual(request.params?.arguments, { scope });
+    await app.reply(request, await mcp.call(panelTool, request.params?.arguments));
+  };
+  const cards = () => app.root.querySelectorAll("button").filter(node => node.attributes.has("aria-label"));
+  await reply("recent");
+  assert.equal(cards().length, 5);
+  assert.ok(app.button("Done · 1"));
+  app.click("Active · 4");
+  await reply("active");
+  assert.equal(app.button("Active · 4")?.attributes.get("aria-pressed"), "true");
+  assert.equal(app.button("Done · 0")?.textContent, "Done · 0");
+  assert.deepEqual(cards().map(node => node.dataset.focusKey), active.map(({ task_id, run_epoch }) => JSON.stringify([task_id, run_epoch])));
+});
+
 test("fullscreen renders one merged reply and preserves DOM, selection, and focus during polling", async () => {
   const app = mount(renderCodexPanelHtml());
   await app.init(["fullscreen"], false);
@@ -1089,7 +1128,7 @@ function mount(html, displayMode, width, recent = [running, stalled, paused, ...
           { task_id: '/example/recorded.jsonl', cwd: '/example', cwd_exists: true, lock_state: 'unlocked' },
         ] } });
         else if (args.run_epochs) reply(snapshot(state.expire ? [{ ...running, run_epoch: 'replacement' }] : [running, stalled]));
-        else reply(snapshot(args.scope === 'active' ? [running, stalled, paused] : recent));
+        else reply(snapshot(args.scope === 'active' ? [running, stalled, paused, ...done.filter(row => row.cleanup_unconfirmed)] : recent));
       } else if (name === 'larva_subagent_activity') {
         const { tool_call_id, segment_part, disambiguation_index, offset = 0 } = args;
         const data = disambiguation_index === undefined ? { status: 'ambiguous', candidates: [{ index: 1, line_number: 12 }] }
@@ -1176,8 +1215,11 @@ function mount(html, displayMode, width, recent = [running, stalled, paused, ...
     const { args } = panel.calls.filter(call => call.name === 'larva_subagent_activity').at(-1);
     assert(args.segment_part === part && args.disambiguation_index === 1 && args.source_version === 'fixed' && args.offset === 16, 'Recording cursor/identity');
   }
-  panel.click('Done · 3', '.toolbar');
-  assert(panel.find('.run-card').length === 3 && !panel.get('.run-card .status[data-status=running]'), 'Done filters merged rows');
+  panel.click('Done · 2', '.toolbar');
+  assert(panel.find('.run-card').length === 2 && !panel.get('.run-card .status[data-status=success]'), 'Done excludes unsettled rows');
+  panel.click('Active · 4', '.toolbar');
+  await until(() => panel.find('.run-card').length === 4 && panel.button('Active · 4', '.toolbar'), 'Active includes cleanup tombstone');
+  panel.get('.run-card:has([data-status=success])').click();
   panel.click('Result', '.tabs');
   assert(panel.get('.result').clientHeight > 0 && !panel.button('Copy task_id'), 'Isolated visible Result');
   panel.click('Read full output');
