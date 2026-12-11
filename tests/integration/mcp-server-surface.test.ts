@@ -331,6 +331,7 @@ for (const mode of ["validation", "async ENOENT"] as const) test(`packaged MCP r
     await symlink(executable, join(bin, "node"));
     f.env.PATH = bin;
     f.env.NODE_OPTIONS = ["--permission", `--allow-fs-read=${f.home}`, `--allow-fs-write=${f.home}`,
+      ...(process.platform === "linux" ? ["--allow-fs-read=/proc"] : []),
       "--allow-child-process", "--disable-warning=ExperimentalWarning", "--disable-warning=SecurityWarning"].map(option => JSON.stringify(option)).join(" ");
   }
   await writeFile(main, `import { runMcpServer } from ${JSON.stringify(bundle)};

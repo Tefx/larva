@@ -83,6 +83,7 @@ const timer = setInterval(() => {
 }, 50);
 </script>`);
   const browser = promisify(execFile)(process.env.LARVA_TEST_CHROME!, ["--headless", "--no-first-run", "--no-default-browser-check",
+    ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
     "--disable-gpu", "--disable-background-networking", "--disable-component-update", `--user-data-dir=${join(f.host, "browser-profile")}`,
     "--virtual-time-budget=7000", "--dump-dom", pathToFileURL(file).href], { timeout: 20_000, maxBuffer: 2 * 1024 * 1024 });
   const { stdout } = await browser.catch((error: { code?: number; stdout?: string; stderr?: string }) => {
@@ -237,6 +238,7 @@ try {
     const address = server.address();
     assert.ok(address && typeof address !== "string");
     browser = launchBrowser(process.env.LARVA_TEST_CHROME!, ["--headless", "--no-first-run", "--no-default-browser-check",
+      ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
       "--disable-gpu", "--disable-background-networking", "--disable-component-update", "--no-proxy-server", "--use-mock-keychain",
       `--user-data-dir=${join(f.host, "seam-profile")}`, `http://127.0.0.1:${address.port}/`],
     { detached: true, stdio: ["ignore", "ignore", "pipe"] });

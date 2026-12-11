@@ -1285,6 +1285,7 @@ function mount(html, displayMode, width, recent = [running, stalled, paused, ...
 })().catch(error => { report.textContent = error.message; });
 </script>`);
   const { stdout } = await promisify(execFile)(process.env.LARVA_TEST_CHROME!, ["--headless", "--no-first-run", "--no-default-browser-check",
+    ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
     "--disable-gpu", "--disable-background-networking", "--disable-component-update", "--use-mock-keychain", `--user-data-dir=${join(home, "profile")}`,
     "--virtual-time-budget=8000", "--dump-dom", pathToFileURL(file).href], { timeout: 20_000, maxBuffer: 2 * 1024 * 1024 }).catch(error => {
     if (error.code === 2 && error.stdout && error.stderr?.includes("Teardown watchdog expired")) return { stdout: String(error.stdout) };
