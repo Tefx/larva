@@ -1,4 +1,4 @@
-# Larva 0.9.0
+# Larva 0.9.1
 
 Larva stores reusable agent personas and runs isolated [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) processes. A persona describes the agent's instructions, model, thinking level, tool policy, and authority to launch subagents. Use Larva inside Pi to select a persona or delegate work, or connect an external MCP host such as Codex to launch and supervise Pi children.
 
@@ -7,8 +7,8 @@ Larva stores reusable agent personas and runs isolated [Pi](https://www.npmjs.co
 Install Pi and the Larva CLI with npm, then install the Larva package in Pi to enable its native extension:
 
 ```sh
-npm install -g @earendil-works/pi-coding-agent pi-larva@0.9.0
-pi install npm:pi-larva@0.9.0
+npm install -g @earendil-works/pi-coding-agent pi-larva@0.9.1
+pi install npm:pi-larva@0.9.1
 ```
 
 Larva uses one `LARVA_HOME` for persona definitions, configuration, and managed session state. It defaults to `$HOME/.larva`. Save this example as `reviewer.md`, replacing `provider/model-id` with a route configured in Pi:
@@ -39,6 +39,8 @@ For a named file, its stem is the persona ID. Equivalent Markdown (`.md`) and JS
 - **External MCP:** `larva mcp` serves seven model-facing tools over stdio. The Codex marketplace plugin in `plugins/codex/` bundles its own server and a four-tab fullscreen console. Pi is still required to run children.
 
 In Pi and MCP, use `larva_subagent_send` to steer an active child or reply to a child paused in `awaiting_input`. A known but inactive session returns `LARVA_SESSION_NOT_ACTIVE`. Both consoles let you inspect pending input and cancel the paused run; neither provides a reply input.
+
+In native Pi, child questions and terminal results can wake the parent model. Progress reports and soft stall warnings appear as transcript cards without entering model context or interrupting a turn. By default the soft watchdog fires after half the hard silence deadline (30 minutes of 60); bounded child tools can defer only the inherited soft warning, not cancellation.
 
 Start with the [user guide](docs/guides/USER_GUIDE.md) or the [operator guide](docs/guides/USAGE.md). See the [documentation index](docs/README.md) for all guides and reference documents. The [0.9 architecture specification](design/larva-0.9-architecture.md) is the binding contract.
 

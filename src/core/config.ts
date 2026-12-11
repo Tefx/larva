@@ -56,8 +56,8 @@ export function parseLarvaConfig(value: unknown): LarvaConfig {
   }
   const rootSpawn = field(subagent, "root_session_spawn", "persona");
   if (rootSpawn !== "persona" && rootSpawn !== "allow") return invalid("subagent.root_session_spawn");
-  const stall = field(subagent, "stall_alert_ms", 600_000);
-  if (!isStallAlert(stall)) return invalid("subagent.stall_alert_ms");
+  const stall = subagent.stall_alert_ms;
+  if (Object.hasOwn(subagent, "stall_alert_ms") && !isStallAlert(stall)) return invalid("subagent.stall_alert_ms");
 
   const gc = object(field(config, "gc", {}), "gc", ["max_age_days", "max_bytes"]);
   return {
@@ -67,7 +67,7 @@ export function parseLarvaConfig(value: unknown): LarvaConfig {
     subagent: {
       extension_sources: [...uniqueSources],
       root_session_spawn: rootSpawn,
-      stall_alert_ms: stall,
+      ...(typeof stall === "number" && { stall_alert_ms: stall }),
       ...(Object.hasOwn(subagent, "max_depth")
         ? { max_depth: integer(subagent.max_depth, "subagent.max_depth", 1, 100) } : {}),
       ...(Object.hasOwn(subagent, "max_active_runs")
@@ -107,8 +107,9 @@ export function resolveWatchdogTimeouts(
   if (stall !== undefined && (!isStallAlert(stall) || stall >= timeout)) {
     throw new LarvaError("LARVA_BAD_INPUT", "stall_alert_ms must be disabled or within range and below no_progress_timeout_ms.");
   }
+  const halfTimeout = Math.floor(timeout / 2);
   return {
     no_progress_timeout_ms: timeout,
-    stall_alert_ms: stall ?? Math.min(config.stall_alert_ms, Math.floor(timeout / 2)),
+    stall_alert_ms: stall ?? Math.min(config.stall_alert_ms ?? halfTimeout, halfTimeout),
   };
 }

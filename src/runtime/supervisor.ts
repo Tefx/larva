@@ -14,7 +14,7 @@ import { isRecord, isValidPersonaId } from "../core/predicates.ts";
 import { redactCredentials } from "../core/redact.ts";
 import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../core/spawn-policy.ts";
 import type { LarvaConfig, LarvaRuntimeStateV1, RuntimeSubagentSummary, McpSubagentSendToolInput, McpSubagentSendToolOutput, McpSubagentToolOutput,
-  SubagentInteraction, SubagentSendReceipt, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, PersonaSpec, RunSnapshot, StartupFailureRecord,
+  SubagentInteraction, SubagentSendReceipt, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, ParentUplinkMode, PersonaSpec, RunSnapshot, StartupFailureRecord,
   SubagentAcceptedReceipt, SubagentCancelOutput, SubagentCancelToolInput, SubagentStatusOutput, SubagentStatusToolInput,
   SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceResult, ToolSnapshot } from "../core/types.ts";
 import { readArtifactSlice, readRunTextSlice, writeOutputSnapshot } from "../store/artifacts.ts";
@@ -28,7 +28,7 @@ import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { boundedUsageIdentity, canonicalUsage, fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, sanitizeUsageNote, selectAssistantModel, type ChildRpcClient } from "./child-rpc-client.ts";
 import { classifyRun, completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
-import { childSettlementBarrier, type FrameBridge } from "./settlement-barrier.ts";
+import { childSettlementBarrier, type CallbackKind, type FrameBridge } from "./settlement-barrier.ts";
 
 type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   | { surface: "pi"; cwd: string; activePersona: Pick<PersonaSpec, "can_spawn"> | null; sessionKey: string }
@@ -42,10 +42,16 @@ export type NativeBinding = {
   /** Launched Pi supplies its preload bridge and actual current session/persona. */
   childSession?: { bridge: FrameBridge; branch(): readonly unknown[]; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
-  steer(message: { customType: "larva-subagent-alert" | "larva-subagent-result" | "larva-subagent-uplink"; details: Record<string, unknown> }): void | Promise<void>;
+  /** Route result/ask to the model and report/alert to observational entry delivery. */
+  steer(message: { customType: CallbackKind; details: Record<string, unknown> }): void | Promise<void>;
+};
+type QueuedCallback = { key: string; message:
+  | { customType: "larva-subagent-uplink"; details: Record<string, unknown> & { mode: ParentUplinkMode } }
+  | { customType: Exclude<CallbackKind, "larva-subagent-uplink">; details: Record<string, unknown> }
 };
 type Options = {
   home?: string; env?: NodeJS.ProcessEnv; piAgentDir?: string; extension?: string; preload?: string;
+  nowMs?: () => number;
   writeOutput?: typeof writeOutputSnapshot;
   personas?: PersonaStore;
 };
@@ -55,6 +61,7 @@ type Run = {
   rpc?: ChildRpcClient; abort?: LarvaError; prompted: boolean;
   usageIds?: Set<string>;
   activeTools: Map<string, NonNullable<RunSnapshot["active_tool"]>>;
+  toolDeadlines?: Map<string, number>;
   accepted: PromiseWithResolvers<SubagentAcceptedReceipt>; cleaned: PromiseWithResolvers<boolean>;
   stall?: NodeJS.Timeout; watchdog?: NodeJS.Timeout;
   reconcile?: () => Promise<boolean>;
@@ -113,6 +120,7 @@ async function lineage(env: NodeJS.ProcessEnv, root: string, self?: string) {
 function clearTimers(run: Run) { clearTimeout(run.stall); clearTimeout(run.watchdog); }
 function clearLive(run: Run) {
   run.activeTools.clear();
+  run.toolDeadlines = undefined;
   run.s.active_tool = null;
   run.s.live_thinking = false;
 }
@@ -207,7 +215,9 @@ async function terminateDescendants(home: string, root: string, child: number | 
   if (!observed.complete || observed.live.length) throw new Error("Unconfirmed descendant exit.");
 }
 
-function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
+const TOOL_STALL_GRACE_MS = 15_000;
+
+function applyTelemetry(run: Run, frame: Record<string, unknown>, nowMs: () => number): boolean {
   const { s, activeTools } = run;
   switch (frame.type) {
     case "turn_end":
@@ -246,7 +256,17 @@ function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
       const snapshots = [...(s.tool_snapshots ?? [])];
       const index = snapshots.findIndex(t => t.tool_call_id === toolCallId);
       const starting = frame.type === "tool_execution_start";
-      if (starting) s.tool_call_count++;
+      if (starting) {
+        s.tool_call_count++;
+        if (!run.toolDeadlines?.has(toolCallId) && isRecord(frame.args)) {
+          const value = toolName === "bash" ? frame.args.timeout : toolName === "larva_subagent_wait" ? frame.args.timeout_ms : undefined;
+          if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+            const budgetMs = toolName === "bash" ? value * 1_000 : value;
+            const deadlineMs = nowMs() + budgetMs;
+            if (Number.isFinite(deadlineMs)) (run.toolDeadlines ??= new Map()).set(toolCallId, deadlineMs);
+          }
+        }
+      }
       if (index !== -1 || starting) {
         const row: ToolSnapshot = { ...(starting ? undefined : snapshots[index]), ...tool };
         if (frame.args !== undefined) row.args_preview = previewToolArgs(frame.args);
@@ -261,6 +281,7 @@ function applyTelemetry(run: Run, frame: Record<string, unknown>): boolean {
       // The display window can evict a tool that is still running.
       activeTools.delete(toolCallId);
       if (frame.type === "tool_execution_end") {
+        run.toolDeadlines?.delete(toolCallId);
         if (s.active_tool?.tool_call_id === toolCallId) s.active_tool = [...activeTools.values()].at(-1) ?? null;
       } else {
         activeTools.set(toolCallId, tool);
@@ -300,7 +321,7 @@ class Fleet {
   failures: StartupFailureRecord[] = [];
   observers = new Set<() => void>();
   settling = new Map<string, number>(); // Publications can outlive both process ownership and the outbox ring.
-  callbacks = new Map<string, { key: string; message: Parameters<NativeBinding["steer"]>[0] }>();
+  callbacks = new Map<string, QueuedCallback>();
   usageQueue: { sessionKey: string; record: ParentUsageAttribution }[] = [];
   activity = new WeakMap<RunSnapshot, number>();
   sequence = 0;
@@ -368,12 +389,28 @@ export class SubagentSupervisor {
     const fleet = source[reloadFleet](); // Use the source's method across module/private-field epochs.
     fleet.settling ??= new Map();
     fleet.usageQueue ??= []; // Live fleets from before usage attribution lack the queue.
+    const legacy = fleet.barrier;
+    if (!legacy.deliveredAsk) {
+      // Old run drivers still call delivery(kind) on the shared barrier. Keep
+      // their reservations, but admit asks only through the mode-aware binding.
+      fleet.barrier = {
+        ...legacy,
+        delivery(id, state, kind = "larva-subagent-result") {
+          if (kind === "larva-subagent-result") legacy.delivery(id, state, kind);
+        },
+        deliveredAsk(id) { legacy.delivery(id, "delivered", "larva-subagent-uplink"); },
+        bind(bridge, branch, ...args) {
+          legacy.bind(bridge, () => branch().filter(e => !isRecord(e) || e.type !== "custom"), ...args);
+        },
+      };
+    }
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
     this.#fleet = fleet;
   }
   readonly #opts: Options;
+  readonly #nowMs: () => number;
   readonly #env: NodeJS.ProcessEnv;
   readonly #baseCwd = process.cwd();
   readonly #personas: PersonaStore;
@@ -383,6 +420,7 @@ export class SubagentSupervisor {
 
   constructor(options: Options = {}) {
     this.#opts = options;
+    this.#nowMs = options.nowMs ?? (() => performance.now());
     this.#env = options.env ?? process.env;
     this.home = options.home ?? resolveLarvaHome(this.#env);
     this.#leases = createSessionLeaseStore(this.home);
@@ -407,12 +445,25 @@ export class SubagentSupervisor {
         this.#abort(run, "Parent session changed.");
       }
     }
+    const epoch = fleet.sessionEpoch;
+    const bound: NativeBinding = { ...binding,
+      appendUsage: binding.appendUsage?.bind(binding),
+      steer(message) {
+        const id = message.details.callback_id;
+        const ask = message.customType === "larva-subagent-uplink" && message.details.mode === "ask";
+        const delivered = binding.steer(message);
+        if (!ask || typeof id !== "string") return delivered;
+        return Promise.resolve(delivered).then(() => {
+          if (!fleet.closing && epoch === fleet.sessionEpoch) fleet.barrier.deliveredAsk(id);
+        });
+      },
+    };
     fleet.sessionKey = binding.sessionKey;
-    fleet.binding = binding; fleet.reloading = false;
+    fleet.binding = bound; fleet.reloading = false;
     const session = binding.childSession;
     if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
     for (const { sessionKey, record } of fleet.usageQueue.splice(0)) {
-      if (!fleet.closing && fleet.binding === binding && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record);
+      if (!fleet.closing && fleet.binding === bound && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record);
     }
     this.#deliver();
   }
@@ -440,7 +491,7 @@ export class SubagentSupervisor {
       fleet.callbacks.delete(id); // Commit to this binding before invoking external code.
       const epoch = fleet.sessionEpoch;
       const settle = (state: "delivered" | "failed" | "stale") => {
-        this.barrier.delivery(id, epoch === fleet.sessionEpoch ? state : "stale", message.customType);
+        if (message.customType === "larva-subagent-result") this.barrier.delivery(id, epoch === fleet.sessionEpoch ? state : "stale");
       };
       if (!fleet.binding || fleet.binding.sessionKey !== key) { settle("stale"); continue; }
       try { void Promise.resolve(fleet.binding.steer({ ...message, details: { ...message.details, callback_id: id } }))
@@ -614,7 +665,7 @@ export class SubagentSupervisor {
       message: Array.from(redacted.slice(0, 1200)).slice(0, 600).join(""), created_at, ...(uplink_id && { uplink_id }) }];
   }
 
-  #uplink(run: Run, mode: "ask" | "report", uplink_id: string, raw: string) {
+  #uplink(run: Run, mode: ParentUplinkMode, uplink_id: string, raw: string) {
     const { s } = run, message = redactCredentials(raw), created_at = now();
     this.#interaction(s, "child_to_parent", mode, message, created_at, uplink_id);
     if (mode === "ask") {
@@ -709,21 +760,20 @@ export class SubagentSupervisor {
     let accepted = false, failure: unknown;
     const check = () => { if (run.abort) throw run.abort; };
     const times = resolveWatchdogTimeouts(input, config.subagent);
-    const telemetry = (frame: Record<string, unknown>) => {
+    const allowLeaseDeferral = input.stall_alert_ms === undefined;
+    const telemetry: Parameters<typeof launchChild>[2] = (frame, uplink) => {
       if (frame.type === "agent_start") {
         if (run.inFlight) run.inFlight.pause = undefined;
         this.#resume(run);
       }
       if (s.status !== "running") return;
-      if (frame.type === "larva_child_paused" || frame.type === "larva_child_uplink") {
-        const { uplink_id, message } = frame;
-        if ((frame.type === "larva_child_uplink" && frame.mode !== "report") || typeof uplink_id !== "string" || !uplink_id || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message.isWellFormed()
-          || !message.length || [...message].length > 16_000) throw new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", "Invalid child uplink.");
-        if (frame.type === "larva_child_paused" && run.inFlight) run.inFlight.pause = () => this.#uplink(run, "ask", uplink_id, message);
-        else this.#uplink(run, frame.type === "larva_child_paused" ? "ask" : "report", uplink_id, message);
+      if (uplink) {
+        const { mode, uplink_id, message } = uplink;
+        if (mode === "ask" && run.inFlight) run.inFlight.pause = () => this.#uplink(run, mode, uplink_id, message);
+        else this.#uplink(run, mode, uplink_id, message);
         return;
       }
-      if (!applyTelemetry(run, frame)) return;
+      if (!applyTelemetry(run, frame, this.#nowMs)) return;
       this.#touch(s);
       fleet.telemetryTimer ??= setTimeout(() => this.#notify(), 50);
     };
@@ -734,7 +784,15 @@ export class SubagentSupervisor {
       if (run.parent !== undefined && run.parent === fleet.sessionKey) {
         try { this.barrier.relayProgress(); } catch { /* transport is an observer */ }
       }
-      if (times.stall_alert_ms) run.stall = setTimeout(() => {
+      let stallDelay = times.stall_alert_ms;
+      if (stallDelay > 0 && allowLeaseDeferral && run.toolDeadlines?.size) {
+        const nowMs = this.#nowMs();
+        for (const deadlineMs of run.toolDeadlines.values()) {
+          const candidate = Math.max(0, deadlineMs - nowMs) + TOOL_STALL_GRACE_MS;
+          if (candidate < times.no_progress_timeout_ms) stallDelay = Math.max(stallDelay, candidate);
+        }
+      }
+      if (stallDelay > 0) run.stall = setTimeout(() => {
         s.phase = "stall_suspected"; this.#touch(s);
         if (run.parent !== undefined && fleet.binding?.sessionKey === run.parent && !fleet.reloading) {
           const { task_id, run_epoch, persona_id, phase, status, updated_at } = s;
@@ -743,7 +801,7 @@ export class SubagentSupervisor {
           this.#deliver();
         }
         this.#notify();
-      }, times.stall_alert_ms);
+      }, stallDelay);
       run.watchdog = setTimeout(() => this.#abort(run, "Child exceeded its no-progress timeout."), times.no_progress_timeout_ms);
       if (phaseChanged) this.#notify();
     };
@@ -929,7 +987,8 @@ export class SubagentSupervisor {
     run.abort = cancelled(reason);
     void run.rpc?.stop(true);
     if (isTerminal(run.s.status)) return; // Execution settled; only interrupt output/ownership cleanup.
-    clearTimers(run); run.s.pending_input = null; run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
+    clearTimers(run); clearLive(run);
+    run.s.pending_input = null; run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
     this.#notify();
   }
   #lookup(id: string, epoch?: string) {

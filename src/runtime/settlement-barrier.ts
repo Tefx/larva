@@ -73,16 +73,14 @@ export function childSettlementBarrier() {
       if (kind === "larva-subagent-result") pending.set(callbackId, "reserved");
     },
     delivery(callbackId: string, state: CallbackDelivery, kind: CallbackKind = "larva-subagent-result") {
-      if (kind !== "larva-subagent-result") {
-        if (state === "delivered") { nonterminalWake = callbackId; wake(); }
-        return;
-      }
+      if (kind !== "larva-subagent-result") return;
       if (state === "delivered" && pending.get(callbackId) === "reserved") { pending.set(callbackId, "queued"); wake(); }
       if (state === "failed" || state === "suppressed" || state === "stale") {
         pending.delete(callbackId);
         release();
       }
     },
+    deliveredAsk(callbackId: string) { nonterminalWake = callbackId; wake(); },
     unbind() { continuation = undefined; },
     retire() { pending.clear(); clearTurnState(); },
     relayProgress() {
@@ -149,9 +147,8 @@ export function childSettlementBarrier() {
           const e = entries[i];
           if (!isRecord(e)) continue;
           if (e.type === "message" && isRecord(e.message) && e.message.role === "assistant") assistant = true;
-          const details = e.type === "custom_message" ? e.details : e.type === "custom" ? e.data : undefined;
-          if (assistant && e.customType === "larva-subagent-result" && isRecord(details)
-              && typeof details.callback_id === "string") pending.delete(details.callback_id);
+          if (assistant && e.type === "custom_message" && e.customType === "larva-subagent-result"
+              && isRecord(e.details) && typeof e.details.callback_id === "string") pending.delete(e.details.callback_id);
         }
         if (!pendingAsk && !pending.size) { parked = undefined; return [frame]; }
         const firstPause = !parked && pendingAsk;

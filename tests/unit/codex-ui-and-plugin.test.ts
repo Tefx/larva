@@ -1340,7 +1340,7 @@ test("Codex manifests target the 0.9 bundle, forward approved environments, and 
   assert.equal(CODEX_WIDGET_URI, "ui://larva-pi-subagent/widget-v4");
   const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
   const manifest = JSON.parse(read("plugins/codex/.codex-plugin/plugin.json"));
-  assert.equal(manifest.version, "0.9.0");
+  assert.equal(manifest.version, JSON.parse(read("package.json")).version);
   assert.equal(manifest.mcpServers, "./.mcp.json");
   assert.equal(manifest.skills, "./skills/");
   assert.equal(manifest.interface.logo, "./assets/larva.svg");

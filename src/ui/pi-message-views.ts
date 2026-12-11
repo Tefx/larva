@@ -1,4 +1,4 @@
-import type { ExtensionAPI, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { EntryRenderOptions, ExtensionAPI, MessageRenderOptions, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { isRecord } from "../core/predicates.ts";
 import { isTerminal, waitStatusMatches } from "../runtime/outbox.ts";
@@ -19,42 +19,49 @@ const duration = (ms: number) => ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_
 const message = (value: unknown) => str(fields(value).message);
 const valueLine = (label: string, value: unknown) => typeof value === "string" || typeof value === "number" ? `${label}: ${value}` : "";
 
-export function registerSubagentMessageRenderers(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
-  for (const type of ["larva-subagent-result", "larva-subagent-alert", "larva-subagent-uplink"]) {
-    pi.registerMessageRenderer(type, (messageEntry, options, theme) => {
-      const d = fields(messageEntry.details);
-      const alert = type === "larva-subagent-alert", uplink = type === "larva-subagent-uplink", report = uplink && d.mode === "report";
-      const status = uplink ? report ? "report" : "needs input" : alert ? "stall suspected" : str(d.status) || "result";
-      const diagnostics = [message(d.error), message(d.output_diagnostic)].filter(Boolean);
-      const artifact = valueLine("Artifact", fields(d.full_output_artifact).path);
-      const footers = [artifact, artifact && "Full output: /larva-subagent → Output", valueLine("Session", d.task_id)].filter(Boolean);
-      const title = join(`Larva subagent ${status}`, subagentIdentity(identity(d)));
-      const failed = !uplink && (status === "failed" || !!d.output_diagnostic);
-      const pending = !failed && !report && status !== "success";
-      const bg = failed ? "toolErrorBg" : pending ? "toolPendingBg" : "toolSuccessBg";
-      const fg = failed ? "error" : pending ? "warning" : report ? "accent" : "success";
-      const output = str(uplink ? d.message : d.result_text ?? d.result_preview);
-      const presentation = presentSubagentResult(output || (alert ? "No recognized progress. The run can still recover."
-        : uplink || diagnostics.length ? "" : "No final subagent output is available."));
-      return {
-        invalidate: () => presentation.invalidate(),
-        render(width) {
-          const padding = Math.min(options.outputPad ?? 0, Math.floor((width - 1) / 2));
-          const inner = width - padding * 2, pad = " ".repeat(padding);
-          const styled = (source: string, color: Color, bold = false) => terminalLines(source, inner)
-            .map(line => paintBoxLine(line, inner, theme, color, bold));
-          const body = presentation.render(inner);
-          const preview = body.slice(0, 8);
-          const hidden = body.length - preview.length;
-          const lines = ["", ...styled(title, fg, true), ...diagnostics.flatMap(note => styled(note, fg)),
-            ...(d.output_state === "artifactized" ? styled("Preview — full output saved to artifact", "warning") : []),
-            ...(options.expanded ? body : preview), ...(options.expanded
-              ? footers.flatMap(footer => styled(footer, "muted"))
-              : hidden || footers.length ? [expandNotice(hidden ? count(hidden, "more line") : "details", inner, theme, options)] : []), ""];
-          return lines.map(line => paintSurface(`${pad}${truncateToWidth(line, inner, "…", true)}${pad}`, text => theme.bg(bg, text)));
-        },
-      };
-    });
+export function registerSubagentMessageRenderers(pi: Pick<ExtensionAPI, "registerMessageRenderer" | "registerEntryRenderer" | "getSettings">): void {
+  const telemetry = ["larva-subagent-alert", "larva-subagent-uplink"] as const;
+  const card = (type: typeof telemetry[number] | "larva-subagent-result", data: unknown,
+    options: EntryRenderOptions & Partial<Pick<MessageRenderOptions, "outputPad">>, theme: Theme) => {
+    const d = fields(data);
+    const outputPad = options.outputPad ?? pi.getSettings?.()?.outputPad ?? 1;
+    const alert = type === "larva-subagent-alert", uplink = type === "larva-subagent-uplink", report = uplink && d.mode === "report";
+    const status = uplink ? report ? "report" : "needs input" : alert ? "stall suspected" : str(d.status) || "result";
+    const diagnostics = [message(d.error), message(d.output_diagnostic)].filter(Boolean);
+    const artifact = valueLine("Artifact", fields(d.full_output_artifact).path);
+    const footers = [artifact, artifact && "Full output: /larva-subagent → Output", valueLine("Session", d.task_id)].filter(Boolean);
+    const title = join(`Larva subagent ${status}`, subagentIdentity(identity(d)));
+    const failed = !uplink && (status === "failed" || !!d.output_diagnostic);
+    const pending = !failed && !report && status !== "success";
+    const bg = failed ? "toolErrorBg" : pending ? "toolPendingBg" : "toolSuccessBg";
+    const fg = failed ? "error" : pending ? "warning" : report ? "accent" : "success";
+    const output = str(uplink ? d.message : d.result_text ?? d.result_preview);
+    const presentation = presentSubagentResult(output || (alert ? "No recognized progress. The run can still recover."
+      : uplink || diagnostics.length ? "" : "No final subagent output is available."));
+    return {
+      invalidate: () => presentation.invalidate(),
+      render(width: number) {
+        const padding = Math.min(outputPad, Math.floor((width - 1) / 2));
+        const inner = width - padding * 2, pad = " ".repeat(padding);
+        const styled = (source: string, color: Color, bold = false) => terminalLines(source, inner)
+          .map(line => paintBoxLine(line, inner, theme, color, bold));
+        const body = presentation.render(inner);
+        const preview = body.slice(0, 8);
+        const hidden = body.length - preview.length;
+        const lines = ["", ...styled(title, fg, true), ...diagnostics.flatMap(note => styled(note, fg)),
+          ...(d.output_state === "artifactized" ? styled("Preview — full output saved to artifact", "warning") : []),
+          ...(options.expanded ? body : preview), ...(options.expanded
+            ? footers.flatMap(footer => styled(footer, "muted"))
+            : hidden || footers.length ? [expandNotice(hidden ? count(hidden, "more line") : "details", inner, theme, options)] : []), ""];
+        return lines.map(line => paintSurface(`${pad}${truncateToWidth(line, inner, "…", true)}${pad}`, text => theme.bg(bg, text)));
+      },
+    };
+  };
+  for (const type of ["larva-subagent-result", ...telemetry] as const) {
+    pi.registerMessageRenderer(type, (entry, options, theme) => card(type, entry.details, options, theme));
+  }
+  if (typeof pi.registerEntryRenderer === "function") for (const type of telemetry) {
+    pi.registerEntryRenderer(type, (entry, options, theme) => card(type, entry.data, options, theme));
   }
 }
 

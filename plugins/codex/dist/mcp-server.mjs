@@ -7632,8 +7632,8 @@ function parseLarvaConfig(value) {
   }
   const rootSpawn = field(subagent, "root_session_spawn", "persona");
   if (rootSpawn !== "persona" && rootSpawn !== "allow") return invalid("subagent.root_session_spawn");
-  const stall = field(subagent, "stall_alert_ms", 6e5);
-  if (!isStallAlert(stall)) return invalid("subagent.stall_alert_ms");
+  const stall = subagent.stall_alert_ms;
+  if (Object.hasOwn(subagent, "stall_alert_ms") && !isStallAlert(stall)) return invalid("subagent.stall_alert_ms");
   const gc = object(field(config, "gc", {}), "gc", ["max_age_days", "max_bytes"]);
   return {
     default_persona: persona,
@@ -7642,7 +7642,7 @@ function parseLarvaConfig(value) {
     subagent: {
       extension_sources: [...uniqueSources],
       root_session_spawn: rootSpawn,
-      stall_alert_ms: stall,
+      ...typeof stall === "number" && { stall_alert_ms: stall },
       ...Object.hasOwn(subagent, "max_depth") ? { max_depth: integer(subagent.max_depth, "subagent.max_depth", 1, 100) } : {},
       ...Object.hasOwn(subagent, "max_active_runs") ? { max_active_runs: integer(subagent.max_active_runs, "subagent.max_active_runs", 1, 100) } : {}
     },
@@ -7671,9 +7671,10 @@ function resolveWatchdogTimeouts(input, config) {
   if (stall !== void 0 && (!isStallAlert(stall) || stall >= timeout)) {
     throw new LarvaError("LARVA_BAD_INPUT", "stall_alert_ms must be disabled or within range and below no_progress_timeout_ms.");
   }
+  const halfTimeout = Math.floor(timeout / 2);
   return {
     no_progress_timeout_ms: timeout,
-    stall_alert_ms: stall ?? Math.min(config.stall_alert_ms, Math.floor(timeout / 2))
+    stall_alert_ms: stall ?? Math.min(config.stall_alert_ms ?? halfTimeout, halfTimeout)
   };
 }
 
@@ -9430,6 +9431,15 @@ var MAX_RECORD = 1048576;
 var GRACE_MS = 1500;
 var protocol = (message) => new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", message);
 var STDERR_LIMIT = 8192;
+function decodeUplink(frame) {
+  if (frame.type !== "larva_child_uplink" && frame.type !== "larva_child_paused") return;
+  const { uplink_id, message } = frame;
+  const mode = frame.type === "larva_child_paused" ? "ask" : "report";
+  if (mode === "report" && frame.mode !== mode || typeof uplink_id !== "string" || !uplink_id || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message.length || message.length > 32e3 || !message.isWellFormed() || [...message].length > 16e3) {
+    throw protocol("Invalid child uplink.");
+  }
+  return { mode, uplink_id, message };
+}
 function sanitizeRpcError(raw) {
   const clean = redactCredentials(raw.replace(/\s+/g, " ").trim());
   return clipCodePoints(clean, 300);
@@ -9699,8 +9709,10 @@ var ChildRpcClient = class {
         return;
       }
       if (!this.#promptSent || this.#settlement === "closed") return;
-      telemetry(frame);
-      if (frame.type === "agent_settled") {
+      const uplink = decodeUplink(frame);
+      telemetry(frame, uplink);
+      if (uplink?.mode === "report") progress();
+      else if (frame.type === "agent_settled") {
         if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
         if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
         else if (assistantEnd?.stopReason === "error") {
@@ -10110,13 +10122,7 @@ function childSettlementBarrier() {
       if (kind === "larva-subagent-result") pending.set(callbackId, "reserved");
     },
     delivery(callbackId, state, kind = "larva-subagent-result") {
-      if (kind !== "larva-subagent-result") {
-        if (state === "delivered") {
-          nonterminalWake = callbackId;
-          wake();
-        }
-        return;
-      }
+      if (kind !== "larva-subagent-result") return;
       if (state === "delivered" && pending.get(callbackId) === "reserved") {
         pending.set(callbackId, "queued");
         wake();
@@ -10125,6 +10131,10 @@ function childSettlementBarrier() {
         pending.delete(callbackId);
         release();
       }
+    },
+    deliveredAsk(callbackId) {
+      nonterminalWake = callbackId;
+      wake();
     },
     unbind() {
       continuation = void 0;
@@ -10196,8 +10206,7 @@ function childSettlementBarrier() {
           const e = entries[i];
           if (!isRecord(e)) continue;
           if (e.type === "message" && isRecord(e.message) && e.message.role === "assistant") assistant = true;
-          const details = e.type === "custom_message" ? e.details : e.type === "custom" ? e.data : void 0;
-          if (assistant && e.customType === "larva-subagent-result" && isRecord(details) && typeof details.callback_id === "string") pending.delete(details.callback_id);
+          if (assistant && e.type === "custom_message" && e.customType === "larva-subagent-result" && isRecord(e.details) && typeof e.details.callback_id === "string") pending.delete(e.details.callback_id);
         }
         if (!pendingAsk && !pending.size) {
           parked = void 0;
@@ -10282,6 +10291,7 @@ function clearTimers(run) {
 }
 function clearLive(run) {
   run.activeTools.clear();
+  run.toolDeadlines = void 0;
   run.s.active_tool = null;
   run.s.live_thinking = false;
 }
@@ -10371,7 +10381,8 @@ async function terminateDescendants(home, root, child, stopping) {
   }
   if (!observed.complete || observed.live.length) throw new Error("Unconfirmed descendant exit.");
 }
-function applyTelemetry(run, frame) {
+var TOOL_STALL_GRACE_MS = 15e3;
+function applyTelemetry(run, frame, nowMs) {
   const { s, activeTools } = run;
   switch (frame.type) {
     case "turn_end":
@@ -10412,7 +10423,17 @@ function applyTelemetry(run, frame) {
       const snapshots = [...s.tool_snapshots ?? []];
       const index = snapshots.findIndex((t) => t.tool_call_id === toolCallId);
       const starting = frame.type === "tool_execution_start";
-      if (starting) s.tool_call_count++;
+      if (starting) {
+        s.tool_call_count++;
+        if (!run.toolDeadlines?.has(toolCallId) && isRecord(frame.args)) {
+          const value = toolName === "bash" ? frame.args.timeout : toolName === "larva_subagent_wait" ? frame.args.timeout_ms : void 0;
+          if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+            const budgetMs = toolName === "bash" ? value * 1e3 : value;
+            const deadlineMs = nowMs() + budgetMs;
+            if (Number.isFinite(deadlineMs)) (run.toolDeadlines ??= /* @__PURE__ */ new Map()).set(toolCallId, deadlineMs);
+          }
+        }
+      }
       if (index !== -1 || starting) {
         const row = { ...starting ? void 0 : snapshots[index], ...tool2 };
         if (frame.args !== void 0) row.args_preview = previewToolArgs(frame.args);
@@ -10426,6 +10447,7 @@ function applyTelemetry(run, frame) {
       }
       activeTools.delete(toolCallId);
       if (frame.type === "tool_execution_end") {
+        run.toolDeadlines?.delete(toolCallId);
         if (s.active_tool?.tool_call_id === toolCallId) s.active_tool = [...activeTools.values()].at(-1) ?? null;
       } else {
         activeTools.set(toolCallId, tool2);
@@ -10516,12 +10538,28 @@ var SubagentSupervisor = class {
     const fleet = source[reloadFleet]();
     fleet.settling ??= /* @__PURE__ */ new Map();
     fleet.usageQueue ??= [];
+    const legacy = fleet.barrier;
+    if (!legacy.deliveredAsk) {
+      fleet.barrier = {
+        ...legacy,
+        delivery(id, state, kind = "larva-subagent-result") {
+          if (kind === "larva-subagent-result") legacy.delivery(id, state, kind);
+        },
+        deliveredAsk(id) {
+          legacy.delivery(id, "delivered", "larva-subagent-uplink");
+        },
+        bind(bridge, branch, ...args) {
+          legacy.bind(bridge, () => branch().filter((e) => !isRecord(e) || e.type !== "custom"), ...args);
+        }
+      };
+    }
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
     fleet.outbox = outbox;
     this.#fleet = fleet;
   }
   #opts;
+  #nowMs;
   #env;
   #baseCwd = process.cwd();
   #personas;
@@ -10530,6 +10568,7 @@ var SubagentSupervisor = class {
   #terminalFleetCaptures = /* @__PURE__ */ new WeakSet();
   constructor(options = {}) {
     this.#opts = options;
+    this.#nowMs = options.nowMs ?? (() => performance.now());
     this.#env = options.env ?? process.env;
     this.home = options.home ?? resolveLarvaHome(this.#env);
     this.#leases = createSessionLeaseStore(this.home);
@@ -10556,13 +10595,27 @@ var SubagentSupervisor = class {
         this.#abort(run, "Parent session changed.");
       }
     }
+    const epoch = fleet.sessionEpoch;
+    const bound = {
+      ...binding,
+      appendUsage: binding.appendUsage?.bind(binding),
+      steer(message) {
+        const id = message.details.callback_id;
+        const ask = message.customType === "larva-subagent-uplink" && message.details.mode === "ask";
+        const delivered = binding.steer(message);
+        if (!ask || typeof id !== "string") return delivered;
+        return Promise.resolve(delivered).then(() => {
+          if (!fleet.closing && epoch === fleet.sessionEpoch) fleet.barrier.deliveredAsk(id);
+        });
+      }
+    };
     fleet.sessionKey = binding.sessionKey;
-    fleet.binding = binding;
+    fleet.binding = bound;
     fleet.reloading = false;
     const session = binding.childSession;
     if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
     for (const { sessionKey, record: record2 } of fleet.usageQueue.splice(0)) {
-      if (!fleet.closing && fleet.binding === binding && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record2);
+      if (!fleet.closing && fleet.binding === bound && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record2);
     }
     this.#deliver();
   }
@@ -10595,7 +10648,7 @@ var SubagentSupervisor = class {
       fleet.callbacks.delete(id);
       const epoch = fleet.sessionEpoch;
       const settle = (state) => {
-        this.barrier.delivery(id, epoch === fleet.sessionEpoch ? state : "stale", message.customType);
+        if (message.customType === "larva-subagent-result") this.barrier.delivery(id, epoch === fleet.sessionEpoch ? state : "stale");
       };
       if (!fleet.binding || fleet.binding.sessionKey !== key) {
         settle("stale");
@@ -10922,20 +10975,20 @@ var SubagentSupervisor = class {
       if (run.abort) throw run.abort;
     };
     const times = resolveWatchdogTimeouts(input, config.subagent);
-    const telemetry = (frame) => {
+    const allowLeaseDeferral = input.stall_alert_ms === void 0;
+    const telemetry = (frame, uplink) => {
       if (frame.type === "agent_start") {
         if (run.inFlight) run.inFlight.pause = void 0;
         this.#resume(run);
       }
       if (s.status !== "running") return;
-      if (frame.type === "larva_child_paused" || frame.type === "larva_child_uplink") {
-        const { uplink_id, message } = frame;
-        if (frame.type === "larva_child_uplink" && frame.mode !== "report" || typeof uplink_id !== "string" || !uplink_id || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message.isWellFormed() || !message.length || [...message].length > 16e3) throw new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", "Invalid child uplink.");
-        if (frame.type === "larva_child_paused" && run.inFlight) run.inFlight.pause = () => this.#uplink(run, "ask", uplink_id, message);
-        else this.#uplink(run, frame.type === "larva_child_paused" ? "ask" : "report", uplink_id, message);
+      if (uplink) {
+        const { mode, uplink_id, message } = uplink;
+        if (mode === "ask" && run.inFlight) run.inFlight.pause = () => this.#uplink(run, mode, uplink_id, message);
+        else this.#uplink(run, mode, uplink_id, message);
         return;
       }
-      if (!applyTelemetry(run, frame)) return;
+      if (!applyTelemetry(run, frame, this.#nowMs)) return;
       this.#touch(s);
       fleet.telemetryTimer ??= setTimeout(() => this.#notify(), 50);
     };
@@ -10951,7 +11004,15 @@ var SubagentSupervisor = class {
         } catch {
         }
       }
-      if (times.stall_alert_ms) run.stall = setTimeout(() => {
+      let stallDelay = times.stall_alert_ms;
+      if (stallDelay > 0 && allowLeaseDeferral && run.toolDeadlines?.size) {
+        const nowMs = this.#nowMs();
+        for (const deadlineMs of run.toolDeadlines.values()) {
+          const candidate = Math.max(0, deadlineMs - nowMs) + TOOL_STALL_GRACE_MS;
+          if (candidate < times.no_progress_timeout_ms) stallDelay = Math.max(stallDelay, candidate);
+        }
+      }
+      if (stallDelay > 0) run.stall = setTimeout(() => {
         s.phase = "stall_suspected";
         this.#touch(s);
         if (run.parent !== void 0 && fleet.binding?.sessionKey === run.parent && !fleet.reloading) {
@@ -10963,7 +11024,7 @@ var SubagentSupervisor = class {
           this.#deliver();
         }
         this.#notify();
-      }, times.stall_alert_ms);
+      }, stallDelay);
       run.watchdog = setTimeout(() => this.#abort(run, "Child exceeded its no-progress timeout."), times.no_progress_timeout_ms);
       if (phaseChanged) this.#notify();
     };
@@ -11197,6 +11258,7 @@ var SubagentSupervisor = class {
     void run.rpc?.stop(true);
     if (isTerminal(run.s.status)) return;
     clearTimers(run);
+    clearLive(run);
     run.s.pending_input = null;
     run.s.status = run.s.phase = "cancelling";
     this.#touch(run.s);
@@ -11447,7 +11509,7 @@ import { join as join13 } from "node:path";
 
 // src/surfaces/cli-commands.ts
 async function packageVersion() {
-  if (true) return "0.9.0";
+  if (true) return "0.9.1";
   const manifest = JSON.parse(await readFile2(new URL("../../package.json", import.meta.url), "utf8"));
   if (manifest !== null && typeof manifest === "object" && "version" in manifest && typeof manifest.version === "string") {
     return manifest.version;

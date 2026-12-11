@@ -165860,3 +165860,502 @@ phases:
       post-commit `npm run build && git diff --exit-code plugins/codex/` (clean),
       62/62 targeted tests, and full hermetic `npm test` with Chromium (**361 passed,
       0 failed, 0 skipped**). Gap: none (DELTA gate pending).'
+- id: larva_0_9_1_uplink_telemetry_and_watchdog
+  name: Larva 0.9.1 Actionable Callback vs. Observational Telemetry, Proportional
+    Watchdog & Release
+  status: in_progress
+  gate: All 5 binding 0.9.1 obligations ([F-UPLINK-1], [F-UI-ENTRY-1], [F-WATCHDOG-1],
+    [F-WATCHDOG-2], [F-DOC-REL-1]) pass gate-reviewer audit against design/uplink-telemetry-and-watchdog-spec.md
+    with src/core/** pure, zero runtime npm deps, zero @earendil-works/pi-tui in core/store/runtime/activity/.mjs,
+    clean git diff --exit-code plugins/codex/, full hermetic npm test pass, and verified
+    v0.9.1 GitHub Release + npm publish workflow completion.
+  depends_on:
+  - larva_0_9_spawn_settlement_and_node_resilience
+  steps:
+  - id: larva_0_9_1_uplink_telemetry_and_watchdog.core_runtime_uplink_and_watchdog
+    name: Core Watchdog, Bounded Tool Lease & Runtime Uplink/Barrier Mechanisms
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [F-WATCHDOG-1] `src/core/types.ts`, `src/core/config.ts`: Represent omitted
+      `config.json` `subagent.stall_alert_ms` as `undefined` (`SubagentConfig.stall_alert_ms?:
+      number`), validating `0` or integer `60_000..86_400_000` when present. In `resolveWatchdogTimeouts`,
+      when both `input.stall_alert_ms` and `config.stall_alert_ms` are `undefined`,
+      resolve `Math.floor(no_progress_timeout_ms / 2)` (`1_800_000` at `3_600_000`,
+      `2_700_000` at `5_400_000`, `60_000` at `120_000`); preserve `Math.min(config.stall_alert_ms,
+      Math.floor(no_progress_timeout_ms / 2))` when explicitly configured and preserve
+      explicit `input.stall_alert_ms` precedence and `< no_progress_timeout_ms` validation.
+
+      - [F-WATCHDOG-2] `src/child-rpc-preload.ts`, `src/runtime/supervisor.ts`: Preserve
+      finite positive numeric `timeout` and `timeout_ms` in `tool_execution_start`
+      summaries on normal and oversized (`> 1 MiB`) frames regardless of argument
+      key position. Track monotonic `deadlineMs = nowMs() + budgetMs` per active `toolCallId`
+      for `bash.timeout * 1_000` and `larva_subagent_wait.timeout_ms` (injectable
+      `nowMs?: () => number` on `SubagentSupervisor` defaulting to `() => performance.now()`).
+      `tool_execution_update` resets silence using `remainingBudgetMs = max(0, deadlineMs
+      - nowMs())` without extending `deadlineMs`; clear leases on `tool_execution_end`,
+      `turn_end`, `agent_settled`, `awaiting_input`, pause, cancellation, and finalization.
+      In `progress()` when arming `run.stall` (`times.stall_alert_ms > 0`), use `times.stall_alert_ms`
+      if `input.stall_alert_ms !== undefined`, else arm at `max(times.stall_alert_ms,
+      maxEligibleCandidate)` over active leases satisfying `remainingBudgetMs + 15_000
+      < times.no_progress_timeout_ms` (fallback `times.stall_alert_ms`). Never extend
+      hard `run.watchdog`.
+
+      - [F-UPLINK-1] `src/runtime/settlement-barrier.ts`, `src/runtime/supervisor.ts`,
+      `src/runtime/child-rpc-client.ts`: Restrict `childSettlementBarrier` wake triggers
+      strictly to actionable callbacks (`larva-subagent-result` registering in `pending`
+      and `larva-subagent-uplink` with `mode === "ask"` setting `nonterminalWake`);
+      `report` uplinks and `larva-subagent-alert` must never trigger barrier wakes
+      or `nonterminalWake`, and consumption scanning stays restricted to `custom_message`.
+      Count validated `larva_child_uplink` (`mode === "report"`) frames from running
+      children as recognized progress (`progress()`), resetting silence timers, recording
+      bounded interaction independently of parent append outcome, and relaying `larva_descendant_progress`
+      up multi-hop chains without double-counting parent `entry_appended`. Preserve
+      one ordered reload-safe `Fleet.callbacks` queue across `beginReload() -> adoptReloadSource()
+      -> rebind()`, exact `LarvaRuntimeStateV1.subagents.inFlightTotal` conservation,
+      `0.9.0 -> 0.9.1` handover compatibility, and `send_message` deferred-action
+      fail-closed handling + bounded exit on uncorrelatable errors.
+
+      - Extend `tests/unit/core-routing-policy.test.ts`, `tests/unit/preload-and-pi-bin.test.ts`,
+      and `tests/unit/supervisor.test.ts` to cover all postconditions and invariants
+      above.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep `src/core/**` pure with zero I/O, zero runtime npm dependencies, zero
+      `@earendil-works/pi-tui` references in core/store/runtime/activity/`.mjs`, zero
+      new public tools/CLI/config keys, and zero OS `/bin/ps` polling.
+
+      - In `src/runtime/child-rpc-client.ts`, `telemetry(frame)` executes before `progress()`
+      so `tool_execution_start`/`tool_execution_end` lease updates and `larva_child_uplink`
+      frame validation complete prior to watchdog re-arming.
+
+      - Keep `NativeBinding.steer` compatible so `src/pi-extension.ts` compiles cleanly
+      before Wave 2 updates delivery routing.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: repo core, runtime, preload, and unit-test implementation
+
+      material_effects: modifies src/core/types.ts, src/core/config.ts, src/child-rpc-preload.ts,
+      src/runtime/settlement-barrier.ts, src/runtime/child-rpc-client.ts, src/runtime/supervisor.ts,
+      tests/unit/core-routing-policy.test.ts, tests/unit/preload-and-pi-bin.test.ts,
+      tests/unit/supervisor.test.ts
+
+      protected_state: plan.yaml, package.json, package-lock.json, tsconfig.json,
+      contracts/**, plugins/codex/**, host ~/.larva, host ~/.pi/agent/settings.json
+
+      target: /Users/tefx/Projects/larva
+
+      rollback_class: git_revertable_worktree
+
+      scope.allowed_paths: ["src/core/types.ts", "src/core/config.ts", "src/child-rpc-preload.ts",
+      "src/runtime/settlement-barrier.ts", "src/runtime/child-rpc-client.ts", "src/runtime/supervisor.ts",
+      "tests/unit/core-routing-policy.test.ts", "tests/unit/preload-and-pi-bin.test.ts",
+      "tests/unit/supervisor.test.ts"]
+
+      scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "tsconfig.json",
+      "contracts/**"]
+
+
+      Admit:
+
+      - Observed passing receipts for `npm run typecheck`, `npm run build:dist`, targeted
+      unit suites (`tests/unit/core-routing-policy.test.ts`, `tests/unit/preload-and-pi-bin.test.ts`,
+      `tests/unit/supervisor.test.ts`), and `node scripts/build.mjs --check-only`,
+      with zero tracked `plugins/codex/` changes and hermetic temporary `LARVA_HOME`
+      / Pi agent fixtures.
+
+
+      Recovery:
+
+      - If fulfilling Wave 1 requires changing files outside `scope.allowed_paths`,
+      pause without touching out-of-scope or blocked paths and report `BLOCKED` with
+      exact evidence.'
+    verification: npm run typecheck && npm run build:dist && node --test tests/unit/core-routing-policy.test.ts
+      tests/unit/preload-and-pi-bin.test.ts tests/unit/supervisor.test.ts && node
+      scripts/build.mjs --check-only
+    evidence_template: '## Verification
+
+      - Commit/diff summary: <files changed & core/runtime/preload invariants verified>
+
+      - `npm run typecheck`: <result>
+
+      - `npm run build:dist && node scripts/build.mjs --check-only`: <result>
+
+      - Targeted unit tests (`core-routing-policy`, `preload-and-pi-bin`, `supervisor`):
+      <pass/fail/skip counts>
+
+      - Gaps: <none or explicit gaps>'
+    refs:
+    - design/uplink-telemetry-and-watchdog-spec.md
+    - design/larva-0.9-architecture.md
+    - design/runtime-state-and-artifact-boundary-spec.md
+    - src/core/types.ts
+    - src/core/config.ts
+    - src/child-rpc-preload.ts
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/supervisor.ts
+    - tests/unit/core-routing-policy.test.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/unit/supervisor.test.ts
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-11T21:31:51.622553Z'
+    done_at: '2026-12-11T21:40:54.838015+00:00'
+    evidence: '## Verification
+
+      - Commit/diff summary: Integrated `ebb8c2f8bba7405c98d3d1102e7482aa3b81c3b3`
+      onto `main` across `src/core/{types,config}.ts`, `src/child-rpc-preload.ts`,
+      `src/runtime/{settlement-barrier,child-rpc-client,supervisor}.ts`, and `tests/unit/{core-routing-policy,preload-and-pi-bin,supervisor}.test.ts`.
+      Verified proportional `stall_alert_ms` omission & half-window resolution, `toolArgsSummary`
+      preservation of finite positive `timeout`/`timeout_ms` on oversized frames,
+      monotonic per-`toolCallId` lease lifecycle & eligible `< no_progress_timeout_ms`
+      deferral (`+ 15_000`) with invariant hard `run.watchdog`, `childSettlementBarrier`
+      wake restriction to `result`/`ask` with `custom_message`-only consumption scanning,
+      `larva_child_uplink` progress/relay, reload queue/`inFlightTotal` conservation,
+      and live `0.9.0 -> 0.9.1` barrier/binding handover.
+
+      - `npm run typecheck`: passed (exit 0)
+
+      - `npm run build:dist && node scripts/build.mjs --check-only`: passed (exit
+      0); `git diff --exit-code -- plugins/codex/` clean (exit 0)
+
+      - Targeted unit tests (`core-routing-policy`, `preload-and-pi-bin`, `supervisor`):
+      87/87 passed, plus 1/1 live `0.9.0 -> 0.9.1` adoption probe passed
+
+      - Gaps: none (Wave 2 Pi surface, TUI entry renderers, docs, version bump, and
+      full e2e suite pending)'
+  - id: larva_0_9_1_uplink_telemetry_and_watchdog.pi_surface_docs_and_release_prep
+    name: Native Pi Delivery Split, Entry/Message Card Parity, Docs & 0.9.1 Release
+      Prep
+    status: done
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [F-UPLINK-1] `src/pi-extension.ts`: Partition parent delivery exhaustively:
+      (1) Actionable Callbacks (`larva-subagent-result` and `larva-subagent-uplink`
+      with `details.mode === "ask"`) -> format via `formatSubagentMessage` (delete
+      dead `alert` and `report` branches via Pi_down while preserving untrusted child-data
+      framing) and deliver via `pi.sendMessage({ customType, content, display: true,
+      details }, { deliverAs: "steer", triggerTurn: true })`; (2) Observational Telemetry
+      (`larva-subagent-uplink` with `details.mode === "report"` and `larva-subagent-alert`)
+      -> emit `ctx.ui.notify` on alert when `ctx.mode === "tui" && !ctx.isIdle()`,
+      and record via `pi.appendEntry(customType, details)` (`custom` entry, zero `pi.sendMessage`,
+      zero LLM context injection, zero turn wake). Preserve live `0.9.0 -> 0.9.1`
+      `/reload` handover so adopted `0.9.0` runs route incoming `report` and `alert`
+      through `pi.appendEntry`.
+
+      - [F-UI-ENTRY-1] `src/ui/pi-message-views.ts`: Retain `pi.registerMessageRenderer`
+      for `larva-subagent-result`, `larva-subagent-uplink`, and `larva-subagent-alert`
+      (serving `result`, `ask`, and `0.9.0` transcript replay). Register capability-guarded
+      `pi.registerEntryRenderer` for `larva-subagent-uplink` and `larva-subagent-alert`
+      reading `entry.data` and sharing one `L0 / L1` card builder (`Larva subagent
+      report · <persona_id> #<short>` and `Larva subagent stall suspected · <persona_id>
+      #<short>`), resolving unspecified `options.outputPad` via `pi.getSettings?.()?.outputPad
+      ?? 1` clamped to `Math.floor((width - 1) / 2)`. No custom `/tree` hooks or vendor
+      monkey-patching.
+
+      - [F-UPLINK-1][F-UI-ENTRY-1][F-WATCHDOG-2] Tests: Extend `tests/integration/pi-extension-surface.test.ts`
+      (including width safety `visibleWidth(line) <= w` across `outerWidth = 92`,
+      `outerWidth = 12`, and inner `w = 1`, message+entry renderer parity, `0.9.0`
+      replay, reload handover) and `tests/e2e/pi-subagents.test.ts` (real Pi RPC `entry_appended`
+      with zero LLM turns/context for `report` and `alert`, `larva_subagent_status`
+      visibility, `ask`/`result` wake, and bounded `bash(timeout)` deferral).
+
+      - [F-DOC-REL-1] Docs, `0.9.1` version & build: Sync `docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md`,
+      `docs/reference/INTERFACES.md`, `docs/guides/USAGE.md`, `README.md`, `plugins/codex/README.md`,
+      and `design/uplink-telemetry-and-watchdog-spec.md` (status if needed). Bump
+      `package.json` and `package-lock.json` to `"0.9.1"`, update `tests/unit/codex-ui-and-plugin.test.ts`
+      to assert Codex plugin manifest version dynamically against `package.json`,
+      run `npm run build` to refresh `dist/*` and tracked `plugins/codex/**`, and
+      pass full hermetic `npm test` + `node scripts/build.mjs --check-only` + clean
+      `git diff --exit-code plugins/codex/`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Preserve `@earendil-works/pi-tui` isolation (only Native Pi UI/extension modules;
+      zero references in `.mjs` bundles or `src/{core,store,runtime,activity}/**`),
+      zero runtime npm deps, and hermetic temporary `LARVA_HOME` / Pi agent test fixtures
+      (never touching host `~/.larva` or `~/.pi/agent/settings.json`).
+
+      - Keep `package-lock.json` top-level `version` and `packages[""].version` synchronized
+      to `"0.9.1"` without modifying dependency lock pins.
+
+
+      Boundary:
+
+      owner: software-engineer
+
+      authority: Native Pi surface, TUI renderers, docs, 0.9.1 manifest/Codex bundle
+      preparation, and full test verification
+
+      material_effects: modifies src/pi-extension.ts, src/ui/pi-message-views.ts,
+      tests/integration/pi-extension-surface.test.ts, tests/e2e/pi-subagents.test.ts,
+      tests/unit/codex-ui-and-plugin.test.ts, docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md,
+      docs/reference/INTERFACES.md, docs/guides/USAGE.md, README.md, plugins/codex/README.md,
+      design/uplink-telemetry-and-watchdog-spec.md, package.json, package-lock.json,
+      plugins/codex/**
+
+      protected_state: plan.yaml, tsconfig.json, contracts/**, host ~/.larva, host
+      ~/.pi/agent/settings.json
+
+      target: /Users/tefx/Projects/larva
+
+      rollback_class: git_revertable_worktree
+
+      scope.allowed_paths: ["src/pi-extension.ts", "src/ui/pi-message-views.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/e2e/pi-subagents.test.ts", "tests/unit/codex-ui-and-plugin.test.ts",
+      "docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md", "docs/reference/INTERFACES.md",
+      "docs/guides/USAGE.md", "README.md", "plugins/codex/README.md", "design/uplink-telemetry-and-watchdog-spec.md",
+      "package.json", "package-lock.json", "plugins/codex/**"]
+
+      scope.blocked_paths: ["plan.yaml", "tsconfig.json", "contracts/**"]
+
+
+      Admit:
+
+      - Observed passing receipts for `npm run typecheck`, `npm run build`, `node
+      scripts/build.mjs --check-only`, full hermetic `npm test` (including real Pi
+      RPC e2e tests, zero failures/skips), and post-commit `git diff --exit-code plugins/codex/`
+      on the `0.9.1` release candidate.
+
+
+      Recovery:
+
+      - If fulfilling Wave 2 requires modifying files outside `scope.allowed_paths`
+      (such as a Wave 1 runtime seam), pause without touching blocked paths and report
+      `BLOCKED` with exact evidence.'
+    verification: npm run typecheck && npm run build && node scripts/build.mjs --check-only
+      && npm test && git diff --exit-code plugins/codex/
+    evidence_template: '## Verification
+
+      - Commit/diff summary: <files changed across Pi surface, TUI renderers, docs,
+      0.9.1 version & Codex bundle>
+
+      - `npm run typecheck`: <result>
+
+      - `npm run build && node scripts/build.mjs --check-only`: <result>
+
+      - `git diff --exit-code plugins/codex/` (post-commit): <clean/exit 0>
+
+      - Full hermetic `npm test`: <pass/fail/skip counts, including Pi RPC e2e and
+      width-safety assertions>
+
+      - Gaps: <none or explicit gaps>'
+    refs:
+    - design/uplink-telemetry-and-watchdog-spec.md
+    - design/larva-0.9-architecture.md
+    - design/pi-1.8-and-tui-hierarchy-spec.md
+    - design/runtime-state-and-artifact-boundary-spec.md
+    - src/pi-extension.ts
+    - src/ui/pi-message-views.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-subagents.test.ts
+    - tests/unit/codex-ui-and-plugin.test.ts
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - docs/reference/INTERFACES.md
+    - docs/guides/USAGE.md
+    - README.md
+    - plugins/codex/README.md
+    - package.json
+    - package-lock.json
+    depends_on:
+    - larva_0_9_1_uplink_telemetry_and_watchdog.core_runtime_uplink_and_watchdog
+    agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-11T21:41:05.003251Z'
+    done_at: '2026-12-11T21:52:02.943392+00:00'
+    evidence: '## Verification
+
+      - Commit/diff summary: Integrated `318d6e8a8bf592b9acec56b4f816f1f50a30fb00`
+      onto `main` across `src/pi-extension.ts`, `src/ui/pi-message-views.ts`, `tests/{integration/pi-extension-surface,e2e/pi-subagents,unit/codex-ui-and-plugin}.test.ts`,
+      `docs/{guides/USAGE,reference/INTERFACES,reference/PI_EXTENSION_ASYNC_SUBAGENTS}.md`,
+      `README.md`, `plugins/codex/README.md`, `package.json`, `package-lock.json`,
+      and `plugins/codex/{.codex-plugin/plugin.json,dist/*}`.
+
+      - `npm run typecheck`: passed (exit 0)
+
+      - `npm run build && node scripts/build.mjs --check-only`: passed (exit 0)
+
+      - `git diff --exit-code plugins/codex/` (post-commit): clean (exit 0)
+
+      - Full hermetic `npm test`: **370 passed, 0 failed, 0 skipped** (including real
+      Pi RPC `entry_appended` / zero LLM context/turn for `report` & `alert`, `larva_subagent_status`
+      visibility, `ask`/`result` wake, bounded `bash(timeout)` deferral, `0.9.0 ->
+      0.9.1` live handover, and width-safety assertions)
+
+      - Gaps: none (terminal gate pending)'
+  - id: larva_0_9_1_uplink_telemetry_and_watchdog.gate
+    name: Phase Acceptance Gate for Larva 0.9.1 Release Candidate
+    status: done
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Independent terminal acceptance audit of the `0.9.1` release candidate on\
+      \ `main` against `design/uplink-telemetry-and-watchdog-spec.md` (bound to `design/larva-0.9-architecture.md`,\
+      \ `design/pi-1.8-and-tui-hierarchy-spec.md`, and `design/runtime-state-and-artifact-boundary-spec.md`),\
+      \ verifying all 5 obligations:\n  1. `[F-UPLINK-1]`: Exhaustive actionable (`result`,\
+      \ `ask`) vs. observational (`report`, `alert`) split, dead `formatSubagentMessage`\
+      \ branch deletion, `childSettlementBarrier` wake/scan boundaries, `larva_child_uplink`\
+      \ progress & multi-hop relay without double-counting, reload queue + `inFlightTotal`\
+      \ conservation + `0.9.0 -> 0.9.1` handover, and `send_message` deferred-action\
+      \ fail-closed handling.\n  2. `[F-UI-ENTRY-1]`: `registerMessageRenderer` retention\
+      \ (`0.9.0` replay) + capability-guarded `registerEntryRenderer` shared `L0 /\
+      \ L1` card builder, `outputPad` fallback/clamping, and width safety (`92`, `12`,\
+      \ inner `1`).\n  3. `[F-WATCHDOG-1]`: Optional `SubagentConfig.stall_alert_ms`,\
+      \ proportional `Math.floor(no_progress_timeout_ms / 2)` default, explicit config\
+      \ cap, and explicit per-run precedence.\n  4. `[F-WATCHDOG-2]`: Preload numeric\
+      \ `timeout`/`timeout_ms` preservation (including `> 1 MiB` oversized frames\
+      \ at any key position), monotonic per-`toolCallId` lease lifecycle & clearing,\
+      \ eligible `< no_progress_timeout_ms` deferral (`+ 15_000`), and hard `run.watchdog`\
+      \ invariance.\n  5. `[F-DOC-REL-1]`: Synchronized docs, `package.json`/`package-lock.json`/`plugins/codex/.codex-plugin/plugin.json`\
+      \ at `0.9.1`, dynamic Codex version test, clean `plugins/codex/` build parity,\
+      \ and full hermetic `npm test` pass.\n- Verify all hard non-goals and repo boundaries:\
+      \ zero new public tools/CLI/config keys, zero `/bin/ps` polling, zero vendor\
+      \ monkey-patching or custom `/tree` hooks, `src/core/**` pure with zero I/O,\
+      \ zero runtime npm deps, and zero `@earendil-works/pi-tui` in core/store/runtime/activity/`.mjs`.\n\
+      \nBoundary:\nowner: gate-reviewer\nauthority: read-only acceptance review (gate.report.v2)\n\
+      material_effects: none (no repo or host modifications)\nprotected_state: repository\
+      \ working tree, plan.yaml, host ~/.larva, host ~/.pi/agent/settings.json\ntarget:\
+      \ /Users/tefx/Projects/larva\nrollback_class: read_only\nscope.allowed_paths:\
+      \ []\nscope.blocked_paths: [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\"\
+      , \"plugins/**\", \"package.json\", \"package-lock.json\"]\n\nAdmit:\n- Gate\
+      \ verdict `PASS` in `gate.report.v2` anchored to exact inspected commits, file\
+      \ paths, and observed passing build/test receipts (`npm run typecheck`, `npm\
+      \ run build`, `node scripts/build.mjs --check-only`, `git diff --exit-code plugins/codex/`,\
+      \ full hermetic `npm test`).\n\nRecovery:\n- On any failing contract, invariant,\
+      \ or verification gap, emit `FAIL` with exact `path:line` counterexamples so\
+      \ the Orchestrator can schedule a bounded repair step before release."
+    verification: npm run typecheck && node scripts/build.mjs --check-only && git
+      diff --exit-code plugins/codex/ && npm test
+    evidence_template: '## Gate Report
+
+      - Verdict: PASS | FAIL
+
+      - Audited HEAD: <sha>
+
+      - Obligations verified: [F-UPLINK-1], [F-UI-ENTRY-1], [F-WATCHDOG-1], [F-WATCHDOG-2],
+      [F-DOC-REL-1]
+
+      - Invariants verified: src/core pure, zero runtime deps, pi-tui boundary, exclusions/non-goals,
+      clean plugins/codex/
+
+      - Verification receipts: typecheck, build --check-only, full hermetic npm test
+
+      - Findings / Gaps: <none or exact counterexamples>'
+    refs:
+    - design/uplink-telemetry-and-watchdog-spec.md
+    - design/larva-0.9-architecture.md
+    - design/pi-1.8-and-tui-hierarchy-spec.md
+    - design/runtime-state-and-artifact-boundary-spec.md
+    - package.json
+    - package-lock.json
+    depends_on:
+    - larva_0_9_1_uplink_telemetry_and_watchdog.pi_surface_docs_and_release_prep
+    agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-11T21:52:08.371402Z'
+    done_at: '2026-12-11T22:01:35.717668+00:00'
+    evidence: '## Gate Report
+
+      - Verdict: PASS (`POSITIVE_GATE_EVIDENCE`, validated via `review_report_validator.py
+      --kind gate --binding ...`: `valid: true`, `binding_checked: true`)
+
+      - Audited HEAD: `b129d9d1a6cb322977d698b3dbb13469cc950799`
+
+      - Obligations verified: `[F-UPLINK-1]`, `[F-UI-ENTRY-1]`, `[F-WATCHDOG-1]`,
+      `[F-WATCHDOG-2]`, `[F-DOC-REL-1]` — all `PROVEN`
+
+      - Invariants verified: `src/core/**` pure with zero I/O, zero runtime npm deps,
+      `@earendil-works/pi-tui` strictly isolated from core/store/runtime/activity/`.mjs`,
+      zero new public tools/CLI/config keys, zero `/bin/ps` watchdog polling, zero
+      vendor monkey-patching or `/tree` hooks, clean `plugins/codex/` byte-for-byte
+      build parity
+
+      - Verification receipts: `npm run typecheck` (exit 0), `node scripts/build.mjs
+      --check-only` (exit 0), `git diff --exit-code plugins/codex/` (exit 0), isolated
+      archive `npm run build` (byte-identical to tracked `plugins/codex/`), full hermetic
+      `npm test` (`367 passed, 0 failed, 3 optional Chromium skips`; 2 optional Chromium
+      tests passed separately, 1 optional Chromium layout test lacking mock-keychain
+      guard unrun), `0.9.0 -> 0.9.1` reload test (`1/1` passed), Pi 1.8 `CustomEntryComponent`/`CustomMessageComponent`
+      disk round-trip (`144` renders passed)
+
+      - Findings / Gaps: none (blocking findings: 0)'
+  - id: larva_0_9_1_uplink_telemetry_and_watchdog.release_v0_9_1
+    name: Tag, Push, Publish GitHub Release v0.9.1 & Verify npm Publication
+    status: claimed
+    description: "step_type: implementation\nrepo_change_policy: runtime_state_only\n\
+      \nDeliver:\n- [F-DOC-REL-1] Execute the authorized `pi-larva` `0.9.1` release\
+      \ from the gate-approved `main` commit without mutating repository files or\
+      \ host `~/.larva` / `~/.pi/agent/settings.json`:\n  1. Confirm clean `main`\
+      \ working tree (`git status --porcelain`), `package.json` and `plugins/codex/.codex-plugin/plugin.json`\
+      \ version `\"0.9.1\"`, `node scripts/build.mjs --check-only`, and clean `git\
+      \ diff --exit-code plugins/codex/`.\n  2. Create annotated Git tag `v0.9.1`\
+      \ on the gate-approved `main` commit and push `main` and `v0.9.1` to `origin`.\n\
+      \  3. Publish GitHub Release `v0.9.1` (triggering `.github/workflows/publish.yml`)\
+      \ with concise release notes summarizing the `0.9.1` uplink telemetry split,\
+      \ TUI entry card parity, proportional stall watchdog, and bounded active-tool\
+      \ lease.\n  4. Monitor `.github/workflows/publish.yml` (`verify` and `publish`\
+      \ jobs) until completion and verify npm registry readback (`npm view pi-larva@0.9.1\
+      \ version` returns `0.9.1`).\n\nImplementation Notes (Non-Binding):\n- Verify\
+      \ `v0.9.1` tag does not already exist locally or on `origin` before tagging;\
+      \ if partial release state already exists, inspect and reconcile readback state\
+      \ before retrying any external effect.\n- Use `gh release create v0.9.1 --title\
+      \ \"pi-larva v0.9.1\" --notes \"...\"` and `gh run list --workflow publish.yml`\
+      \ / `gh run watch` to capture workflow run ID, URL, and conclusion.\n\nBoundary:\n\
+      owner: devops-engineer\nauthority: authorized external release delivery (git\
+      \ tag/push, GitHub Release, npm publish workflow verification)\nmaterial_effects:\
+      \ creates annotated tag v0.9.1, pushes main and v0.9.1 to origin, publishes\
+      \ GitHub Release v0.9.1, triggers .github/workflows/publish.yml npm publication\n\
+      protected_state: repository source/manifests, plan.yaml, host ~/.larva, host\
+      \ ~/.pi/agent/settings.json\ntarget: github:Tefx/larva & npm:pi-larva@0.9.1\n\
+      rollback_class: external_release_irreversible_once_published\nscope.allowed_paths:\
+      \ []\nscope.blocked_paths: [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\"\
+      , \"plugins/**\", \"package.json\", \"package-lock.json\", \"tsconfig.json\"\
+      , \"contracts/**\"]\n\nAdmit:\n- Observed clean preflight on gate-approved `main`,\
+      \ annotated tag `v0.9.1` pushed to `origin`, published GitHub Release `v0.9.1`\
+      \ URL, `.github/workflows/publish.yml` run conclusion `success`, and `npm view\
+      \ pi-larva@0.9.1 version` returning `0.9.1`.\n\nRecovery:\n- If preflight fails\
+      \ or `.github/workflows/publish.yml` fails, stop without force-pushing or deleting\
+      \ published tags/releases and report `BLOCKED` with the exact workflow run ID,\
+      \ logs, and reconciled remote state."
+    verification: git status --porcelain && node scripts/build.mjs --check-only &&
+      git diff --exit-code plugins/codex/ && gh release view v0.9.1 --json tagName,url,isDraft
+      && npm view pi-larva@0.9.1 version
+    evidence_template: '## Release Verification
+
+      - Released `main` commit & annotated tag `v0.9.1`: <sha>
+
+      - Preflight (`git status`, `build --check-only`, `git diff --exit-code plugins/codex/`):
+      <clean>
+
+      - GitHub Release `v0.9.1`: <URL>
+
+      - `.github/workflows/publish.yml` run: <run_id / URL / conclusion>
+
+      - npm registry readback (`npm view pi-larva@0.9.1 version`): <0.9.1>
+
+      - Gaps: <none or explicit gaps>'
+    refs:
+    - .github/workflows/publish.yml
+    - package.json
+    - design/uplink-telemetry-and-watchdog-spec.md
+    depends_on:
+    - larva_0_9_1_uplink_telemetry_and_watchdog.gate
+    agent: devops-engineer
+    claimed_by: devops-engineer
+    claimed_at: '2026-12-11T22:01:47.171409Z'

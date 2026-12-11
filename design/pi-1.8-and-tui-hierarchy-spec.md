@@ -18,7 +18,7 @@ Within Larva's dual mission (`PersonaSpec`/`PersonaStore` and isolated `pi` proc
    - Stateful MCP `initialize` version negotiation (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` with fallback `2025-11-25`), removing the invalid stateless `2026-07-28` handshake advertisement;
    - Build-time `devDependencies` alignment of `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` to `1.8.0` while preserving runtime capability presence checks (`typeof pi.appendUsage === "function"`) and zero version-string rejection.
 2. **Native Pi Full-Surface Information Hierarchy (`L0 / L1 / L2` Progressive Disclosure)**:
-   - Unifying subagent and persona identity projection (`<persona_id> #<short>`) and replacing blanket `JSON.stringify(details)` expansion dumps across all 9 Native Pi tools, 3 async custom message cards (`larva-subagent-result`, `larva-subagent-uplink`, `larva-subagent-alert`), 4 `/larva-*` slash commands, TUI selectors/confirmation modals, and the 5-tab `/larva-subagent` console workbench.
+   - Unifying subagent and persona identity projection (`<persona_id> #<short>`) and replacing blanket `JSON.stringify(details)` expansion dumps across all 9 Native Pi tools, async custom message and session entry cards (`larva-subagent-result`, `larva-subagent-uplink`, `larva-subagent-alert`), 4 `/larva-*` slash commands, TUI selectors/confirmation modals, and the 5-tab `/larva-subagent` console workbench.
 
 ### 1.2 Native Execution Substrate & $\mathcal{O}(1)$ Independent Degeneracy Axes
 
@@ -158,9 +158,9 @@ Dependency direction is strictly acyclic: `Surfaces & TUI Views (Section 4) -> S
 | `larva_personas` | **Call**: `personas` or `personas · "<query>"`. **Result**: `<N> matching personas` + inline ID preview (`id1, id2, …`) + expand notice when `N > 0`. | **Result**: All returned personas: `<id> · <model> (<thinking>) · spawn: <can_spawn>` + wrapped `description` (`spec_digest` omitted). | `spec_digest` reachable via `larva persona get` or `/larva-persona` detail pane. |
 | `larva_parent` *(launched child only)* | **Call**: `parent [report \| ask]` + up to 2 wrapped lines of `message`. **Result**: `Report sent to parent` or `Awaiting parent reply` + expand notice iff `message` exceeded 2 lines. | **Call**: Header + full wrapped `message`. **Result**: Uplink delivery status (`emitted` vs. `awaiting_parent`). | `uplink_id` and `terminate` are child-wire-only (children do not register `/larva-subagent`). |
 
-### 4.2 Surface S2 — Three Async Custom Message Cards (`registerSubagentMessageRenderers`)
+### 4.2 Surface S2 — Three Async Custom Message & Entry Cards (`registerSubagentMessageRenderers`)
 
-Applies to `larva-subagent-result`, `larva-subagent-uplink`, and `larva-subagent-alert` in `src/ui/pi-message-views.ts`:
+Applies to `larva-subagent-result` and actionable `larva-subagent-uplink` (`mode: "ask"`) custom message cards (`pi.registerMessageRenderer`), and to non-blocking `larva-subagent-uplink` (`mode: "report"`) and `larva-subagent-alert` custom session entry cards (`pi.registerEntryRenderer`, defaulting omitted `CustomEntryComponent` `outputPad` to `1` clamped to viewport width while retaining `pi.registerMessageRenderer` for `0.9.0` transcript replay compatibility) in `src/ui/pi-message-views.ts`:
 
 1. **Header**: `Larva subagent <status_label> · <persona_id> #<short>` (falling back to `<persona_id>` if `task_id` is absent), preserving existing state-mapped background/foreground tokens.
 2. **`L0` Collapsed (`expanded: false`)**:

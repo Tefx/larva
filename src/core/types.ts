@@ -31,7 +31,7 @@ export type SubagentConfig = {
   root_session_spawn: RootSessionSpawnMode;
   max_depth?: number;
   max_active_runs?: number;
-  stall_alert_ms: number;
+  stall_alert_ms?: number;
 };
 export type GcConfig = { max_age_days: number; max_bytes?: number };
 /** Effective config after defaults are applied. */

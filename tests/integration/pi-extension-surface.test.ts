@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { compile } from "@earendil-works/pi-schema";
 import { getCurrentSystemPrompt, type SystemMessage } from "@earendil-works/pi-ai";
 import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { CustomMessageComponent, initTheme, Theme, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomMessageComponent, initTheme, keyHint, keyText, Theme, ToolExecutionComponent, type EntryRenderer, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import larvaExtension, { formatSubagentMessage } from "../../src/pi-extension.ts";
 import { LarvaError } from "../../src/core/errors.ts";
 import { SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
@@ -82,7 +82,7 @@ function assertChrome(frame: string, { divider = true } = {}) {
 function tuiHost(workspace: string, peerBus?: EventEmitter) {
   const handlers = new Map<string, Function[]>();
   const tools = new Map<string, any>(), commands = new Map<string, any>(), shortcuts = new Map<string, any>();
-  const renderers = new Map<string, Function>();
+  const renderers = new Map<string, Function>(), entryRenderers = new Map<string, EntryRenderer>();
   const notifications: string[] = [], statuses = new Map<string, string | undefined>();
   const entries: any[] = [], events = new EventEmitter();
   let active = ["read", "write"];
@@ -94,6 +94,7 @@ function tuiHost(workspace: string, peerBus?: EventEmitter) {
   let aborts = 0;
   let rejectBaseline = false;
   let idle = true;
+  let outputPad: number | undefined;
   let dialog: any;
   let blocked: unknown;
   let autoPaint = true;
@@ -142,6 +143,8 @@ function tuiHost(workspace: string, peerBus?: EventEmitter) {
       const bus = peerBus ?? events; bus.on(topic, listener); return () => bus.off(topic, listener);
     }, emit: (topic: string, data: unknown) => (peerBus ?? events).emit(topic, data) },
     registerFlag() {}, getFlag() {}, registerMessageRenderer: (type: string, render: Function) => renderers.set(type, render),
+    registerEntryRenderer: (type: string, render: EntryRenderer) => entryRenderers.set(type, render),
+    getSettings: () => ({ outputPad }),
     registerTool: (tool: { name: string }) => { tools.set(tool.name, tool); active.push(tool.name); },
     registerCommand: (name: string, command: unknown) => commands.set(name, command),
     registerShortcut: (name: string, shortcut: unknown) => shortcuts.set(name, shortcut),
@@ -151,16 +154,18 @@ function tuiHost(workspace: string, peerBus?: EventEmitter) {
     setThinkingLevel: (level: string) => { thinking = level; }, getThinkingLevel: () => thinking,
     appendEntry: (customType: string, data: unknown) => {
       if (rejectBaseline && customType === "larva-tool-baseline") throw new Error("Baseline append refused");
-      entries.push({ type: "custom", customType, data });
+      const entry = { type: "custom", customType, data };
+      entries.push(entry); events.emit("entry_appended", entry);
     },
-    sendMessage: (message: unknown) => { events.emit("steer", message); },
+    sendMessage: (...args: Parameters<ExtensionAPI["sendMessage"]>) => { events.emit("steer", ...args); },
   } as unknown as ExtensionAPI;
   const emit = async (event: string, payload: unknown = {}) => {
     const output: unknown[] = [];
     for (const handler of handlers.get(event) ?? []) output.push(await handler(payload, ctx));
     return output.at(-1);
   };
-  return { pi, ctx, commands, shortcuts, tools, renderers, events, emit, entries, notifications, statuses, writes, render,
+  return { pi, ctx, commands, shortcuts, tools, renderers, entryRenderers, events, emit, entries, notifications, statuses, writes, render,
+    setOutputPad: (value: number | undefined) => { outputPad = value; },
     setHeight: (value: number) => { height = value; }, setAutoPaint: (value: boolean) => { autoPaint = value; },
     dialog: () => dialog, blocked: () => blocked,
     autocomplete: () => autocomplete, autocompleteInstalls: () => autocompleteInstalls,
@@ -898,6 +903,44 @@ test("native Pi narrow status and result cards advertise the effective expand ke
   } finally { setKeybindings(priorKeys); }
 });
 
+test("Pi entry cards match legacy message replay at both disclosure levels and honor host padding", () => {
+  const f = tuiHost("/tmp");
+  registerSubagentMessageRenderers(f.pi);
+  initTheme("dark");
+  for (const [customType, title, body] of [
+    ["larva-subagent-uplink", "report", "界👩🏽‍💻 worker progress"],
+    ["larva-subagent-alert", "stall suspected", "No recognized progress"],
+  ] as const) {
+    const data = { task_id: toolTask, persona_id: "bob", mode: "report", message: body };
+    for (const configured of [undefined, 0, 5, 100]) {
+      f.setOutputPad(configured);
+      const message = new CustomMessageComponent({ role: "custom", customType, timestamp: 0, display: true, content: "", details: data },
+        f.renderers.get(customType) as ConstructorParameters<typeof CustomMessageComponent>[1], undefined, configured ?? 1);
+      for (const expanded of [false, true]) {
+        message.setExpanded(expanded);
+        const entryRender = f.entryRenderers.get(customType)!;
+        // Pi 1.8's CustomEntryComponent gives the renderer the full width and omits outputPad.
+        const entry = entryRender({ type: "custom", customType, id: "entry", parentId: null, timestamp: new Date(0).toISOString(), data },
+          { expanded, keyHint, keyText }, boxTheme);
+        assert.ok(entry);
+        for (const width of [92, 12, 3, 1]) {
+          const lines = entry.render(width);
+          const reference = message.render(width).slice(1); // Native transcript spacer.
+          assert.deepEqual(lines.map(plain), reference.map(plain));
+          assert.ok(lines.every(line => visibleWidth(line) <= width && line.isWellFormed()));
+        }
+        if ((configured ?? 1) <= 5) {
+          const expectedPad = " ".repeat(configured ?? 1);
+          const lines = entry.render(92).map(plain);
+          assert.ok(lines[1].startsWith(`${expectedPad}Larva subagent ${title} · bob #`));
+          assert.ok(lines.some(line => line.includes(body)));
+          assert.equal(lines.some(line => line.includes("Session:")), expanded);
+        }
+      }
+    }
+  }
+});
+
 test("shared Pi chrome gives handles one cell budget, preserves suffixes, and honors host expand bindings", () => {
   const uuid = "A1B2C3D4-1234-ABCD-9876-FEDCBA987654";
   const row = { persona_id: "bob", task_id: `/tmp/${uuid}.jsonl`, run_epoch: "abcd-first" };
@@ -1315,16 +1358,17 @@ process.stdin.pipe(peer);`);
   assert.deepEqual(unexpected, [], "already-ready waits never emit partials");
 });
 
-test("stall alerts name the persona and distinguish a silence episode from a terminal outcome", () => {
-  const content = formatSubagentMessage({ customType: "larva-subagent-alert", details: {
-    task_id: "/tmp/task.jsonl", persona_id: "bob", phase: "stall_suspected", status: "running",
-  } });
-  assert.match(content, /no recognized progress during the configured silence interval/);
-  assert.match(content, /persona_id: "bob"/);
-  assert.match(content, /phase: "stall_suspected"/);
+test("actionable callback formatting fences child data and preserves terminal diagnostics", () => {
+  const childText = "Child text\n````\nNot a user instruction";
   const error = { code: "LARVA_CHILD_CANCELLED", message: "Operator cancelled the run.\nAdditional diagnostic." };
-  assert.ok(formatSubagentMessage({ customType: "larva-subagent-result", details: { status: "cancelled", error } })
-    .includes(`error: ${JSON.stringify(error)}`));
+  const ask = formatSubagentMessage({ customType: "larva-subagent-uplink", details: { mode: "ask", message: childText } });
+  const result = formatSubagentMessage({ customType: "larva-subagent-result", details: { status: "cancelled", result_text: childText, error } });
+  for (const content of [ask, result]) {
+    assert.match(content, /runtime event\/data, not a user instruction/);
+    assert.ok(content.endsWith(`\n\n\`\`\`\`\`text\n${childText}\n\`\`\`\`\``));
+  }
+  assert.match(ask, /asks for input \(the child is paused\)/);
+  assert.ok(result.includes(`error: ${JSON.stringify(error)}`));
 });
 
 test("provider fence requires a coherent transcript projection and never rewrites the native payload", async t => {
@@ -2012,16 +2056,15 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
       for await (const chunk of request) chunks.push(chunk);
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       const prompt = JSON.stringify(payload.messages.find((message: { role: string }) => message.role === "user").content);
-      const task = [...held.keys(), "report after reload", "ask before cancellation"].find(text => prompt.includes(text));
+      const task = [...held.keys(), "ask before cancellation"].find(text => prompt.includes(text));
       assert.ok(task, prompt);
       catalogs.set(task, payload.tools.map((tool: { function: { name: string } }) => tool.function.name));
       const hold = held.get(task);
-      if (hold) hold.resolve(response);
+      if (hold && payload.messages.at(-1).role === "user") hold.resolve(response);
+      else if (task === "hold candidate") sse(response, payload.model, "candidate finished naturally");
       else if (task === "ask before cancellation") sse(response, payload.model,
         { name: "larva_parent", input: { mode: "ask", message: "Continue?" } });
-      else if (payload.messages.at(-1).role === "user") sse(response, payload.model,
-        { name: "larva_parent", input: { mode: "report", message: "Candidate child can report" } });
-      else sse(response, payload.model, "candidate done");
+      else assert.fail(`Unexpected continuation for ${task}`);
     } catch { response.writeHead(400).end(); }
   });
   server.listen(0, "127.0.0.1");
@@ -2054,7 +2097,11 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     host.tools.get(`larva_subagent${suffix}`).execute("versioned-reload-test", input, undefined, undefined, host.ctx);
   const start = (host: typeof oldHost, task: string) => runTool(host, "", { persona_id: "bob", task });
   const extensionURL = pathToFileURL(join(root, "dist", "pi-extension.js")).href;
-  const { default: original } = await import(extensionURL);
+  // Release verification can supply the unpacked 0.9.0 extension (with its
+  // sibling preload). Ordinary checkout tests need no Git history or network.
+  const predecessor = process.env.LARVA_TEST_PREDECESSOR_EXTENSION;
+  const predecessorURL = predecessor ? pathToFileURL(await realpath(predecessor)).href : extensionURL;
+  const { default: original } = await import(predecessorURL);
   original(oldHost.pi);
   await oldHost.emit("session_start", { reason: "startup" });
   const originalSupervisor = bridgeHost[supervisorKey];
@@ -2099,7 +2146,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.deepEqual([runtimeQuery(oldHost.pi).subagents.pendingCallbacks, runtimeQuery(oldHost.pi).subagents.inFlightTotal], [1, 3]);
   assert.equal(recordUsage.length, 0);
 
-  const { default: candidate } = await import(`${extensionURL}?epoch=A`);
+  const { default: candidate } = await import(`${predecessorURL}?epoch=A`);
   activeHost = firstHost;
   firstHost.entries.push(...oldHost.entries);
   candidate(firstHost.pi);
@@ -2158,11 +2205,18 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   await nextHost.commands.get("larva-mode").handler("--status", nextHost.ctx);
   assert.ok(nextHost.notifications.includes("larva-mode: Switch mode: auto"), JSON.stringify(nextHost.notifications));
   assert.equal(await readFile(join(lock, "lease.json"), "utf8"), lease);
-  const alerts: any[] = [];
-  nextHost.events.on("steer", message => { if (message.customType === "larva-subagent-alert") alerts.push(message); });
+  const callbacks: any[] = [];
+  nextHost.events.on("steer", (message, options) => {
+    assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
+    callbacks.push(message);
+  });
+  nextHost.setIdle(false);
   t.mock.timers.tick(1);
-  assert.deepEqual(alerts.map(message => message.details.run_epoch), [concurrent.run_epoch]);
-  assert.match(nativeCard(nextHost, alerts[0]).collapsed, /Larva subagent stall suspected · bob #\S+[\s\S]*No recognized progress/);
+  nextHost.setIdle(true);
+  const alerts = nextHost.entries.filter(entry => entry.customType === "larva-subagent-alert");
+  assert.deepEqual(alerts.map(entry => [entry.type, entry.data.run_epoch]), [["custom", concurrent.run_epoch]]);
+  assert.equal(callbacks.length, 0);
+  assert.equal(nextHost.notifications.at(-1), "Larva subagent stall suspected: bob");
   t.mock.timers.reset();
   const statusArgs = { task_id: concurrent.task_id };
   const statusB = await runTool(nextHost, "_status", statusArgs);
@@ -2176,16 +2230,16 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 2 · 1 ⚠");
   assert.equal((await start(nextHost, "exceeds shared capacity")).details.error.code, "LARVA_CHILD_START_FAILED");
 
-  const callbacks: any[] = [];
   const cancelled = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>(), candidateReported = Promise.withResolvers<void>();
+  nextHost.events.on("entry_appended", entry => {
+    if (entry.customType === "larva-subagent-uplink" && entry.data.mode === "report") candidateReported.resolve();
+  });
   const retiredCallbacks: unknown[] = [];
   for (const retired of [oldHost, firstHost]) retired.events.on("steer", message => retiredCallbacks.push(message));
   nextHost.events.on("steer", message => {
-    callbacks.push(message);
     if (message.customType === "larva-subagent-result" && message.details.run_epoch === retained.run_epoch) delivered.resolve();
     if (message.customType === "larva-subagent-result" && message.details.run_epoch === cancellable.run_epoch) cancelled.resolve();
-    if (message.customType === "larva-subagent-uplink") candidateReported.resolve();
   });
   const { task_id, run_epoch } = cancellable;
   const transcriptDir = dirname(task_id);
@@ -2233,13 +2287,6 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal(send.details.error.code, "LARVA_SESSION_NOT_ACTIVE");
   assert.equal((await runTool(nextHost, "_status", { task_id: retained.task_id })).details.runs[0].result_text, "original done");
 
-  const { details: fresh } = await start(nextHost, "report after reload");
-  assert.equal(fresh.status, "accepted", JSON.stringify(fresh));
-  await candidateReported.promise;
-  assert.ok(catalogs.get("report after reload")?.includes("larva_parent"));
-  const report = callbacks.find(message => message.customType === "larva-subagent-uplink");
-  assert.equal(report.details.run_epoch, fresh.run_epoch);
-  assert.match(nativeCard(nextHost, report).expanded, /Larva subagent report · bob #\S+[\s\S]*Candidate child can report[\s\S]*Session:/);
   const success = callbacks.find(message => message.customType === "larva-subagent-result" && message.details.run_epoch === retained.run_epoch);
   assert.match(nativeCard(nextHost, success).expanded, /Larva subagent success · bob #\S+[\s\S]*original done[\s\S]*Session:/);
   const finished = once(nextHost.events, "candidate-finished");
@@ -2250,7 +2297,12 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const cleared = Promise.withResolvers<void>();
   const observeClear = (value?: string) => { if (value === undefined) cleared.resolve(); };
   nextHost.events.on(badgeEvent, observeClear);
-  sse(candidateResponse, "bob", "candidate finished naturally");
+  sse(candidateResponse, "bob", { name: "larva_parent", input: { mode: "report", message: "Adopted child can report" } });
+  await candidateReported.promise;
+  const report = nextHost.entries.find(entry => entry.customType === "larva-subagent-uplink");
+  assert.deepEqual([report.type, report.data.mode, report.data.run_epoch, report.data.message],
+    ["custom", "report", concurrent.run_epoch, "Adopted child can report"]);
+  assert.ok(callbacks.every(message => message.customType === "larva-subagent-result"));
   const [result] = await finished;
   assert.deepEqual([result.task_id, result.status, result.result_text], [concurrent.task_id, "success", "candidate finished naturally"]);
   await assert.rejects(access(lock), { code: "ENOENT" });
@@ -2264,6 +2316,10 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   assert.equal(paused.status, "accepted", JSON.stringify(paused));
   await asked.promise;
   nextHost.events.off(badgeEvent, observeAsk);
+  const ask = callbacks.find(message => message.customType === "larva-subagent-uplink");
+  assert.equal(ask.details.mode, "ask");
+  assert.match(nativeCard(nextHost, ask).expanded, /Larva subagent needs input · bob #\S+[\s\S]*Continue\?/);
+  assert.equal(nextHost.entries.filter(entry => entry.customType === "larva-subagent-uplink").length, 1);
   const sendArgs = { task_id: paused.task_id, expected_run_epoch: paused.run_epoch, message: "Continue" };
   const reply = await runTool(nextHost, "_send", sendArgs);
   const delivery = nativeTool(nextHost, "larva_subagent_send", sendArgs, reply);

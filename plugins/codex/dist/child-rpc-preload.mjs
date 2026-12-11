@@ -194,13 +194,7 @@ function childSettlementBarrier() {
       if (kind === "larva-subagent-result") pending.set(callbackId, "reserved");
     },
     delivery(callbackId, state, kind = "larva-subagent-result") {
-      if (kind !== "larva-subagent-result") {
-        if (state === "delivered") {
-          nonterminalWake = callbackId;
-          wake();
-        }
-        return;
-      }
+      if (kind !== "larva-subagent-result") return;
       if (state === "delivered" && pending.get(callbackId) === "reserved") {
         pending.set(callbackId, "queued");
         wake();
@@ -209,6 +203,10 @@ function childSettlementBarrier() {
         pending.delete(callbackId);
         release();
       }
+    },
+    deliveredAsk(callbackId) {
+      nonterminalWake = callbackId;
+      wake();
     },
     unbind() {
       continuation = void 0;
@@ -280,8 +278,7 @@ function childSettlementBarrier() {
           const e = entries[i];
           if (!isRecord(e)) continue;
           if (e.type === "message" && isRecord(e.message) && e.message.role === "assistant") assistant = true;
-          const details = e.type === "custom_message" ? e.details : e.type === "custom" ? e.data : void 0;
-          if (assistant && e.customType === "larva-subagent-result" && isRecord(details) && typeof details.callback_id === "string") pending.delete(details.callback_id);
+          if (assistant && e.type === "custom_message" && e.customType === "larva-subagent-result" && isRecord(e.details) && typeof e.details.callback_id === "string") pending.delete(e.details.callback_id);
         }
         if (!pendingAsk && !pending.size) {
           parked = void 0;
@@ -344,6 +341,15 @@ function assistantUsage(message) {
 }
 function withoutUsage(value) {
   return isRecord(value) && Object.hasOwn(value, "usage") ? { ...value, usage: void 0 } : value;
+}
+function toolArgsSummary(args, starting) {
+  if (!isRecord(args)) return excerpt(args, 160);
+  const summary = Object.fromEntries(Object.entries(args).slice(0, 8).map(([key, value]) => [excerpt(key, 160), isCredentialKey(key) ? "[REDACTED]" : excerpt(value, 160)]));
+  if (starting) for (const key of ["timeout", "timeout_ms"]) {
+    const value = args[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) summary[key] = value;
+  }
+  return summary;
 }
 function project(frame, oversized) {
   const { type } = frame;
@@ -436,7 +442,7 @@ function project(frame, oversized) {
         toolName: excerpt(frame.toolName),
         isError: typeof frame.isError === "boolean" ? frame.isError : void 0,
         durationMs: typeof frame.durationMs === "number" ? frame.durationMs : void 0,
-        ...frame.args !== void 0 && { args: isRecord(frame.args) ? Object.fromEntries(Object.entries(frame.args).slice(0, 8).map(([key2, value]) => [excerpt(key2, 160), isCredentialKey(key2) ? "[REDACTED]" : excerpt(value, 160)])) : excerpt(frame.args, 160) },
+        args: toolArgsSummary(frame.args, type === "tool_execution_start"),
         [key]: isRecord(result) ? { content: textParts(result.content) } : void 0
       };
     }

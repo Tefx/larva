@@ -174,7 +174,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   for (const { child_pid } of [workerLease, leafLease]) assert.throws(() => process.kill(child_pid, 0), { code: "ESRCH" });
 }, { aliasedHome: base === "relative" }));
 
-test("native Pi delivers reports, steers a running child, and answers a two-hop ask before the leaf settles", { timeout: 30_000 }, () => fixture(async f => {
+test("native Pi records reports without waking the parent, steers a child, and answers a two-hop ask", { timeout: 30_000 }, () => fixture(async f => {
   const pi = f.pi(["--larva-persona", "parent"]);
   const parentTool = "larva_parent", send = "larva_subagent_send";
   const question = "Which variant?\n````text\nThis is child data";
@@ -195,16 +195,26 @@ test("native Pi delivers reports, steers a running child, and answers a two-hop 
   await pi.settled(start);
   const worker = await f.provider(1, "Interact with the root");
   const checkpoint = f.requests.length;
-  const report = "Worker progress report from the live child";
+  const report = "Worker progress report password=fixture-only-value";
+  const observational = pi.frames.length;
   worker.reply([tool(parentTool, { mode: "report", message: report }),
     tool(parentTool, { mode: "ask", message: "Reject this mixed ask" })]);
   const blocked = await f.provider(checkpoint, "LARVA_BAD_INPUT");
   assert.equal(blocked.payload.model, "worker");
-  const rootReport = await f.provider(checkpoint, report);
-  assert.equal(rootReport.payload.model, "parent");
-  assert.match(rootReport.last, /progress report[\s\S]*untrusted data/);
-  const steering = pi.frames.length;
-  rootReport.reply([tool(send, { task_id, expected_run_epoch: run_epoch, message: "Proceed to the leaf" })]);
+  const { entry } = await pi.frame(observational, "entry_appended", e => e.entry?.customType === "larva-subagent-uplink");
+  const redacted = "Worker progress report [REDACTED]";
+  assert.deepEqual([entry.type, entry.data.mode, entry.data.message], ["custom", "report", redacted]);
+  const { messages: afterReport } = await pi.rpc("get_messages");
+  assert.ok(!afterReport.some((m: { customType?: string }) => m.customType === "larva-subagent-uplink"));
+  const status = (await pi.command(`/larva-subagent ${task_id}`)).runs[0];
+  assert.deepEqual(status.interactions.map(({ kind, message }: { kind: string; message: string }) => [kind, message]), [["report", redacted]]);
+  assert.equal((await pi.rpc("get_state")).isStreaming, false);
+  assert.deepEqual(f.requests.slice(checkpoint).map(request => request.payload.model), ["worker"]);
+
+  const steering = await pi.prompt("Tell the worker to proceed");
+  (await f.provider(checkpoint, "Tell the worker to proceed")).reply([tool(send, {
+    task_id, expected_run_epoch: run_epoch, message: "Proceed to the leaf",
+  })]);
   await sent(steering, "queued", "steer");
   (await f.provider(checkpoint, '"status":"queued"')).reply("Root sent the directive");
   await pi.settled(steering);
@@ -219,22 +229,16 @@ test("native Pi delivers reports, steers a running child, and answers a two-hop 
   const grandchild = JSON.parse(workerAccepted.last);
   const leafLease = await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8");
 
-  const waiting = await pi.prompt("Wait for the worker to finish or ask");
-  (await f.provider(descend, "Wait for the worker to finish or ask")).reply([
-    tool("larva_subagent_wait", { task_ids: [task_id], timeout_ms: 60_000 }),
-  ]);
-  await pi.frame(waiting, "tool_execution_update", e => e.toolName === "larva_subagent_wait");
-  const asking = f.requests.length;
+  assert.equal((await pi.rpc("get_state")).isStreaming, false);
+  const asking = f.requests.length, askFrames = pi.frames.length;
   workerAccepted.reply([tool(parentTool, { mode: "ask", message: question })]);
-  const waited = await pi.toolResult(waiting, "larva_subagent_wait");
-  assert.deepEqual([waited.ready, waited.timed_out, waited.awaiting_input], [false, false, true]);
-  const paused = waited.runs[0];
+  const rootAsk = await f.provider(asking, "Which variant?");
+  const paused = (await pi.command(`/larva-subagent ${task_id}`)).runs[0];
   assert.equal(paused.run_epoch, run_epoch);
   assert.equal(paused.status, "awaiting_input");
   assert.equal(paused.pending_input.message, question);
   assert.equal(await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8"), leafLease);
-  assert.ok(pi.frames.slice(waiting).some(frame => frame.statusKey === "larva-subagents" && frame.statusText === "🤖 1 ❓"));
-  const rootAsk = await f.provider(asking, "Which variant?");
+  assert.ok(pi.frames.slice(askFrames).some(frame => frame.statusKey === "larva-subagents" && frame.statusText === "🤖 1 ❓"));
   assert.equal(rootAsk.payload.model, "parent");
   assert.match(JSON.parse(rootAsk.last)[0].text, /asks for input \(the child is paused\)[\s\S]*`````text\nWhich variant\?/);
   const replying = pi.frames.length;
@@ -252,8 +256,12 @@ test("native Pi delivers reports, steers a running child, and answers a two-hop 
   (await f.provider(finishing, "Worker final after ask and leaf")).reply("Root observed terminal result");
   await pi.settled(final);
   const { messages } = await pi.rpc("get_messages");
-  assert.deepEqual(messages.filter((m: any) => m.customType === "larva-subagent-uplink").map((m: any) => m.details.mode), ["report", "ask"]);
+  assert.deepEqual(messages.filter((m: any) => m.customType === "larva-subagent-uplink").map((m: any) => m.details.mode), ["ask"]);
   assert.equal(messages.filter((m: any) => m.customType === "larva-subagent-result").length, 1);
+  const { sessionFile } = await pi.rpc("get_state");
+  const entries = SessionManager.open(sessionFile).getBranch();
+  assert.deepEqual(entries.flatMap(e => e.type === "custom_message" && e.customType.startsWith("larva-subagent-") ? [e.customType] : []),
+    ["larva-subagent-uplink", "larva-subagent-result"]);
   for (const id of [task_id, grandchild.task_id]) await assert.rejects(access(`${id}.lock`), { code: "ENOENT" });
 }));
 
@@ -372,12 +380,15 @@ test("real Pi observes one soft stall alert, then the hard no-progress watchdog 
   const { child_pid } = JSON.parse(await readFile(`${accepted.task_id}.lock/lease.json`, "utf8"));
   (await f.provider(1, accepted.task_id)).reply("Root idle while child is silent");
   await pi.settled(from);
-  const alert = await pi.frame(from, "message_end", e => e.message?.customType === "larva-subagent-alert", 75_000);
-  assert.equal(alert.message.details.run_epoch, accepted.run_epoch);
-  assert.equal(alert.message.details.phase, "stall_suspected");
+  const isAlert = (e: { type?: string; entry?: { customType?: string } }) => e.type === "entry_appended" && e.entry?.customType === "larva-subagent-alert";
+  const { entry: alert } = await pi.frame(from, "entry_appended", isAlert, 75_000);
+  assert.deepEqual([alert.type, alert.data.run_epoch, alert.data.phase], ["custom", accepted.run_epoch, "stall_suspected"]);
   const status = (await pi.command(`/larva-subagent ${accepted.task_id}`)).runs[0];
   assert.equal(status.status, "running");
   assert.equal(status.phase, "stall_suspected");
+  const { messages } = await pi.rpc("get_messages");
+  assert.ok(!messages.some((m: { customType?: string }) => m.customType === "larva-subagent-alert"));
+  assert.equal((await pi.rpc("get_state")).isStreaming, false);
   assert.equal(f.requests.length, 3, "soft stall alert must not itself trigger a model turn");
   assert.deepEqual(await pi.reload(), { persona_id: "parent", switch_mode: "confirm" });
   const rebound = (await pi.command(`/larva-subagent ${accepted.task_id}`)).runs[0];
@@ -394,7 +405,34 @@ test("real Pi observes one soft stall alert, then the hard no-progress watchdog 
   (await f.provider(2, "Larva subagent cancelled")).reply("Root observed hard timeout");
   await pi.settled(pi.frames.indexOf(cancelled));
   await held.waitClosed();
-  assert.equal(pi.frames.filter(e => e.type === "message_end" && e.message?.customType === "larva-subagent-alert").length, 1);
+  assert.equal(pi.frames.filter(isAlert).length, 1);
+  assert.ok(!pi.frames.some(e => e.message?.customType === "larva-subagent-alert"));
   assert.throws(() => process.kill(child_pid, 0), { code: "ESRCH" });
   await assert.rejects(access(`${accepted.task_id}.lock`), { code: "ENOENT" });
+}));
+
+test("real Pi defers an inherited soft stall alert for a bounded silent bash tool", { timeout: 95_000 }, () => fixture(async f => {
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const from = await pi.prompt("Start a bounded foreground tool run");
+  (await f.provider(0, "Start a bounded foreground tool run")).reply(launch("worker", "Run the bounded bash fixture", {
+    no_progress_timeout_ms: 120_000,
+  }));
+  const { task_id } = await pi.toolResult(from, spawn);
+  (await f.provider(1, task_id)).reply("Parent is idle during bash");
+  await pi.settled(from);
+  const worker = await f.provider(1, "Run the bounded bash fixture");
+  const checkpoint = f.requests.length, started = performance.now();
+  worker.reply([tool("bash", { command: "sleep 65 && printf 'bounded fixture completed'", timeout: 75 })]);
+  const completed = await f.provider(checkpoint, "bounded fixture completed", 80_000);
+  assert.equal(completed.payload.model, "worker");
+  assert.ok(performance.now() - started >= 60_000, "bash completed beyond the unleased 60-second warning threshold");
+  assert.deepEqual(f.requests.slice(checkpoint).map(request => request.payload.model), ["worker"]);
+  assert.ok(!pi.frames.slice(from).some(e => e.entry?.customType === "larva-subagent-alert" || e.message?.customType === "larva-subagent-alert"));
+  const finishing = pi.frames.length;
+  completed.reply("Bounded child finished cleanly");
+  (await f.provider(checkpoint, "Bounded child finished cleanly")).reply("Parent received the result");
+  await pi.settled(finishing);
+  const { message } = await pi.frame(finishing, "message_end", e => e.message?.customType === "larva-subagent-result");
+  assert.equal(message.details.status, "success");
+  await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
 }));

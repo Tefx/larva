@@ -171,7 +171,7 @@ test("extension source resolution supports local directories and each source for
 test("config defaults, allowed endpoints, and closed nested validation", () => {
   assert.deepEqual(parseLarvaConfig({}), {
     default_persona: null, switch_mode: "confirm", confirm_timeout_ms: 900_000,
-    subagent: { extension_sources: [], root_session_spawn: "persona", stall_alert_ms: 600_000 },
+    subagent: { extension_sources: [], root_session_spawn: "persona" },
     gc: { max_age_days: 30 },
   });
   const valid = {
@@ -189,7 +189,8 @@ test("config defaults, allowed endpoints, and closed nested validation", () => {
     { subagent: { extension_sources: ["same", "same"] } }, { subagent: { extension_sources: [""] } },
     { subagent: { extension_sources: ["npm:example\0"] } },
     { subagent: { extension_sources: [1] } }, { subagent: { max_depth: 0 } }, { subagent: { max_active_runs: 101 } },
-    { subagent: { stall_alert_ms: 59_999 } }, { gc: { unknown: 1 } }, { gc: { max_age_days: 1.5 } },
+    ...[undefined, null, "60000", -1, 59_999, 60_000.5, 86_400_001].map(stall_alert_ms => ({ subagent: { stall_alert_ms } })),
+    { gc: { unknown: 1 } }, { gc: { max_age_days: 1.5 } },
     { gc: { max_age_days: 3651 } }, { gc: { max_bytes: 1_048_575 } }, { gc: { max_bytes: Infinity } }]) {
     assert.throws(() => parseLarvaConfig(value), { code: "LARVA_CONFIG_INVALID" });
   }
@@ -214,11 +215,17 @@ test("config loader distinguishes absence from invalid bytes, broken links, and 
   });
 });
 
-test("watchdog clamps inherited stall alerts but validates explicit alerts against the effective hard deadline", () => {
+test("watchdog scales defaults, clamps inherited alerts, and validates explicit alerts against the hard deadline", () => {
   const defaults = parseLarvaConfig({}).subagent;
-  assert.deepEqual(resolveWatchdogTimeouts({}, defaults), { no_progress_timeout_ms: 3_600_000, stall_alert_ms: 600_000 });
-  assert.deepEqual(resolveWatchdogTimeouts({ no_progress_timeout_ms: 120_001 }, defaults),
-    { no_progress_timeout_ms: 120_001, stall_alert_ms: 60_000 });
+  assert.equal(defaults.stall_alert_ms, undefined);
+  assert.deepEqual(resolveWatchdogTimeouts({}, defaults), { no_progress_timeout_ms: 3_600_000, stall_alert_ms: 1_800_000 });
+  for (const [no_progress_timeout_ms, stall_alert_ms] of [[5_400_000, 2_700_000], [120_000, 60_000], [120_001, 60_000]]) {
+    assert.deepEqual(resolveWatchdogTimeouts({ no_progress_timeout_ms }, defaults), { no_progress_timeout_ms, stall_alert_ms });
+  }
+  const configured = parseLarvaConfig({ subagent: { stall_alert_ms: 600_000 } }).subagent;
+  assert.equal(resolveWatchdogTimeouts({}, configured).stall_alert_ms, 600_000);
+  assert.equal(resolveWatchdogTimeouts({ no_progress_timeout_ms: 120_000 }, configured).stall_alert_ms, 60_000);
+  assert.equal(resolveWatchdogTimeouts({ stall_alert_ms: 0 }, configured).stall_alert_ms, 0);
   assert.equal(resolveWatchdogTimeouts({ no_progress_timeout_ms: 120_000 }, { stall_alert_ms: 0 }).stall_alert_ms, 0);
   assert.equal(resolveWatchdogTimeouts({ no_progress_timeout_ms: 240_000 }, { stall_alert_ms: 60_000 }).stall_alert_ms, 60_000);
   for (const stall_alert_ms of [0, 60_000, 119_999]) {

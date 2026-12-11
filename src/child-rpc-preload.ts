@@ -54,6 +54,17 @@ function withoutUsage(value: unknown) {
   return isRecord(value) && Object.hasOwn(value, "usage") ? { ...value, usage: undefined } : value;
 }
 
+function toolArgsSummary(args: unknown, starting: boolean) {
+  if (!isRecord(args)) return excerpt(args, 160);
+  const summary: Frame = Object.fromEntries(Object.entries(args).slice(0, 8)
+    .map(([key, value]) => [excerpt(key, 160), isCredentialKey(key) ? "[REDACTED]" : excerpt(value, 160)]));
+  if (starting) for (const key of ["timeout", "timeout_ms"]) {
+    const value = args[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) summary[key] = value;
+  }
+  return summary;
+}
+
 function project(frame: Frame, oversized: boolean): Frame | undefined {
   const { type } = frame;
   switch (type) {
@@ -120,8 +131,7 @@ function project(frame: Frame, oversized: boolean): Frame | undefined {
       return { type, toolCallId: frame.toolCallId, toolName: excerpt(frame.toolName),
         isError: typeof frame.isError === "boolean" ? frame.isError : undefined,
         durationMs: typeof frame.durationMs === "number" ? frame.durationMs : undefined,
-        ...(frame.args !== undefined && { args: isRecord(frame.args) ? Object.fromEntries(Object.entries(frame.args).slice(0, 8)
-          .map(([key, value]) => [excerpt(key, 160), isCredentialKey(key) ? "[REDACTED]" : excerpt(value, 160)])) : excerpt(frame.args, 160) }),
+        args: toolArgsSummary(frame.args, type === "tool_execution_start"),
         [key]: isRecord(result) ? { content: textParts(result.content) } : undefined };
     }
   }

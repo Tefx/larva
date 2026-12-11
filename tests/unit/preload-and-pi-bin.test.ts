@@ -184,6 +184,35 @@ test("preload projects oversized event frames and chunks oversized get_last_assi
   }
 });
 
+test("preload preserves start-frame timeout arguments beyond the compact preview window", () => {
+  const root = temporaryRoot();
+  try {
+    const { run } = fixture(root);
+    const child = run(String.raw`
+      for (const padding of ['', 'x'.repeat(${limit})]) {
+        const args = { padding, ...Object.fromEntries(Array.from({ length: 7 }, (_, i) => ['arg' + i, 'v'])), timeout: 2400.5, timeout_ms: 2700000 };
+        process.stdout.write(JSON.stringify({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'call', args }) + '\n');
+        if (padding) {
+          for (const invalid of [0, -1, null, Infinity]) {
+            process.stdout.write(JSON.stringify({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'invalid',
+              args: { ...args, timeout: invalid, timeout_ms: invalid } }) + '\n');
+          }
+        }
+      }
+    `);
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    const frames = child.stdout.trimEnd().split("\n").map(line => {
+      assert.ok(Buffer.byteLength(line) <= limit);
+      return JSON.parse(line);
+    });
+    assert.deepEqual(frames.map(f => [f.type, f.args.timeout, f.args.timeout_ms]), [
+      ...Array.from({ length: 2 }, () => ["tool_execution_start", 2400.5, 2700000]),
+      ...Array.from({ length: 4 }, () => ["tool_execution_start", undefined, undefined]),
+    ]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("preload retains only bounded canonical attribution on normal and oversized authoritative frames", () => {
   const root = temporaryRoot();
   try {
@@ -692,12 +721,16 @@ test("childSettlementBarrier decouples clean ask pauses, coalesces nonterminal w
   barrier.delivery("grandchild-1", "failed");
   assert.deepEqual(emitted, []);
 
-  // Resuming via agent_start clears the ask pause; parked child wakes once for coalesced uplink + alert deliveries.
+  // Resuming via agent_start clears the ask pause. Only actionable deliveries can wake a parked child.
   assert.deepEqual(transform({ type: "agent_start" }), [{ type: "agent_start" }]);
   barrier.register("larva-subagent-result", "grandchild-2");
   assert.deepEqual(transform({ type: "agent_settled", aborted: false }), []);
-  barrier.delivery("up-1", "delivered", "larva-subagent-uplink");
-  barrier.delivery("al-1", "delivered", "larva-subagent-alert");
+  barrier.delivery("report", "delivered", "larva-subagent-uplink");
+  barrier.delivery("alert", "delivered", "larva-subagent-alert");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wakes, 0);
+  barrier.deliveredAsk("ask-1");
+  barrier.deliveredAsk("ask-2");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(wakes, 1);
 
