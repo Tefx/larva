@@ -44,6 +44,14 @@ jobs:
           test -x "$LARVA_TEST_CHROME"
           sandbox=$(mktemp -d "$RUNNER_TEMP/larva-tests.XXXXXX")
           trap 'rm -rf "$sandbox"' EXIT
+          if [[ "$(uname -s)" == Darwin && "$LARVA_TEST_CHROME" == */Contents/MacOS/* && "$LARVA_TEST_CHROME" != *.app/Contents/MacOS/* ]]; then
+            bundle_dir=${LARVA_TEST_CHROME%/Contents/MacOS/*}
+            bin_rel=${LARVA_TEST_CHROME#"$bundle_dir"/}
+            app_dir="$sandbox/Google Chrome for Testing.app"
+            cp -Rc "$bundle_dir" "$app_dir" 2>/dev/null || cp -R "$bundle_dir" "$app_dir"
+            export LARVA_TEST_CHROME="$app_dir/$bin_rel"
+            test -x "$LARVA_TEST_CHROME"
+          fi
           mkdir "$sandbox/home"
           HOME="$sandbox/home" LARVA_HOME="$sandbox/larva" PI_CODING_AGENT_DIR="$sandbox/pi" npm test | tee "$sandbox/results.tap"
           if ! awk '/^# skipped [0-9]+$/ { summaries++; skipped += $3 } END { exit !(summaries == 1 && skipped == 0) }' "$sandbox/results.tap"; then

@@ -257,16 +257,21 @@ try {
     await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
   } finally {
     try {
-      const pid = browser?.pid;
-      if (browser && pid !== undefined) {
+      const child = browser, pid = child?.pid;
+      if (child && pid !== undefined) {
         const killGroup = () => {
           try { process.kill(-pid, "SIGKILL"); }
-          catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error; }
+          catch (error) {
+            const code = error instanceof Error && "code" in error ? error.code : undefined;
+            if (code === "ESRCH") return;
+            if (process.platform === "darwin" && code === "EPERM" && (child.exitCode !== null || child.signalCode !== null)) return;
+            throw error;
+          }
         };
         const stopping = new AbortController();
         const delayOptions = { signal: stopping.signal };
         try {
-          browser.kill();
+          child.kill();
           await Promise.race([browserExited, delay(3_000, undefined, delayOptions)
             .then(killGroup).then(() => delay(2_000, undefined, delayOptions))
             .then(() => assert.fail(`Chromium did not exit after SIGKILL: ${stderr}`))]);
