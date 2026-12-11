@@ -36,7 +36,7 @@ const control = createConnection(process.env.TEST_SOCKET);
 control.on('error', () => process.exit(2));
 control.on('close', () => process.exit(0));
 control.write(JSON.stringify({hello:true,id,argv,pid:process.pid,agentDir:process.env.PI_CODING_AGENT_DIR,baseAgentDir:process.env.LARVA_PI_BASE_AGENT_DIR,root:process.env.LARVA_PI_CAPSULE_ROOT,persona:process.env.LARVA_PI_INITIAL_PERSONA_ID,launched:process.env.LARVA_PI_LAUNCHED,home:process.env.LARVA_HOME,depth:process.env.LARVA_PI_SUBAGENT_DEPTH,ancestors:process.env.LARVA_PI_ANCESTOR_TASK_IDS})+'\\n');
-control.pipe(process.stdout);
+control.on('data',c=>{if(!process.stdout.write(c))control.pause()});process.stdout.on('drain',()=>control.resume());
 process.stdin.pipe(control,{end:false}); process.stdin.on('end',()=>{if(!process.env.TEST_IGNORE_EOF) control.end()});
 }`;
 const marker = { capability: "larva-child-rpc-frame-preload-v1", terminal: "agent_settled", framing: "lf-only", max_record_bytes: 1048576 };

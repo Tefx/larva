@@ -1150,7 +1150,7 @@ test("Pi all waits distinguish an unretained startup failure from actual outbox 
 const peer = createConnection({ host: '127.0.0.1', port: Number(process.env.TEST_RPC_PORT) });
 const arg = name => process.argv[process.argv.indexOf(name) + 1];
 peer.write(JSON.stringify({ persona: arg('--larva-persona'), session: arg('--session') }) + '\\n');
-peer.pipe(process.stdout);
+peer.on('data',c=>{if(!process.stdout.write(c))peer.pause()});process.stdout.on('drain',()=>peer.resume());
 process.stdin.pipe(peer);`);
   type Reply = () => void;
   const failing = Promise.withResolvers<{ taskId: string; rejectStartup: Reply }>();
