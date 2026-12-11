@@ -165863,7 +165863,7 @@ phases:
 - id: larva_0_9_1_uplink_telemetry_and_watchdog
   name: Larva 0.9.1 Actionable Callback vs. Observational Telemetry, Proportional
     Watchdog & Release
-  status: in_progress
+  status: done
   gate: All 5 binding 0.9.1 obligations ([F-UPLINK-1], [F-UI-ENTRY-1], [F-WATCHDOG-1],
     [F-WATCHDOG-2], [F-DOC-REL-1]) pass gate-reviewer audit against design/uplink-telemetry-and-watchdog-spec.md
     with src/core/** pure, zero runtime npm deps, zero @earendil-works/pi-tui in core/store/runtime/activity/.mjs,
@@ -166297,7 +166297,7 @@ phases:
       - Findings / Gaps: none (blocking findings: 0)'
   - id: larva_0_9_1_uplink_telemetry_and_watchdog.release_v0_9_1
     name: Tag, Push, Publish GitHub Release v0.9.1 & Verify npm Publication
-    status: claimed
+    status: done
     description: "step_type: implementation\nrepo_change_policy: runtime_state_only\n\
       \nDeliver:\n- [F-DOC-REL-1] Execute the authorized `pi-larva` `0.9.1` release\
       \ from the gate-approved `main` commit without mutating repository files or\
@@ -166359,3 +166359,20 @@ phases:
     agent: devops-engineer
     claimed_by: devops-engineer
     claimed_at: '2026-12-11T22:01:47.171409Z'
+    done_at: '2026-12-11T22:13:56.119243+00:00'
+    evidence: '## Release Verification
+
+      - Released `main` commit & annotated tag `v0.9.1`: `fd41bb0f2b8b03a05486c82b5108849c3e1640f6`
+      (annotated tag `v0.9.1` object `f0c28912956a8fcd7c04d80fc4b95e913fe94c23`)
+
+      - Preflight (`git status`, `build --check-only`, `git diff --exit-code plugins/codex/`):
+      clean (exit 0)
+
+      - GitHub Release `v0.9.1`: https://github.com/Tefx/larva/releases/tag/v0.9.1
+
+      - `.github/workflows/publish.yml` run: https://github.com/Tefx/larva/actions/runs/48885836262
+      (`success`; all 4 `verify` jobs + `publish` passed)
+
+      - npm registry readback (`npm view pi-larva@0.9.1 version`): `0.9.1`
+
+      - Gaps: none'
