@@ -1021,7 +1021,8 @@ export class SubagentSupervisor {
     let captured: RunSnapshot[] | undefined;
     await this.#observe(() => {
       const done = (s: RunSnapshot) => matches(s) && (surface === "pi" || s.output_state !== "pending");
-      if (!bound.some(s => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done))) return false;
+      const settled = (s: RunSnapshot) => isTerminal(s.status) && (surface === "pi" || s.output_state !== "pending");
+      if (!bound.some(s => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done) || bound.every(settled))) return false;
       captured = structuredClone(bound); return true;
     }, start + timeout, signal, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : undefined);
     const runs = captured ?? structuredClone(bound);

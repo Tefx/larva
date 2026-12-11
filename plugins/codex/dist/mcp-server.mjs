@@ -11305,7 +11305,8 @@ var SubagentSupervisor = class {
     let captured;
     await this.#observe(() => {
       const done = (s) => matches2(s) && (surface === "pi" || s.output_state !== "pending");
-      if (!bound.some((s) => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done))) return false;
+      const settled = (s) => isTerminal(s.status) && (surface === "pi" || s.output_state !== "pending");
+      if (!bound.some((s) => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done) || bound.every(settled))) return false;
       captured = structuredClone(bound);
       return true;
     }, start + timeout, signal, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : void 0);
@@ -12410,7 +12411,8 @@ var app = String.raw`function (surface, modes, version) {
     // alone, as the authority for binding an epoch.
     const waitResult = toolInput.kind === 'wait' && !initialResult.isError &&
       typeof data?.ready === 'boolean' && typeof data.timed_out === 'boolean';
-    if (waitResult) waitOutcome = [data.ready ? 'Wait ready' : data.awaiting_input ? 'Wait returned for pending input' : 'Wait not ready',
+    if (waitResult) waitOutcome = [data.ready ? 'Wait ready' : data.awaiting_input ? 'Wait returned for pending input'
+      : data.timed_out ? 'Wait not ready' : 'Wait settled with no errors',
       data.timed_out && 'Timed out'].filter(Boolean).join(' · ');
     let snapshots = [];
     if (toolInput.kind === 'spawn' && pair(data) &&
@@ -13431,7 +13433,8 @@ function createMcpTools(supervisor, personas, maxMessageBytes2) {
       widgetUi,
       async (args, _, signal) => {
         const data = await supervisor.wait(args, "mcp", signal);
-        return result(data, `${data.ready ? "Wait ready" : "Wait not ready"}${data.timed_out ? " (timed out)" : ""}; ${data.runs.length} run snapshots.`);
+        const outcome = data.ready ? `Wait ready${data.timed_out ? " (timed out)" : ""}` : data.awaiting_input ? "Wait returned for pending input" : data.timed_out ? "Wait not ready (timed out)" : "Wait settled with no errors";
+        return result(data, `${outcome}; ${data.runs.length} run snapshots.`);
       }
     ),
     tool(

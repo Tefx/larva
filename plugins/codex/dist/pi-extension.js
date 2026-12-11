@@ -7866,12 +7866,15 @@ function fleetView(view, d, args, wait, partial, width) {
   if (wait) {
     const mode = args.return_when === "any" || args.return_when === "first_error" ? args.return_when : "all";
     const ready = runs.filter((run) => waitStatusMatches(run.status, mode)).length;
+    const awaitingInput = paused.length > 0 || d.awaiting_input === true;
+    const noErrors = !partial && d.ready === false && d.timed_out === false && !awaitingInput && runs.length > 0 && runs.every((run) => isTerminal(run.status));
     view.add(join(
       partial && "Waiting\u2026",
       args.timeout_ms === 0 && "Snapshot",
       d.ready === true && "Ready",
       d.timed_out === true && "Timed out",
-      (paused.length > 0 || d.awaiting_input === true) && "Awaiting input",
+      awaitingInput && "Awaiting input",
+      noErrors && "No errors",
       `${ready}/${runs.length} ready`
     ), "warning");
     const observedAt = Date.parse(str(d.observed_at));
@@ -12995,7 +12998,8 @@ var SubagentSupervisor = class {
     let captured;
     await this.#observe(() => {
       const done = (s) => matches3(s) && (surface === "pi" || s.output_state !== "pending");
-      if (!bound.some((s) => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done))) return false;
+      const settled = (s) => isTerminal(s.status) && (surface === "pi" || s.output_state !== "pending");
+      if (!bound.some((s) => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done) || bound.every(settled))) return false;
       captured = structuredClone(bound);
       return true;
     }, start + timeout, signal, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : void 0);

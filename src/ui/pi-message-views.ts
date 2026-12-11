@@ -164,8 +164,10 @@ function fleetView(view: Layout, d: Fields, args: Fields, wait: boolean, partial
   if (wait) {
     const mode = args.return_when === "any" || args.return_when === "first_error" ? args.return_when : "all";
     const ready = runs.filter(run => waitStatusMatches(run.status, mode)).length;
+    const awaitingInput = paused.length > 0 || d.awaiting_input === true;
+    const noErrors = !partial && d.ready === false && d.timed_out === false && !awaitingInput && runs.length > 0 && runs.every(run => isTerminal(run.status));
     view.add(join(partial && "Waiting…", args.timeout_ms === 0 && "Snapshot", d.ready === true && "Ready", d.timed_out === true && "Timed out",
-      (paused.length > 0 || d.awaiting_input === true) && "Awaiting input", `${ready}/${runs.length} ready`), "warning");
+      awaitingInput && "Awaiting input", noErrors && "No errors", `${ready}/${runs.length} ready`), "warning");
     const observedAt = Date.parse(str(d.observed_at));
     view.group([...paused, ...active.filter(({ run }) => run.status !== "awaiting_input")], 5,
       ({ run, id }) => runView(view, run, id, true, observedAt));

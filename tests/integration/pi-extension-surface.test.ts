@@ -1301,6 +1301,11 @@ process.stdin.pipe(peer);`);
       assert.ok(frame.details.runs.every(run => !("result_text" in run || "result_preview" in run || "full_output_artifact" in run)));
     }
   }
+  const firstError = { task_ids: [sibling.taskId], return_when: "first_error", timeout_ms: 0 };
+  const noError = await wait.execute("first-error", firstError, abort.signal, update, f.ctx);
+  assert.deepEqual([noError.details.ready, noError.details.timed_out], [false, false]);
+  assert.match(nativeTool(f, "larva_subagent_wait", firstError, noError).collapsed, /Snapshot · No errors · 0\/1 ready/);
+  assert.doesNotMatch(nativeTool(f, "larva_subagent_wait", firstError, noError, true).collapsed, /No errors/);
   const counts = [startupWait.frames.length, evictionWait.frames.length];
   assert.equal((await spawnRun("bob", true)).status, "success");
   assert.deepEqual([startupWait.frames.length, evictionWait.frames.length], counts);

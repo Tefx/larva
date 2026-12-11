@@ -845,24 +845,34 @@ test("production preload projects stream frames and delivers exact oversized cur
   assert.deepEqual(await s.readRunTextSlice({ ...tail, source_version }), { state: "unavailable" });
 }));
 
-test("wait any and first_error do not block behind a sibling's artifact write", { timeout: 5000 }, () => fixture(async f => {
+for (const aborted of [false, true]) test(`first_error with a pending artifact and a ${aborted ? "cancelled" : "successful"} sibling`, { timeout: 5000 }, () => fixture(async f => {
   const pending = Promise.withResolvers<void>();
   const s = f.make({ writeOutput: async (_, text) => {
     if (text === "held") await pending.promise;
     return { output_state: "inline", result_text: text };
   } });
   try {
-    f.hook.command = (q, _, reply) => { if (q.type === "get_last_assistant_text") { reply({ text: "held" }); return true; } };
+    f.hook.command = (q, peer, reply) => { if (peer === f.peers[0] && q.type === "get_last_assistant_text") { reply({ text: "held" }); return true; } };
     const a = await f.spawn({}, s), b = await f.spawn({}, s);
     f.peers[0].emit({ type: "agent_settled", aborted: false });
     assert.ok((await s.wait({ task_ids: [a.task_id] }, "pi")).ready);
-    f.peers[1].emit({ type: "agent_settled", aborted: true });
-    for (const return_when of ["any", "first_error"] as const) {
-      const result = await s.wait({ task_ids: [a.task_id, b.task_id], return_when, timeout_ms: 3000 });
-      assert.equal(result.runs[0].output_state, "pending");
-      assert.equal(result.terminal_outputs[b.task_id].status, "cancelled");
-      assert.equal(result.terminal_outputs[b.task_id].output_state, "inline");
+    const task_ids = [a.task_id, b.task_id];
+    const firstError = { task_ids, return_when: "first_error" as const, timeout_ms: 3000 };
+    const waiting = s.wait(firstError);
+    f.peers[1].emit({ type: "agent_settled", aborted });
+    const any = await s.wait({ task_ids, return_when: "any" });
+    assert.deepEqual([any.ready, any.timed_out, any.terminal_outputs[a.task_id].output_state], [true, false, "pending"]);
+    if (!aborted) {
+      const expired = await s.wait({ ...firstError, timeout_ms: 20 });
+      assert.deepEqual(expired.runs.map(run => run.status), ["success", "success"]);
+      assert.deepEqual([expired.ready, expired.timed_out, expired.terminal_outputs[a.task_id].output_state], [false, true, "pending"]);
+      pending.resolve();
     }
+    const result = await waiting;
+    assert.deepEqual([result.ready, result.timed_out], [aborted, false]);
+    assert.equal(result.terminal_outputs[a.task_id].output_state, aborted ? "pending" : "inline");
+    assert.equal(result.terminal_outputs[b.task_id].status, aborted ? "cancelled" : "success");
+    assert.equal(result.terminal_outputs[b.task_id].output_state, "inline");
   } finally { pending.resolve(); }
 }));
 
@@ -909,7 +919,8 @@ test("an artifact write failure is not a first_error execution failure", () => f
   const s = f.make({ writeOutput: async () => { throw new Error("storage error"); } });
   const a = await f.spawn({}, s); f.peers[0].emit({ type: "agent_settled", aborted: false });
   const w = await s.wait({ task_ids: [a.task_id], return_when: "any" }); assert.equal(w.runs[0].output_state, "delivery_failed");
-  const first = await s.wait({ task_ids: [a.task_id], return_when: "first_error", timeout_ms: 0 }); assert.equal(first.ready, false); assert.equal(first.runs[0].status, "success");
+  const first = await s.wait({ task_ids: [a.task_id], return_when: "first_error", timeout_ms: 0 });
+  assert.deepEqual([first.ready, first.timed_out, first.runs[0].status], [false, false, "success"]);
 }));
 
 test("unconfirmed descendant cleanup preserves lease and capsule evidence without interrupting another run", () => fixture(async f => {

@@ -825,6 +825,27 @@ test("MCP panel pages disk sessions and merges live epochs into active and recen
   });
 }));
 
+test("MCP first_error returns settled outputs when the last live sibling succeeds", () => fixture(async f => {
+  await withServer(f, await f.bundle(), async c => {
+    const spawn = (task: string, wait_for_completion: boolean) => c.call("larva_subagent", { ...input, cwd: f.work, task, wait_for_completion });
+    const first = await spawn("complete-first", true), last = await spawn("last", false);
+    const task_ids = [first.structuredContent.task_id, last.structuredContent.task_id];
+    const wait = (timeout_ms: number) => c.call("larva_subagent_wait", { task_ids, return_when: "first_error", timeout_ms });
+    const waiting = wait(60_000);
+    const expired = await wait(25);
+    assert.deepEqual(expired.structuredContent.runs.map((run: { status: string }) => run.status), ["success", "running"]);
+    assert.deepEqual([expired.structuredContent.ready, expired.structuredContent.timed_out], [false, true]);
+    assert.equal(expired.content[0].text, "Wait not ready (timed out); 2 run snapshots.");
+    process.kill(Number(await readFile(`${task_ids[1]}.pid`, "utf8")), "SIGUSR2");
+    const result = await waiting;
+    assert.equal(result.content[0].text, "Wait settled with no errors; 2 run snapshots.");
+    const { ready, timed_out, terminal_outputs } = result.structuredContent;
+    assert.deepEqual([ready, timed_out], [false, false]);
+    assert.deepEqual(task_ids.map(id => [terminal_outputs[id].status, terminal_outputs[id].output_state, terminal_outputs[id].result_text]),
+      [["success", "inline", "result: complete-first"], ["success", "inline", "result: last"]]);
+  });
+}));
+
 test("MCP wait applies one deadline to readiness and output; panel pins and evicts by run epoch", { timeout: 18_000 }, () => fixture(async f => {
   await withServer(f, await f.bundle(), async c => {
     const call = async (name: string, args: object) => {
@@ -1001,7 +1022,7 @@ test("root CLI executes commands and reserves MCP stdout for JSON-RPC", () => fi
     const live = await c.call("larva_subagent", { ...input, cwd: f.work });
     assert.equal(live.structuredContent.status, "accepted");
     const pending = c.call("larva_subagent_wait", {
-      task_ids: [completed.structuredContent.task_id], return_when: "first_error", timeout_ms: 86_400_000,
+      task_ids: [completed.structuredContent.task_id, live.structuredContent.task_id], return_when: "first_error", timeout_ms: 86_400_000,
     });
     const disconnected = assert.rejects(pending, /MCP exited \(0\/null\)/);
     assert.deepEqual((await c.request("ping")).result, {});

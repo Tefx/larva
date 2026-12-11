@@ -311,7 +311,8 @@ const app = String.raw`function (surface, modes, version) {
     // alone, as the authority for binding an epoch.
     const waitResult = toolInput.kind === 'wait' && !initialResult.isError &&
       typeof data?.ready === 'boolean' && typeof data.timed_out === 'boolean';
-    if (waitResult) waitOutcome = [data.ready ? 'Wait ready' : data.awaiting_input ? 'Wait returned for pending input' : 'Wait not ready',
+    if (waitResult) waitOutcome = [data.ready ? 'Wait ready' : data.awaiting_input ? 'Wait returned for pending input'
+      : data.timed_out ? 'Wait not ready' : 'Wait settled with no errors',
       data.timed_out && 'Timed out'].filter(Boolean).join(' · ');
     let snapshots = [];
     if (toolInput.kind === 'spawn' && pair(data) &&

@@ -82,7 +82,10 @@ export function createMcpTools(supervisor: SubagentSupervisor, personas: Persona
     tool<SubagentWaitToolInput>("larva_subagent_wait", "Observe exact run instances without consuming their outputs.",
       commonToolSchemas.larva_subagent_wait, widgetUi, async (args, _, signal) => {
         const data = await supervisor.wait(args, "mcp", signal);
-        return result(data, `${data.ready ? "Wait ready" : "Wait not ready"}${data.timed_out ? " (timed out)" : ""}; ${data.runs.length} run snapshots.`);
+        const outcome = data.ready ? `Wait ready${data.timed_out ? " (timed out)" : ""}`
+          : data.awaiting_input ? "Wait returned for pending input"
+          : data.timed_out ? "Wait not ready (timed out)" : "Wait settled with no errors";
+        return result(data, `${outcome}; ${data.runs.length} run snapshots.`);
       }),
     tool<SubagentStatusToolInput>("larva_subagent_status", "Inspect an exact task or list active, recent, or recorded sessions.",
       statusSchema, widgetUi, async args => {

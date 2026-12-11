@@ -424,6 +424,18 @@ test("a wait without snapshots remains unbound after its result", async () => {
   assert.deepEqual(app.calls(panelTool), []);
 });
 
+test("first_error widget distinguishes all-success settlement from timeout", async () => {
+  for (const timed_out of [true, false]) {
+    const app = mount(renderCodexWidgetHtml());
+    await app.init(["inline", "fullscreen"]);
+    app.input({ task_ids: [id], return_when: "first_error" });
+    const output_state = timed_out ? "pending" : "inline";
+    app.result({ ready: false, timed_out, runs: [run({ status: "success", phase: "success", output_state })] });
+    assert.match(app.text, timed_out ? /Wait not ready · Timed out/ : /Wait settled with no errors/);
+    app.teardown();
+  }
+});
+
 test("paused spawn and wait receipts pin their epoch and show pending input before refresh", async () => {
   const pending_input = { uplink_id: "question-2", message: "Use the <em>existing</em> fixture?", created_at: "2026-01-01T00:00:03Z" };
   const pause = { task_id: id, run_epoch: "old", cwd: "/repo", status: "awaiting_input", phase: "awaiting_input", pending_input } as const;
