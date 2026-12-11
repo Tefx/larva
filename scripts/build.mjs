@@ -56,7 +56,10 @@ function validateManifest(pkg) {
     || !Array.isArray(files) || files.length !== 3 || !["dist/", "README.md", "LICENSE"].every(file => files.includes(file))
     || pkg.peerDependencies?.[tui] !== "*" || Object.keys(pkg.peerDependencies).length !== 1
     || (pkg.dependencies !== undefined && Object.keys(pkg.dependencies).length !== 0)
-    || (pkg.optionalDependencies !== undefined && Object.keys(pkg.optionalDependencies).length !== 0)) {
+    || (pkg.optionalDependencies !== undefined && Object.keys(pkg.optionalDependencies).length !== 0)
+    || pkg.repository?.type !== "git"
+    || pkg.repository?.url !== "git+https://github.com/Tefx/larva.git"
+    || pkg.repository?.directory !== undefined) {
     throw new Error("package.json does not match the Larva package contract.");
   }
 }

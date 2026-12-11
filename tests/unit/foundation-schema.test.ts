@@ -411,6 +411,9 @@ test("build check validates the repository and accepts a tree with no runtime en
   for (const invalidMetadata of [
     { dependencies: { example: "1.0.0" } },
     { devDependencies: { ...manifest.devDependencies, esbuild: "^0.28.2" } },
+    { repository: { type: "git" } },
+    { repository: { type: "git", url: "https://github.com/Tefx/larva.git" } },
+    { repository: { type: "git", url: "git+https://github.com/Tefx/larva.git", directory: "packages/larva" } },
   ]) {
     fixture.write("package.json", JSON.stringify({ ...manifest, ...invalidMetadata }));
     const invalid = runBuild(fixture.path, "--check-only");
