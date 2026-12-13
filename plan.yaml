@@ -167465,7 +167465,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_native_id_replay
     name: 'Repair F1-NATIVE-ID-REPLAY: Cross-API Native Wait Declaration/Result Pairing
       in requestBodies ([R2], [P1])'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve DELTA Gate blocking finding `F1-NATIVE-ID-REPLAY`\
       \ (`REPAIR_REGRESSION`, `[R2]`, `[P1]` at `a6602151`) per `software-architect`\
@@ -167532,3 +167532,39 @@ phases:
     agent: senior-engineer
     claimed_by: senior-engineer
     claimed_at: '2026-12-13T20:53:08.105208Z'
+    done_at: '2026-12-13T21:04:08.666658+00:00'
+    evidence: 'Committed on main at b408d23654df356d2e55a6a5047f21bdc7af79e9 (0-byte
+      diff vs worktree commit; plugins/codex/dist/pi-extension.js regenerated under
+      physical checkout-local node_modules/ with zero ../../../node_modules/yaml/
+      labels).
+
+      Implemented PIVOT_PI_DOWN ruling (local:sig_3966e2546c0540bcab93f2023219c4bc)
+      in src/pi-extension.ts:163-325:
+
+      - projectedBodies collects ordered non-error/non-aborted assistant larva_subagent_wait
+      call IDs alongside projected sources.
+
+      - waitBindings correlates wire larva_subagent_wait declarations with branch
+      waitIds within the single valid conversation container (messages, input, contents,
+      context.messages) without replicating all-tool/OAuth parsing or provider ID-normalizer
+      engines.
+
+      - Preserves unambiguous direct-ID matching when no declarations are present,
+      while rejecting truncation collisions (even on exact ID hits), crossed anchors,
+      duplicate renamed wire IDs, incomplete/missing declarations, moved bodies, and
+      conflicting non-wait tool IDs.
+
+      Verified in isolated worktree after commit:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build && git diff --exit-code plugins/codex/ -> exit 0
+
+      - node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts
+      -> 71 passed, 0 failed, 0 skipped
+
+      - PROBE_FIXTURE=$PWD node --test /tmp/larva-review/gate-a6602151-virtual-route.mjs
+      -> 3 passed, 0 failed (including real Pi 1.8.0 53->40 char cross-API replay
+      settling inFlightTotal 1->0 with zero duplicate callbacks)
+
+      - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
