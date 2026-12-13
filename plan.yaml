@@ -167373,7 +167373,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_pi_messages_container
     name: 'Repair: Support Pi Native pi-messages payload.context.messages Container
       in requestBodies ([R2], [P1])'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve `verify_runtime` blocking finding on\
       \ Pi 1.8.0's built-in `pi-messages` API (`R2`, `P1`: `DISPROVEN` in `/tmp/larva-review/verify_runtime.report.json`,\
@@ -167433,3 +167433,5 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     agent: software-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T20:28:03.520246Z'
