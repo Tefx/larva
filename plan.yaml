@@ -166647,7 +166647,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.pi_ui_and_docs
     name: 'Wave 2B: Pi Wait TUI Execution/Output Views & Architecture/Guide Documentation
       ([P3])'
-    status: claimed
+    status: done
     description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
       Deliver:\n- [P3 UI] src/ui/pi-message-views.ts (lines 149-182, 286) & src/ui/pi-subagent-console-tui.ts\
       \ (preserve workbench): Update Pi `wait` TUI rendering to explicitly distinguish\
@@ -166711,6 +166711,31 @@ phases:
     agent: frontend-engineer
     claimed_by: frontend-engineer
     claimed_at: '2026-12-13T17:47:00.275321Z'
+    done_at: '2026-12-13T17:54:09.215624+00:00'
+    evidence: 'Committed on main at a999c167eb4cd42394f6263131a3d55f0db8a378 (0-byte
+      diff vs worktree commit).
+
+      Verified in isolated worktree:
+
+      - npm run build:dist -> exit 0
+
+      - npm run typecheck -> exit 0
+
+      - node scripts/build.mjs --check-only -> exit 0
+
+      - node --test tests/unit/codex-ui-and-plugin.test.ts -> 32 passed, 1 failed
+      (expected Wave 3 plugins/codex/dist/child-rpc-preload.mjs parity mismatch because
+      plugins/codex/** is blocked until consolidate_and_e2e), 1 skipped (LARVA_TEST_CHROME
+      unset); both new Pi wait L0/L1 rendering tests passed.
+
+      - node --test tests/integration/pi-extension-surface.test.ts (targeted UI assertions)
+      -> 3 passed, 0 failed.
+
+      Implemented [P3] UI & user-facing delivery docs: src/ui/pi-message-views.ts
+      separates Execution vs Output states (pending/inline/artifactized/delivery_failed/evicted),
+      renders expandable terminal text / artifact entrypoint / diagnostics / cross-target
+      ask_unblock while preserving L0/L1/L2 & 5-tab console; updated design/larva-0.9-architecture.md,
+      docs/, README.md cleanly without RSI external adapter/essay bloat.'
   - id: larva_0_9_wait_callback_settlement.consolidate_and_e2e
     name: 'Wave 3: Cross-Branch Consolidation, Controlled Real-Pi E2E Verification
       & Build/Codex Parity'
