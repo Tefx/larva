@@ -166378,7 +166378,7 @@ phases:
       - Gaps: none'
 - id: larva_0_9_wait_callback_settlement
   name: Larva 0.9 Wait/Callback Output Settlement, Proactive Wake & Pi Surface Simplification
-  status: in_progress
+  status: done
   gate: 'All Tier 2 P0 binding requirements [R1]-[R3] and [P1]-[P3] verified on committed
     HEAD: npm run typecheck, full node --test suite, npm run build, git diff --exit-code
     plugins/codex/, clean-package smoke test, pure src/core/** and zero @earendil-works/pi-tui
@@ -167044,7 +167044,7 @@ phases:
       parity checks (49/49 black-box checks across unchanged surfaces).'
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
-    status: claimed
+    status: done
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Independent FULL Convergence Gate on committed HEAD (read-only; emits `gate.report.v2`),\
       \ consuming `verify_runtime` and `verify_public_surface` evidence plus direct\
@@ -167148,6 +167148,27 @@ phases:
     agent: gate-reviewer
     claimed_by: gate-reviewer
     claimed_at: '2026-12-13T21:36:09.469667Z'
+    done_at: '2026-12-13T21:38:10.061170+00:00'
+    evidence: 'Validated gate.report.v2 (/tmp/larva-review/gate.report.json -> PASS,
+      evidence_disposition: POSITIVE_GATE_EVIDENCE, valid: true, binding_checked:
+      true, errors: []) bound to git:2781f73c139ef48a57597022cb7e20fa5ec3ed10 (review_kind:
+      PHASE_GATE, review_mode: DELTA).
+
+      - All 7 scoped requirements (R1, R2, R3, P1, P2, P3, GATE) PROVEN, 0 blocking
+      findings.
+
+      - Confirmed 58c3ffc0..2781f73c non-plan diff is empty; verified both paired
+      and swapped F1-REPEATED-WAIT-ALIAS-SWAP observations satisfy all 6 narrow equivalence
+      boundary preconditions (local:sig_3af6071ece4240dfb8de121a52a2b9e0) without
+      altering or fake-passing historical probes (/tmp/larva-review/gate.prior.58c3ffc0.json,
+      gate-58c3ffc0-repeated-wait.log, gate-58c3ffc0-wait-observation-equivalence.log
+      preserved).
+
+      - Preserved F1-NATIVE-ID-REPLAY (3/3) and F1-RENAMED-WAIT-SWAP (3/3) closures,
+      plus warnings for F1-PROVIDER-STAGE, F1-PROVIDER-STAGE-CALLBACK, and F1-REPEATED-WAIT-ALIAS-SWAP
+      (NOT_APPLICABLE under narrow equivalence boundary).
+
+      - Token/cost savings remain UNPROVEN (not measured in isolated loopback fixture).'
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
     status: done
