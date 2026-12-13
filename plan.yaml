@@ -166889,19 +166889,51 @@ phases:
       \ or earlier `before_provider_request` handlers), normal controlled provider\
       \ tests, error/abort recovery (`agent_before_settle` abort, HTTP 400, etc.),\
       \ exact `inFlightTotal`, per-item identity, or any loss observed under a managed\
-      \ default extension combination.\n\nBoundary:\n- Owner: integration-verifier.\
-      \ Repo: /Users/tefx/Projects/larva (read-only; zero repo edits, zero host `~/.larva`\
-      \ or `~/.pi/agent/settings.json` mutation, zero paid LLM calls, zero publish/push).\n\
-      - scope.allowed_paths: []\n- scope.blocked_paths: [\"plan.yaml\", \"src/**\"\
-      , \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\", \"package.json\"\
-      , \"tsconfig.json\"]\n\nAdmit:\n- Reproducible command receipts, exit codes,\
-      \ clean-package smoke transcript, and controlled real-Pi verification evidence\
-      \ (provider requests, branch JSONL, per-item output across TUI/RPC/`pi -p`/JSON\
-      \ + MCP parity; unverified token/cost marked `UNPROVEN`) reported in `verifier.report.v2`,\
-      \ evaluated under the narrow `SCOPE_BOUNDARY_CLOSE` exclusion above without\
-      \ suppressing the preserved `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
-      \ observation.\n\nRecovery:\n- Report any failing invariant with minimal counterexample\
-      \ and exact command/transcript evidence without modifying repo files."
+      \ default extension combination.\n\nNarrow Equivalence Boundary (INTERNAL_CONTRACT_REPAIR\
+      \ + SCOPE_BOUNDARY_CLOSE — software-architect ruling `local:sig_3af6071ece4240dfb8de121a52a2b9e0`):\n\
+      - Exclude ONLY: Recovering the erased historical permutation between two or\
+      \ more unanchored, opaquely renamed, equal-argument `larva_subagent_wait` invocations\
+      \ (`sameWait`: identical ordered `task_ids`, `return_when`, and `timeout_ms`)\
+      \ whose original `toolCallId`s were all stripped by an earlier transform, strictly\
+      \ when ALL preconditions hold:\n  1. Genuine selected-branch / valid candidate;\n\
+      \  2. Exact complete terminal result body, `task_id`, and `run_epoch`;\n  3.\
+      \ Valid unique wire declaration-result pairing (zero declaration/wire-ID collisions);\n\
+      \  4. Matching structured wait request arguments (`sameWait`);\n  5. Zero conflicting\
+      \ exact anchors; and\n  6. Normal settlement (`inFlightTotal` retires properly\
+      \ with delivered exact result).\n- Grounded Distinction & Preserved Artifacts:\n\
+      \  - `/tmp/larva-review/gate-58c3ffc0-wait-observation-equivalence.mjs` proved\
+      \ `deepStrictEqual` structural equivalence of the complete provider payload\
+      \ at Larva's public `before_provider_request` hook between (A) keeping equal-arg\
+      \ declarations in original order with opaque aliases and swapping their outputs\
+      \ vs. (B) reordering the intact `(declaration, result)` pairs and assigning\
+      \ the same opaque aliases.\n  - Keep the original `F1-REPEATED-WAIT-ALIAS-SWAP`\
+      \ artifacts (`/tmp/larva-review/gate.prior.58c3ffc0.json`, `/tmp/larva-review/gate-58c3ffc0-repeated-wait.log`,\
+      \ `/tmp/larva-review/gate-58c3ffc0-wait-observation-equivalence.log`) visible\
+      \ as preserved observations; distinguish the old ordinal-expectation assertion\
+      \ (which even forces an unnecessary extra callback turn on the unswapped `paired`\
+      \ path) from the effective per-run-instance delivery contract (`[R2]`, `[P1]`),\
+      \ without altering the old probe to fake a PASS.\n- Non-Exempted Scope (all\
+      \ observable mismatches stay blocking): Does NOT broadly exempt earlier hooks,\
+      \ equal arguments, or renames. Different wait requests/arguments (e.g. `F1-RENAMED-WAIT-SWAP`),\
+      \ direct anchor conflicts, wire-ID collisions, missing/altered/swapped bodies\
+      \ across distinct requests, wrong `run_epoch`, metadata/prediction/non-conversation\
+      \ decoys, multi-container ambiguity, abnormal settlement, and prior real counterexamples\
+      \ (`F1-NATIVE-ID-REPLAY`, `F1-RENAMED-WAIT-SWAP`) remain strictly blocking.\n\
+      \nBoundary:\n- Owner: integration-verifier. Repo: /Users/tefx/Projects/larva\
+      \ (read-only; zero repo edits, zero host `~/.larva` or `~/.pi/agent/settings.json`\
+      \ mutation, zero paid LLM calls, zero publish/push).\n- scope.allowed_paths:\
+      \ []\n- scope.blocked_paths: [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\"\
+      , \"design/**\", \"plugins/**\", \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n\
+      - Reproducible command receipts, exit codes, clean-package smoke transcript,\
+      \ and controlled real-Pi verification evidence (provider requests, branch JSONL,\
+      \ per-item output across TUI/RPC/`pi -p`/JSON + MCP parity; unverified token/cost\
+      \ marked `UNPROVEN`) reported in `verifier.report.v2`, evaluated under the narrow\
+      \ `SCOPE_BOUNDARY_CLOSE` exclusion (`local:sig_f99e9396c1da4d84a26cd9db17950392`)\
+      \ and Narrow Equivalence Boundary (`local:sig_3af6071ece4240dfb8de121a52a2b9e0`)\
+      \ above without suppressing the preserved `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
+      \ or `F1-REPEATED-WAIT-ALIAS-SWAP` observations.\n\nRecovery:\n- Report any\
+      \ failing invariant with minimal counterexample and exact command/transcript\
+      \ evidence without modifying repo files."
     verification: npm run typecheck && npm test && npm run build && git diff --exit-code
       plugins/codex/
     evidence_template: '`verifier.report.v2` with exact command receipts (`typecheck`,
@@ -167018,18 +167050,49 @@ phases:
       \ or earlier `before_provider_request` handlers), normal controlled provider\
       \ tests, error/abort recovery (`agent_before_settle` abort, HTTP 400, etc.),\
       \ exact `inFlightTotal`, per-item identity, or any loss observed under a managed\
-      \ default extension combination.\n\nBoundary:\n- Owner: gate-reviewer. Repo:\
-      \ /Users/tefx/Projects/larva (read-only; zero repo edits).\n- scope.allowed_paths:\
-      \ []\n- scope.blocked_paths: [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\"\
-      , \"design/**\", \"plugins/**\", \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n\
-      - `gate.report.v2` verdict (`PASS` or `FAIL` with exact file:line blocking findings)\
-      \ anchored to the same committed `HEAD` as `verify_runtime` and `verify_public_surface`,\
-      \ evaluated under the narrow `SCOPE_BOUNDARY_CLOSE` exclusion above without\
-      \ suppressing the preserved `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
-      \ observation.\n\nRecovery:\n- On `FAIL`, orchestrator defers all peer terminal\
-      \ steps (`verify_runtime`, `verify_public_surface`, `gate`) together back to\
-      \ `PENDING` and schedules bounded repair step(s) ahead of them without reopening\
-      \ completed `DONE` steps."
+      \ default extension combination.\n\nNarrow Equivalence Boundary (INTERNAL_CONTRACT_REPAIR\
+      \ + SCOPE_BOUNDARY_CLOSE — software-architect ruling `local:sig_3af6071ece4240dfb8de121a52a2b9e0`):\n\
+      - Exclude ONLY: Recovering the erased historical permutation between two or\
+      \ more unanchored, opaquely renamed, equal-argument `larva_subagent_wait` invocations\
+      \ (`sameWait`: identical ordered `task_ids`, `return_when`, and `timeout_ms`)\
+      \ whose original `toolCallId`s were all stripped by an earlier transform, strictly\
+      \ when ALL preconditions hold:\n  1. Genuine selected-branch / valid candidate;\n\
+      \  2. Exact complete terminal result body, `task_id`, and `run_epoch`;\n  3.\
+      \ Valid unique wire declaration-result pairing (zero declaration/wire-ID collisions);\n\
+      \  4. Matching structured wait request arguments (`sameWait`);\n  5. Zero conflicting\
+      \ exact anchors; and\n  6. Normal settlement (`inFlightTotal` retires properly\
+      \ with delivered exact result).\n- Grounded Distinction & Preserved Artifacts:\n\
+      \  - `/tmp/larva-review/gate-58c3ffc0-wait-observation-equivalence.mjs` proved\
+      \ `deepStrictEqual` structural equivalence of the complete provider payload\
+      \ at Larva's public `before_provider_request` hook between (A) keeping equal-arg\
+      \ declarations in original order with opaque aliases and swapping their outputs\
+      \ vs. (B) reordering the intact `(declaration, result)` pairs and assigning\
+      \ the same opaque aliases.\n  - Keep the original `F1-REPEATED-WAIT-ALIAS-SWAP`\
+      \ artifacts (`/tmp/larva-review/gate.prior.58c3ffc0.json`, `/tmp/larva-review/gate-58c3ffc0-repeated-wait.log`,\
+      \ `/tmp/larva-review/gate-58c3ffc0-wait-observation-equivalence.log`) visible\
+      \ as preserved observations; distinguish the old ordinal-expectation assertion\
+      \ (which even forces an unnecessary extra callback turn on the unswapped `paired`\
+      \ path) from the effective per-run-instance delivery contract (`[R2]`, `[P1]`),\
+      \ without altering the old probe to fake a PASS.\n- Non-Exempted Scope (all\
+      \ observable mismatches stay blocking): Does NOT broadly exempt earlier hooks,\
+      \ equal arguments, or renames. Different wait requests/arguments (e.g. `F1-RENAMED-WAIT-SWAP`),\
+      \ direct anchor conflicts, wire-ID collisions, missing/altered/swapped bodies\
+      \ across distinct requests, wrong `run_epoch`, metadata/prediction/non-conversation\
+      \ decoys, multi-container ambiguity, abnormal settlement, and prior real counterexamples\
+      \ (`F1-NATIVE-ID-REPLAY`, `F1-RENAMED-WAIT-SWAP`) remain strictly blocking.\n\
+      \nBoundary:\n- Owner: gate-reviewer. Repo: /Users/tefx/Projects/larva (read-only;\
+      \ zero repo edits).\n- scope.allowed_paths: []\n- scope.blocked_paths: [\"plan.yaml\"\
+      , \"src/**\", \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\", \"package.json\"\
+      , \"tsconfig.json\"]\n\nAdmit:\n- `gate.report.v2` verdict (`PASS` or `FAIL`\
+      \ with exact file:line blocking findings) anchored to the same committed `HEAD`\
+      \ as `verify_runtime` and `verify_public_surface`, evaluated under the narrow\
+      \ `SCOPE_BOUNDARY_CLOSE` exclusion (`local:sig_f99e9396c1da4d84a26cd9db17950392`)\
+      \ and Narrow Equivalence Boundary (`local:sig_3af6071ece4240dfb8de121a52a2b9e0`)\
+      \ above without suppressing the preserved `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
+      \ or `F1-REPEATED-WAIT-ALIAS-SWAP` observations.\n\nRecovery:\n- On `FAIL`,\
+      \ orchestrator defers all peer terminal steps (`verify_runtime`, `verify_public_surface`,\
+      \ `gate`) together back to `PENDING` and schedules bounded repair step(s) ahead\
+      \ of them without reopening completed `DONE` steps."
     verification: Direct diff audit of 94eb6600e3a22a5486741baf11a05a1c99b8ef66..HEAD
       + peer verify_runtime and verify_public_surface receipts against [R1]-[P3],
       [Gate], and AGENTS.md invariants
