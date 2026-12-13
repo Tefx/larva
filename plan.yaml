@@ -166918,6 +166918,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
+    - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
@@ -166969,6 +166970,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
+    - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
@@ -167039,6 +167041,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
+    - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
@@ -167367,3 +167370,66 @@ phases:
 
       - Note: Pi''s pi-messages serializer uses nested payload.context.messages and
       fails closed without unsupported delivery credit.'
+  - id: larva_0_9_wait_callback_settlement.repair_pi_messages_container
+    name: 'Repair: Support Pi Native pi-messages payload.context.messages Container
+      in requestBodies ([R2], [P1])'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve `verify_runtime` blocking finding on\
+      \ Pi 1.8.0's built-in `pi-messages` API (`R2`, `P1`: `DISPROVEN` in `/tmp/larva-review/verify_runtime.report.json`,\
+      \ bound to `git:3d8fe580bfa1c1d38d8932ed03689a5d45de00af`):\n  1. `[R2]/[P1]\
+      \ src/pi-extension.ts:requestBodies` — Support Pi's native `pi-messages` single\
+      \ conversation container `payload.context.messages` (`{ model, context: { systemPrompt?,\
+      \ messages, tools? }, options }`) for wait tool-result correlation (`toolCallId`)\
+      \ and `larva-subagent-result` callback correlation (`user`/`custom` conversation\
+      \ slots). Continue to fail closed when multiple conversation containers coexist\
+      \ (e.g., `{ messages, context: { messages } }`, `{ input, context: { messages\
+      \ } }`, `{ contents, context: { messages } }`) and continue to reject non-conversation/non-source\
+      \ slots (`metadata`, `prediction`, `context.systemPrompt`, `system`, `developer`,\
+      \ `assistant`, and mismatched/other-tool slots). Preserve public hooks only,\
+      \ `Fleet.callbacks` as single authority, and existing `SCOPE_BOUNDARY_CLOSE`\
+      \ scope.\n  2. `tests/integration/pi-extension-surface.test.ts` & `tests/e2e/pi-rpc.test.ts`\
+      \ — Add integration tests for `payload.context.messages` positive wait/callback\
+      \ matching, multi-container fail-closed rejection, and non-source decoy rejection;\
+      \ add real-Pi 1.8.0 `pi-messages` E2E regressions (zero third-party hooks) covering\
+      \ positive-budget `wait` substitution and independent `larva-subagent-result`\
+      \ callback retirement, asserting `inFlightTotal` settles `1 -> 0` with zero\
+      \ duplicate callback requests.\n  3. `plugins/codex/dist/**` — Rebuild under\
+      \ physical checkout-local `node_modules/` (never a parent-worktree symlink)\
+      \ so `npm run build && git diff --exit-code plugins/codex/` exits 0 with `node_modules/yaml/`\
+      \ labels, zero `../../../node_modules/yaml/` labels, and zero `@earendil-works/pi-tui`\
+      \ references in `.mjs` bundles.\n\nImplementation Notes (Non-Binding):\n- Inspect\
+      \ `node_modules/@earendil-works/pi-ai/dist/api/pi-messages.js` (`payload = {\
+      \ model, context, options }`) and `src/pi-extension.ts:192-254` so `payload.context.messages`\
+      \ participates in the single-container check and Pi-native message slot matching\
+      \ (`role: \"toolResult\"` with `toolName: \"larva_subagent_wait\"` and `!isError`,\
+      \ plus `role: \"user\"` / `role: \"custom\"` callbacks).\n- Remove any temporary\
+      \ worktree-local `node_modules/` copy before committing.\n\nBoundary:\n- Owner:\
+      \ software-engineer. Repo: /Users/tefx/Projects/larva only.\n- scope.allowed_paths:\
+      \ [\"src/pi-extension.ts\", \"tests/integration/pi-extension-surface.test.ts\"\
+      , \"tests/e2e/pi-rpc.test.ts\", \"plugins/codex/dist/**\"]\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"package.json\", \"tsconfig.json\"]\n- Constraints: Keep\
+      \ `src/core/**` pure; zero runtime npm dependencies; zero `@earendil-works/pi-tui`\
+      \ references in `src/{core,store,runtime,activity}/**` or `.mjs` bundles; strictly\
+      \ hermetic temp `LARVA_HOME` & `PI_CODING_AGENT_DIR` fixtures; zero host `~/.larva`\
+      \ or `~/.pi/agent/settings.json` mutation; no version bump, publish, or push.\n\
+      \nAdmit:\n- `npm run typecheck`, targeted `node --test tests/integration/pi-extension-surface.test.ts\
+      \ tests/e2e/pi-rpc.test.ts`, `npm run build`, and `git diff --exit-code plugins/codex/`\
+      \ (under physical checkout-local `node_modules/`) all pass on the committed\
+      \ tree, proving both `pi-messages` wait substitution and independent callback\
+      \ retirement settle `inFlightTotal` `1 -> 0` with zero duplicate requests while\
+      \ multi-container and non-source decoys remain rejected.\n\nRecovery:\n- If\
+      \ any `pi-messages` payload variant introduces an unresolvable ambiguity within\
+      \ Pi's public Extension API, pause dependent work and raise an evidence-backed\
+      \ design objection with the minimal observed payload counterexample."
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-rpc.test.ts && npm run build && git diff --exit-code plugins/codex/
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.repair_f1_observation_point
+    agent: software-engineer
