@@ -166854,7 +166854,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.verify_runtime
     name: 'Terminal Verification: Full Suite, Controlled Real-Pi Runtime & Clean-Package
       Smoke'
-    status: claimed
+    status: done
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
       Deliver:\n- Full-Workspace Convergence & Clean-Package Runtime Verification\
       \ (read-only; emits `verifier.report.v2`):\n  - Execute `npm run typecheck`,\
@@ -166956,6 +166956,25 @@ phases:
     agent: integration-verifier
     claimed_by: integration-verifier
     claimed_at: '2026-12-13T21:36:09.468310Z'
+    done_at: '2026-12-13T21:38:04.359394+00:00'
+    evidence: 'Validated verifier.report.v2 (/tmp/larva-review/verify_runtime.report.json
+      -> POSITIVE_EVIDENCE, all 7 requirements R1-R3, P1-P3, GATE PROVEN) on code/dist
+      tree git:58c3ffc020e4e8a37146695d59deda67172d6c2c (identical to HEAD git:2781f73c139ef48a57597022cb7e20fa5ec3ed10
+      modulo plan.yaml-only commits: git diff 58c3ffc0..2781f73c -- '':!plan.yaml''
+      is empty).
+
+      - Full baseline suite verified at a64caa2e (388 passed, 0 failed, 3 optional
+      Chromium skips) + changed integration/E2E suites at 58c3ffc0 (74/74 passed,
+      0 skips) + unmodified gate-91e17821-wait-pairing.mjs (3/3) + unmodified gate-a6602151-virtual-route.mjs
+      (3/3) + codex-mcp (8 passed, 2 optional Chromium skips) + clean-package smoke.
+
+      - Typecheck, physical checkout-local node_modules/ build, git diff --exit-code
+      plugins/codex/, and zero @earendil-works/pi-tui / ../../../node_modules/yaml
+      scans passed.
+
+      - Preserved narrow SCOPE_BOUNDARY_CLOSE exclusions (local:sig_f99e9396c1da4d84a26cd9db17950392
+      & local:sig_3af6071ece4240dfb8de121a52a2b9e0), F1-PROVIDER-STAGE / F1-PROVIDER-STAGE-CALLBACK
+      interoperability warnings, and UNPROVEN token/cost measurement boundary.'
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
     status: claimed
