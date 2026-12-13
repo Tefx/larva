@@ -166919,6 +166919,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
+    - larva_0_9_wait_callback_settlement.repair_native_id_replay
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
@@ -166971,6 +166972,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
+    - larva_0_9_wait_callback_settlement.repair_native_id_replay
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
@@ -167042,6 +167044,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
+    - larva_0_9_wait_callback_settlement.repair_native_id_replay
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
@@ -167459,3 +167462,71 @@ phases:
       1 -> 0 with zero duplicate requests).
 
       - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
+  - id: larva_0_9_wait_callback_settlement.repair_native_id_replay
+    name: 'Repair F1-NATIVE-ID-REPLAY: Cross-API Native Wait Declaration/Result Pairing
+      in requestBodies ([R2], [P1])'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve DELTA Gate blocking finding `F1-NATIVE-ID-REPLAY`\
+      \ (`REPAIR_REGRESSION`, `[R2]`, `[P1]` at `a6602151`) per `software-architect`\
+      \ `PIVOT_PI_DOWN` ruling `local:sig_3966e2546c0540bcab93f2023219c4bc`:\n  1.\
+      \ `[R2]/[P1] src/pi-extension.ts` — Pair `larva_subagent_wait` declarations\
+      \ and results using native evidence within the existing single conversation\
+      \ container branch (`messages`, `input`, `contents`, `context.messages`) ONLY\
+      \ when direct exact identity is insufficient (e.g., when a supported virtual-model\
+      \ route switches APIs such as `pi-messages` -> `openai-completions` and Pi's\
+      \ `transformMessages` consistently remaps both the historical `assistant` `larva_subagent_wait`\
+      \ declaration and its matching `toolResult` to a normalized wire ID). Do NOT\
+      \ replicate full-history declaration parsing for all tools, Anthropic OAuth\
+      \ casing rules, or a generic cross-vendor ID normalization engine.\n  2. Direct\
+      \ exact identity & fail-closed ambiguity:\n     - Preserve direct exact identity\
+      \ anchors without requiring full declaration history when unambiguous (so direct-ID\
+      \ tests without declarations still pass).\n     - Fail closed on wire-ID collisions/ambiguity\
+      \ (e.g., wait A's long ID truncates/normalizes to wait B's short ID so wire\
+      \ declarations collide — exact matching must NOT bypass known wire-ID ambiguity),\
+      \ mismatched/swapped declarations, moved bodies across different calls, missing\
+      \ corresponding declarations for renamed IDs, non-wait roles/tools, metadata/prediction\
+      \ decoys, and multi-container ambiguity.\n  3. Preserved settlement & architecture\
+      \ invariants:\n     - Preserve branch `toolCallId -> entryId` mapping, exact\
+      \ wait/result slot, complete body, per-epoch evidence, single `Fleet.callbacks`\
+      \ queue, zero extra duplicate callback requests on normal same/cross-API settlement\
+      \ (`inFlightTotal: 1 -> 0`), and abnormal recovery.\n     - Keep `src/pi-extension.ts`\
+      \ small; do not touch `Fleet` or global scheduling; preserve existing `SCOPE_BOUNDARY_CLOSE`\
+      \ exclusions verbatim without widening.\n  4. `tests/integration/pi-extension-surface.test.ts`\
+      \ & `tests/e2e/pi-rpc.test.ts` — Reuse existing test fixtures to cover long-ID\
+      \ cross-API virtual route switch, short-ID/same-route controls, collision/mismatched-declaration\
+      \ decoys, and preserve prior F1 positive/negative cases without inflating test\
+      \ matrices.\n  5. `plugins/codex/dist/pi-extension.js` — Rebuild under physical\
+      \ checkout-local `node_modules/` (never a parent-worktree symlink) so `npm run\
+      \ build && git diff --exit-code plugins/codex/` exits 0 with zero `../../../node_modules/yaml/`\
+      \ labels and zero `@earendil-works/pi-tui` references in `.mjs` bundles.\n\n\
+      Boundary:\n- Owner: senior-engineer. Repo: /Users/tefx/Projects/larva only.\n\
+      - scope.allowed_paths: [\"src/pi-extension.ts\", \"plugins/codex/dist/pi-extension.js\"\
+      , \"tests/integration/pi-extension-surface.test.ts\", \"tests/e2e/pi-rpc.test.ts\"\
+      ]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ]\n- Constraints: Keep `src/core/**` pure; zero runtime npm dependencies; zero\
+      \ `@earendil-works/pi-tui` references in `src/{core,store,runtime,activity}/**`\
+      \ or `.mjs` bundles; strictly hermetic temp `LARVA_HOME` & `PI_CODING_AGENT_DIR`\
+      \ fixtures; zero host `~/.larva` or `~/.pi/agent/settings.json` mutation; no\
+      \ version bump, publish, or push.\n\nAdmit:\n- `npm run typecheck`, targeted\
+      \ `node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts`,\
+      \ `npm run build`, and `git diff --exit-code plugins/codex/` (under physical\
+      \ checkout-local `node_modules/`) all pass on the committed tree, proving long-ID\
+      \ cross-API virtual route switch and short-ID/same-route controls settle `inFlightTotal`\
+      \ `1 -> 0` with zero duplicate callback requests while wire-ID collisions, mismatched/swapped\
+      \ declarations, moved bodies, missing declarations for renamed IDs, non-wait\
+      \ roles/tools, metadata/prediction decoys, and multi-container payloads fail\
+      \ closed.\n\nRecovery:\n- If any cross-API wire replay surface reveals an unresolvable\
+      \ ambiguity within Pi's public Extension API, pause dependent work and raise\
+      \ an evidence-backed design objection with the minimal observed payload counterexample."
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-rpc.test.ts && npm run build && git diff --exit-code plugins/codex/
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.repair_pi_messages_container
+    agent: senior-engineer
