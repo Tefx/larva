@@ -191,7 +191,9 @@ const observeFleet = `
 const userTexts = (messages: { role: string; content: unknown }[]) => messages.filter(m => m.role === "user")
   .flatMap(m => Array.isArray(m.content) ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : [m.content]);
 
-for (const delivery of ["wait", "callback"]) {
+const longWaitId = `call_${"a".repeat(48)}`;
+for (const [delivery, waitId, cross] of [["same-route wait", longWaitId, false], ["cross-API short wait", "call_abc", true],
+    ["cross-API long wait", longWaitId, true], ["callback", undefined, false]] as const) {
   test(`Pi RPC pi-messages settles a single ${delivery} delivery`, { timeout: 20_000 }, () => fixture(async f => {
     let count = 0;
     const server = createServer((_, res) => { if (++count > 4) res.writeHead(400).end(); });
@@ -221,13 +223,25 @@ for (const delivery of ["wait", "callback"]) {
       const address = server.address();
       assert.ok(address && typeof address !== "string");
       const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));
+      if (waitId) {
+        catalog.providers.openai = { ...catalog.providers.fixture };
+        const path = f.personaFile("parent");
+        await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), model: "router/auto" }));
+      }
       Object.assign(catalog.providers.fixture, { api: "pi-messages", baseUrl: `http://127.0.0.1:${address.port}` });
       await writeFile(f.modelCatalog, JSON.stringify(catalog));
-      // Observe only Larva's public state bus, with no Pi lifecycle, context or provider hooks.
+      // Route through Pi's real serializers; observe only Larva's public state bus.
       const observer = join(f.cwd, "observe.mjs");
-      await writeFile(observer, `export default pi => pi.registerCommand('watch-fleet', { handler: (_, ctx) => {
-        pi.events.on('larva:runtime-state-changed:v1', ({ subagents }) => ctx.ui.setStatus('fixture-fleet', JSON.stringify(subagents)));
-      } });`);
+      await writeFile(observer, `export default pi => {
+        if (${!!waitId}) pi.registerVirtualModel({ provider: 'router', id: 'auto', name: 'Fixture router', thinkingLevels: ['off', 'low'],
+          route({ messages }, ctx) {
+            const replay = ${cross} && messages.some(m => m.role === 'toolResult' && m.toolName === 'larva_subagent_wait');
+            return { model: ctx.modelRegistry.find(replay ? 'openai' : 'fixture', 'parent'), thinkingLevel: 'off' };
+          } });
+        pi.registerCommand('watch-fleet', { handler: (_, ctx) => {
+          pi.events.on('larva:runtime-state-changed:v1', ({ subagents }) => ctx.ui.setStatus('fixture-fleet', JSON.stringify(subagents)));
+        } });
+      };`);
       const pi = f.pi(["-e", observer, "--larva-persona", "parent"]);
       await pi.prompt("/watch-fleet", "handled");
       const counts = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
@@ -238,22 +252,30 @@ for (const delivery of ["wait", "callback"]) {
       const pair = [await next(), await next()];
       const parent = pair.find(r => r.model === "parent"), worker = pair.find(r => r.model === "worker");
       assert.ok(parent && worker);
-      if (delivery === "wait") {
-        parent.reply({ type: "toolCall", id: "wait", name: wait, arguments: { task_ids: [task_id], timeout_ms: 5000 } });
+      if (waitId) {
+        parent.reply({ type: "toolCall", id: waitId, name: wait, arguments: { task_ids: [task_id], timeout_ms: 5000 } });
         await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
       }
       worker.reply(output);
       await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 1);
-      if (delivery === "callback") parent.reply("Parent reaches the callback boundary");
-      const follow = await next();
-      assert.equal(follow.model, "parent");
-      const copies = follow.messages.filter(m => JSON.stringify(m.content).includes(output));
-      assert.deepEqual(copies.map(m => m.role), [delivery === "wait" ? "toolResult" : "user"]);
-      if (delivery === "wait") {
+      if (!waitId) parent.reply("Parent reaches the callback boundary");
+      const follow = cross ? await f.provider(0, output) : await next();
+      const { model, messages } = "payload" in follow ? follow.payload : follow;
+      assert.equal(model, "parent");
+      const copies = messages.filter(m => JSON.stringify(m.content).includes(output));
+      assert.deepEqual(copies.map(m => m.role), [cross ? "tool" : waitId ? "toolResult" : "user"]);
+      if (waitId) {
         const { result } = await pi.frame(from, "tool_execution_end", e => e.toolName === wait);
         const m = copies[0];
-        assert.ok(m.role === "toolResult" && !m.isError && m.toolName === wait && m.toolCallId === "wait");
-        assert.deepEqual(m.content, result.content);
+        if (cross) {
+          const calls = messages.flatMap(m => "tool_calls" in m && Array.isArray(m.tool_calls) ? m.tool_calls : []);
+          const wireId = waitId.slice(0, 40);
+          assert.deepEqual(calls.filter(c => c.function.name === wait).map(c => c.id), [wireId]);
+          assert.partialDeepStrictEqual(m, { tool_call_id: wireId, content: result.content[0].text });
+        } else {
+          assert.partialDeepStrictEqual(m, { toolCallId: waitId, toolName: wait, isError: false });
+          assert.deepEqual(m.content, result.content);
+        }
         const { ready, timed_out, runs } = JSON.parse(result.content[0].text);
         assert.deepEqual([ready, timed_out, runs[0].task_id, runs[0].run_epoch, runs[0].result_text], [true, false, task_id, run_epoch, output]);
       }
@@ -262,14 +284,17 @@ for (const delivery of ["wait", "callback"]) {
       await pi.settled(from);
       assert.equal(counts().inFlightTotal, 0);
       const { sessionFile } = await pi.rpc("get_state");
-      const callbacks = SessionManager.open(sessionFile).getBranch().flatMap(e => {
+      const branch = SessionManager.open(sessionFile).getBranch();
+      assert.deepEqual(branch.flatMap(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === wait
+        ? [e.message.toolCallId] : []), waitId ? [waitId] : []);
+      const callbacks = branch.flatMap(e => {
         if (e.type !== "custom_message" || e.customType !== "larva-subagent-result") return [];
         assert.ok(isRecord(e.details));
-        assert.deepEqual(userTexts(follow.messages).filter(text => text === e.content), [e.content]);
+        assert.deepEqual(userTexts(messages).filter(text => text === e.content), [e.content]);
         return [[e.details.task_id, e.details.callback_id, e.details.result_text]];
       });
-      assert.deepEqual(callbacks, delivery === "wait" ? [] : [[task_id, run_epoch, output]]);
-      assert.equal(count, 4, "one launch, one worker, one accepted receipt and one consuming request");
+      assert.deepEqual(callbacks, waitId ? [] : [[task_id, run_epoch, output]]);
+      assert.equal(count + f.requests.length, 4, "one launch, one worker, one accepted receipt and one consuming request");
       assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
     } finally {
       await requests.return?.();

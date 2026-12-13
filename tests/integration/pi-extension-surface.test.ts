@@ -1434,12 +1434,15 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
     host.entries.push({ ...entry, id });
     return id;
   };
-  const consume = async (message: object, payload: object) => {
-    await host.emit("context_with_system", { messages: [message] });
+  const turn = async (messages: object[], payload: object) => {
+    await host.emit("context_with_system", { messages });
     await host.emit("before_provider_request", { payload });
     assert.equal(host.aborts(), 0);
     const messageEntryId = append({ type: "message", message: { role: "assistant", stopReason: "stop" } });
     await host.emit("turn_end", { type: "turn_end", outcome: "completed", messageEntryId, toolResults: [], entries: [] });
+  };
+  const consume = async (message: object, payload: object) => {
+    await turn([message], payload);
     const draft = await host.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] });
     assert.equal(total(), 1, "preview never retires a result");
     if (!draft) await host.emit("agent_settled", { aborted: false });
@@ -1484,7 +1487,7 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
       const task = `Test delivery in ${format}`;
       const { details } = await execute("larva_subagent", format, { persona_id: "worker", task });
       assert.equal(details.status, "accepted", JSON.stringify(details));
-      const toolCallId = format === "responses" ? "call|fc_item" : `wait-${format}`;
+      const toolCallId = format === "responses" ? "call|fc_item" : format === "user" ? `call_${"a".repeat(35)}` : `wait-${format}`;
       append({ type: "message", message: { role: "assistant", stopReason: "toolUse" } });
       const ready = Promise.withResolvers<void>();
       const onState = (state: LarvaRuntimeStateV1) => {
@@ -1500,6 +1503,29 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
       append({ type: "message", message });
       await ready.promise;
       host.events.off(changed, onState);
+      if (format === "user") {
+        // Receipts accumulate until settlement: none of these completed turns
+        // may prevent the fallback callback below, even on a direct ID hit.
+        const long = `${toolCallId}extra`;
+        const calls = (ids: string[]) => ({ role: "assistant", stopReason: "toolUse",
+          content: ids.map(id => ({ type: "toolCall", name: wait, id })) });
+        const chat = (ids: string[], id: string) => ({ messages: [
+          { role: "assistant", tool_calls: ids.map(id => ({ type: "function", function: { name: wait }, id })) },
+          { role: "tool", tool_call_id: id, content: body },
+        ] });
+        const projected = [calls([long, toolCallId]), message];
+        await turn(projected, chat([long.slice(0, 40), toolCallId], toolCallId)); // truncation collision
+        await turn(projected, chat([toolCallId, long], toolCallId)); // crossed anchors
+        await turn(projected, chat(["wire-a", "wire-a"], "wire-a")); // two renamed calls collide
+        await turn(projected, chat(["wire-a", "wire-b"], "wire-a")); // B's body under A
+        await turn(projected, chat(["wire-b"], "wire-b")); // incomplete alignment
+        await turn(projected, chat([], "other"));
+        await turn(projected, { input: [{ type: "function_call", name: wait, call_id: "wire-a" },
+          { type: "function_call", name: wait, call_id: "wire-b" }, { type: "function_call_output", call_id: toolCallId, output: body }] });
+        await turn(projected, { input: [{ type: "function_call", name: wait, call_id: "wire-a" },
+          { type: "function_call", name: wait, call_id: "wire-b" }, { type: "function_call", name: "other", call_id: "wire-b" },
+          { type: "function_call_output", call_id: "wire-b", output: body }] });
+      }
       const waits: Record<string, object> = {
         chat: { messages: [{ role: "tool", tool_call_id: toolCallId, content: body }] },
         mistral: { messages: [{ role: "tool", toolCallId, name: wait, content }] },

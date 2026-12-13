@@ -160,40 +160,93 @@ function wakeSubagentTurn(pi: ExtensionAPI) {
 
 // A provider may render a callback as plain user text, but a wait must
 // remain a tool result. Keep the branch identity through both projections.
+const waitName = "larva_subagent_wait";
 type ProjectedBody = { entryId: string; text: string } & ({ toolCallId: string } | { callbackId: string });
-function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext) {
+type BodyProjection = { sources: ProjectedBody[]; waitIds: string[] };
+function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): BodyProjection | undefined {
   const waits = new Map<string, string>(), results = new Map<string, string>();
+  const waitIds: string[] = [];
   for (const message of messages) {
-    if (message.role === "custom" && message.customType === "larva-subagent-result" && isRecord(message.details)
+    if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
+      for (const part of message.content ?? []) if (part.type === "toolCall" && part.name === waitName) waitIds.push(part.id);
+    } else if (message.role === "custom" && message.customType === "larva-subagent-result" && isRecord(message.details)
         && typeof message.details.callback_id === "string" && typeof message.content === "string") {
       results.set(message.details.callback_id, message.content);
-    } else if (message.role === "toolResult" && message.toolName === "larva_subagent_wait" && !message.isError
+    } else if (message.role === "toolResult" && message.toolName === waitName && !message.isError
         && message.content.length === 1 && message.content[0].type === "text") {
       waits.set(message.toolCallId, message.content[0].text);
     }
   }
   const sources: ProjectedBody[] = [];
-  if (!waits.size && !results.size) return sources;
+  if (!waits.size && !results.size) return;
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details)
         && typeof entry.details.callback_id === "string" && typeof entry.content === "string"
         && results.get(entry.details.callback_id) === entry.content) {
       sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
     }
-    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "larva_subagent_wait") continue;
+    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== waitName || entry.message.isError) continue;
     const { content, toolCallId } = entry.message;
     if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) {
       sources.push({ entryId: entry.id, toolCallId, text: content[0].text });
     }
   }
-  return sources;
+  return { sources, waitIds };
+}
+
+// Pi preserves declaration order but can rename a call and its result together
+// on replay. Use the observed pair, never a guess at the provider's spelling.
+function waitBindings(key: string, messages: unknown[], { waitIds, sources }: BodyProjection, candidates: ReadonlyMap<string, ProjectedBody[]>) {
+  const exact = new Map<string, string | undefined>();
+  const originals = new Set(waitIds);
+  if (originals.size !== waitIds.length) return;
+  for (const source of sources) if ("toolCallId" in source) originals.add(source.toolCallId);
+  for (const id of originals) {
+    // Responses sends call_id, not the optional item_id after the pipe.
+    const anchor = key === "input" ? id.split("|", 1)[0] : id;
+    exact.set(anchor, exact.has(anchor) ? undefined : id);
+  }
+  const wire: unknown[] = [];
+  function declare(name: unknown, id: unknown) {
+    if (name === waitName) wire.push(id);
+    else if (typeof id === "string" && candidates.has(id)) exact.set(id, undefined);
+  }
+  for (const m of messages) {
+    if (!isRecord(m)) continue;
+    if (key === "input" && m.type === "function_call" && m.role === undefined) declare(m.name, m.call_id);
+    if (key === "contents" && m.role === "model" && Array.isArray(m.parts)) {
+      for (const part of m.parts) if (isRecord(part) && isRecord(part.functionCall)) declare(part.functionCall.name, part.functionCall.id);
+    }
+    if ((key !== "messages" && key !== "context.messages") || m.role !== "assistant"
+        || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    if (key === "messages") for (const calls of [m.tool_calls, m.toolCalls]) {
+      if (Array.isArray(calls)) for (const call of calls) {
+        if (isRecord(call) && (call.type === undefined || call.type === "function") && isRecord(call.function)) declare(call.function.name, call.id);
+      }
+    }
+    if (Array.isArray(m.content)) for (const part of m.content) {
+      if (!isRecord(part)) continue;
+      if (part.type === "toolCall" || (key === "messages" && part.type === "tool_use")) declare(part.name, part.id);
+      if (key === "messages" && isRecord(part.toolUse)) declare(part.toolUse.name, part.toolUse.toolUseId);
+    }
+  }
+  if (!wire.length) return exact;
+  if (wire.length !== waitIds.length) return;
+  const paired = new Map<string, string>();
+  for (const [index, id] of wire.entries()) {
+    // A collision or crossed exact anchor invalidates the alignment, even
+    // when the result happens to carry one of the original IDs verbatim.
+    if (typeof id !== "string" || !id || paired.has(id) || (exact.has(id) && exact.get(id) !== waitIds[index])) return;
+    paired.set(id, waitIds[index]);
+  }
+  return paired;
 }
 
 // Inspect only conversation slots at our public request hook. An exact copy
 // in metadata, predicted output or another tool's result is not a receipt.
-function requestBodies(payload: unknown, projected: ProjectedBody[]) {
+function requestBodies(payload: unknown, projected: BodyProjection | undefined) {
   const matched = new Set<string>();
-  if (!projected.length || !isRecord(payload)) return matched;
+  if (!projected?.sources.length || !isRecord(payload)) return matched;
   // Each serializer has one conversation container. Do not let a second,
   // unrelated array corroborate an otherwise missing source.
   const containers = ["messages", "input", "contents"].flatMap(key => {
@@ -206,11 +259,10 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
   }
   if (containers.length !== 1) return matched;
   const [{ key, messages }] = containers;
-  const byText = Map.groupBy(projected, source => source.text);
-  function match(content: unknown, accepts: (source: ProjectedBody) => boolean) {
+  const byText = Map.groupBy(projected.sources, source => source.text);
+  function match(content: unknown, visit: (source: ProjectedBody) => void) {
     const text = (value: unknown) => {
-      if (typeof value !== "string") return;
-      for (const source of byText.get(value) ?? []) if (accepts(source)) matched.add(source.entryId);
+      if (typeof value === "string") byText.get(value)?.forEach(visit);
     };
     if (!Array.isArray(content)) return text(content);
     for (const part of content) {
@@ -218,26 +270,36 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
       if (part.type === "text" || (key !== "context.messages" && (part.type === undefined || part.type === "input_text"))) text(part.text);
     }
   }
-  const wait = (id: unknown) => (source: ProjectedBody) => "toolCallId" in source && source.toolCallId === id;
-  const waitName = "larva_subagent_wait";
+  // Only exact wait bodies need declaration evidence. Other tool calls can
+  // veto a conflicting candidate ID, never introduce an alias.
+  const candidates = new Map<string, Extract<ProjectedBody, { toolCallId: string }>[]>();
+  const wait = (id: unknown) => (source: ProjectedBody) => {
+    if (!("toolCallId" in source)) return;
+    // Gemini omits IDs on some models; the name and exact body remain.
+    if (key === "contents" && id === undefined) matched.add(source.entryId);
+    else if (typeof id === "string" && id) {
+      const rows = candidates.get(id);
+      if (rows) rows.push(source);
+      else candidates.set(id, [source]);
+    }
+  };
   for (const m of messages) {
-    if (!isRecord(m)) continue;
+    if (!isRecord(m) || m.isError) continue;
     if (m.role === "custom" && m.customType === "larva-subagent-result" && isRecord(m.details)) {
       const id = m.details.callback_id;
-      match(m.content, source => "callbackId" in source && source.callbackId === id);
+      match(m.content, source => { if ("callbackId" in source && source.callbackId === id) matched.add(source.entryId); });
     } else if (key === "messages" && m.role === "tool" && (m.name === undefined || m.name === waitName)) {
       // Mistral exposes camelCase before converting to the Chat wire spelling.
       if (m.toolCallId === undefined || m.tool_call_id === undefined || m.toolCallId === m.tool_call_id) {
         match(m.content, wait(m.tool_call_id ?? m.toolCallId));
       }
-    } else if ((key === "messages" || key === "context.messages") && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
+    } else if ((key === "messages" || key === "context.messages") && m.role === "toolResult" && m.toolName === waitName) {
       match(m.content, wait(m.toolCallId));
     } else if (key === "input" && m.type === "function_call_output" && m.role === undefined) {
-      // Pi's Responses toolCallId is call_id|item_id; output carries only call_id.
-      match(m.output, source => "toolCallId" in source && source.toolCallId.split("|", 1)[0] === m.call_id);
+      match(m.output, wait(m.call_id));
     } else if (m.role === "user" && (m.type === undefined || m.type === "message")) {
       const content = key === "contents" ? m.parts : m.content;
-      match(content, source => "callbackId" in source);
+      match(content, source => { if ("callbackId" in source) matched.add(source.entryId); });
       if (key === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {
         if (!isRecord(part)) continue;
@@ -247,11 +309,16 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
           match(part.toolResult.content, wait(part.toolResult.toolUseId));
         } else if (key === "contents" && isRecord(part.functionResponse)) {
           const { name, id, response } = part.functionResponse;
-          // Gemini omits IDs on some models; the name and exact body remain.
-          if (name === waitName && isRecord(response)) match(response.output,
-            source => "toolCallId" in source && (id === undefined || source.toolCallId === id));
+          if (name === waitName && isRecord(response)) match(response.output, wait(id));
         }
       }
+    }
+  }
+  if (candidates.size) {
+    const bindings = waitBindings(key, messages, projected, candidates);
+    if (bindings) for (const [id, rows] of candidates) {
+      const original = bindings.get(id);
+      for (const source of rows) if (source.toolCallId === original) matched.add(source.entryId);
     }
   }
   return matched;
@@ -366,7 +433,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   let dispose: (() => void) | undefined;
   let selectingRoute = false;
   let uncertainModelEntry: string | undefined;
-  let projection: { managed: string; tools: Set<string>; bodies: ProjectedBody[]; requested?: Set<string> } | undefined;
+  let projection: { managed: string; tools: Set<string>; bodies?: BodyProjection; requested?: Set<string> } | undefined;
   const lastModelEntry = (ctx: ExtensionContext) => ctx.sessionManager.getBranch().findLast(entry => entry.type === "model_change");
   const reconcileRecordedModel = async (state: NonNullable<typeof live>, ctx: ExtensionContext) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -855,7 +922,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     if (!state) return;
     if (projection) {
       if (event.outcome === "completed" && projection.requested) state.callbacks.complete(event.messageEntryId, projection.requested);
-      projection.bodies = [];
+      projection.bodies = undefined;
       projection.requested = undefined;
     }
     state.session.endContinuationTurn();
@@ -894,7 +961,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
           state.supervisor.settleCallbacks(abnormal ? "abnormal" : "normal");
           if (abnormal && !child) state.supervisor.flushCallbacks();
         } finally {
-          if (projection) { projection.bodies = []; projection.requested = undefined; }
+          if (projection) { projection.bodies = undefined; projection.requested = undefined; }
           state.callbacks.projection.receipts.clear();
         }
       }

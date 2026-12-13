@@ -15548,32 +15548,77 @@ function wakeSubagentTurn(pi) {
     { triggerTurn: true }
   );
 }
+var waitName = "larva_subagent_wait";
 function projectedBodies(messages, ctx) {
   const waits = /* @__PURE__ */ new Map(), results = /* @__PURE__ */ new Map();
+  const waitIds = [];
   for (const message2 of messages) {
-    if (message2.role === "custom" && message2.customType === "larva-subagent-result" && isRecord(message2.details) && typeof message2.details.callback_id === "string" && typeof message2.content === "string") {
+    if (message2.role === "assistant" && message2.stopReason !== "error" && message2.stopReason !== "aborted") {
+      for (const part of message2.content ?? []) if (part.type === "toolCall" && part.name === waitName) waitIds.push(part.id);
+    } else if (message2.role === "custom" && message2.customType === "larva-subagent-result" && isRecord(message2.details) && typeof message2.details.callback_id === "string" && typeof message2.content === "string") {
       results.set(message2.details.callback_id, message2.content);
-    } else if (message2.role === "toolResult" && message2.toolName === "larva_subagent_wait" && !message2.isError && message2.content.length === 1 && message2.content[0].type === "text") {
+    } else if (message2.role === "toolResult" && message2.toolName === waitName && !message2.isError && message2.content.length === 1 && message2.content[0].type === "text") {
       waits.set(message2.toolCallId, message2.content[0].text);
     }
   }
   const sources = [];
-  if (!waits.size && !results.size) return sources;
+  if (!waits.size && !results.size) return;
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && typeof entry.content === "string" && results.get(entry.details.callback_id) === entry.content) {
       sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
     }
-    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "larva_subagent_wait") continue;
+    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== waitName || entry.message.isError) continue;
     const { content, toolCallId } = entry.message;
     if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) {
       sources.push({ entryId: entry.id, toolCallId, text: content[0].text });
     }
   }
-  return sources;
+  return { sources, waitIds };
+}
+function waitBindings(key2, messages, { waitIds, sources }, candidates2) {
+  const exact = /* @__PURE__ */ new Map();
+  const originals = new Set(waitIds);
+  if (originals.size !== waitIds.length) return;
+  for (const source of sources) if ("toolCallId" in source) originals.add(source.toolCallId);
+  for (const id of originals) {
+    const anchor = key2 === "input" ? id.split("|", 1)[0] : id;
+    exact.set(anchor, exact.has(anchor) ? void 0 : id);
+  }
+  const wire = [];
+  function declare(name, id) {
+    if (name === waitName) wire.push(id);
+    else if (typeof id === "string" && candidates2.has(id)) exact.set(id, void 0);
+  }
+  for (const m of messages) {
+    if (!isRecord(m)) continue;
+    if (key2 === "input" && m.type === "function_call" && m.role === void 0) declare(m.name, m.call_id);
+    if (key2 === "contents" && m.role === "model" && Array.isArray(m.parts)) {
+      for (const part of m.parts) if (isRecord(part) && isRecord(part.functionCall)) declare(part.functionCall.name, part.functionCall.id);
+    }
+    if (key2 !== "messages" && key2 !== "context.messages" || m.role !== "assistant" || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    if (key2 === "messages") for (const calls of [m.tool_calls, m.toolCalls]) {
+      if (Array.isArray(calls)) for (const call of calls) {
+        if (isRecord(call) && (call.type === void 0 || call.type === "function") && isRecord(call.function)) declare(call.function.name, call.id);
+      }
+    }
+    if (Array.isArray(m.content)) for (const part of m.content) {
+      if (!isRecord(part)) continue;
+      if (part.type === "toolCall" || key2 === "messages" && part.type === "tool_use") declare(part.name, part.id);
+      if (key2 === "messages" && isRecord(part.toolUse)) declare(part.toolUse.name, part.toolUse.toolUseId);
+    }
+  }
+  if (!wire.length) return exact;
+  if (wire.length !== waitIds.length) return;
+  const paired = /* @__PURE__ */ new Map();
+  for (const [index, id] of wire.entries()) {
+    if (typeof id !== "string" || !id || paired.has(id) || exact.has(id) && exact.get(id) !== waitIds[index]) return;
+    paired.set(id, waitIds[index]);
+  }
+  return paired;
 }
 function requestBodies(payload, projected) {
   const matched = /* @__PURE__ */ new Set();
-  if (!projected.length || !isRecord(payload)) return matched;
+  if (!projected?.sources.length || !isRecord(payload)) return matched;
   const containers = ["messages", "input", "contents"].flatMap((key3) => {
     const messages2 = payload[key3];
     return Array.isArray(messages2) ? [{ key: key3, messages: messages2 }] : [];
@@ -15583,11 +15628,10 @@ function requestBodies(payload, projected) {
   }
   if (containers.length !== 1) return matched;
   const [{ key: key2, messages }] = containers;
-  const byText = Map.groupBy(projected, (source) => source.text);
-  function match(content, accepts) {
+  const byText = Map.groupBy(projected.sources, (source) => source.text);
+  function match(content, visit2) {
     const text2 = (value) => {
-      if (typeof value !== "string") return;
-      for (const source of byText.get(value) ?? []) if (accepts(source)) matched.add(source.entryId);
+      if (typeof value === "string") byText.get(value)?.forEach(visit2);
     };
     if (!Array.isArray(content)) return text2(content);
     for (const part of content) {
@@ -15595,24 +15639,36 @@ function requestBodies(payload, projected) {
       if (part.type === "text" || key2 !== "context.messages" && (part.type === void 0 || part.type === "input_text")) text2(part.text);
     }
   }
-  const wait = (id) => (source) => "toolCallId" in source && source.toolCallId === id;
-  const waitName = "larva_subagent_wait";
+  const candidates2 = /* @__PURE__ */ new Map();
+  const wait = (id) => (source) => {
+    if (!("toolCallId" in source)) return;
+    if (key2 === "contents" && id === void 0) matched.add(source.entryId);
+    else if (typeof id === "string" && id) {
+      const rows2 = candidates2.get(id);
+      if (rows2) rows2.push(source);
+      else candidates2.set(id, [source]);
+    }
+  };
   for (const m of messages) {
-    if (!isRecord(m)) continue;
+    if (!isRecord(m) || m.isError) continue;
     if (m.role === "custom" && m.customType === "larva-subagent-result" && isRecord(m.details)) {
       const id = m.details.callback_id;
-      match(m.content, (source) => "callbackId" in source && source.callbackId === id);
+      match(m.content, (source) => {
+        if ("callbackId" in source && source.callbackId === id) matched.add(source.entryId);
+      });
     } else if (key2 === "messages" && m.role === "tool" && (m.name === void 0 || m.name === waitName)) {
       if (m.toolCallId === void 0 || m.tool_call_id === void 0 || m.toolCallId === m.tool_call_id) {
         match(m.content, wait(m.tool_call_id ?? m.toolCallId));
       }
-    } else if ((key2 === "messages" || key2 === "context.messages") && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
+    } else if ((key2 === "messages" || key2 === "context.messages") && m.role === "toolResult" && m.toolName === waitName) {
       match(m.content, wait(m.toolCallId));
     } else if (key2 === "input" && m.type === "function_call_output" && m.role === void 0) {
-      match(m.output, (source) => "toolCallId" in source && source.toolCallId.split("|", 1)[0] === m.call_id);
+      match(m.output, wait(m.call_id));
     } else if (m.role === "user" && (m.type === void 0 || m.type === "message")) {
       const content = key2 === "contents" ? m.parts : m.content;
-      match(content, (source) => "callbackId" in source);
+      match(content, (source) => {
+        if ("callbackId" in source) matched.add(source.entryId);
+      });
       if (key2 === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {
         if (!isRecord(part)) continue;
@@ -15622,12 +15678,16 @@ function requestBodies(payload, projected) {
           match(part.toolResult.content, wait(part.toolResult.toolUseId));
         } else if (key2 === "contents" && isRecord(part.functionResponse)) {
           const { name, id, response } = part.functionResponse;
-          if (name === waitName && isRecord(response)) match(
-            response.output,
-            (source) => "toolCallId" in source && (id === void 0 || source.toolCallId === id)
-          );
+          if (name === waitName && isRecord(response)) match(response.output, wait(id));
         }
       }
+    }
+  }
+  if (candidates2.size) {
+    const bindings = waitBindings(key2, messages, projected, candidates2);
+    if (bindings) for (const [id, rows2] of candidates2) {
+      const original = bindings.get(id);
+      for (const source of rows2) if (source.toolCallId === original) matched.add(source.entryId);
     }
   }
   return matched;
@@ -16320,7 +16380,7 @@ function larvaExtension(pi) {
     if (!state) return;
     if (projection) {
       if (event.outcome === "completed" && projection.requested) state.callbacks.complete(event.messageEntryId, projection.requested);
-      projection.bodies = [];
+      projection.bodies = void 0;
       projection.requested = void 0;
     }
     state.session.endContinuationTurn();
@@ -16355,7 +16415,7 @@ function larvaExtension(pi) {
           if (abnormal && !child) state.supervisor.flushCallbacks();
         } finally {
           if (projection) {
-            projection.bodies = [];
+            projection.bodies = void 0;
             projection.requested = void 0;
           }
           state.callbacks.projection.receipts.clear();
