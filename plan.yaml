@@ -166897,6 +166897,7 @@ phases:
     - scripts/build.mjs
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
@@ -166945,6 +166946,7 @@ phases:
     - docs/guides/USAGE.md
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
@@ -166992,4 +166994,79 @@ phases:
     - package.json
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     agent: gate-reviewer
+  - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
+    name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [GATE] plugins/codex/dist/** (`plugins/codex/dist/child-rpc-preload.mjs`,
+      `plugins/codex/dist/mcp-server.mjs`, `plugins/codex/dist/pi-extension.js`, `plugins/codex/dist/package.json`):
+      Regenerate and commit the tracked Codex plugin distribution artifacts under
+      an ordinary checkout-local `node_modules/` layout so `esbuild` emits `node_modules/yaml/`
+      module labels instead of `../../../node_modules/yaml/` parent-worktree paths,
+      ensuring `npm run build && git diff --exit-code plugins/codex/` exits 0 on a
+      clean checkout with checkout-local `node_modules/`, with zero `@earendil-works/pi-tui`
+      references in `.mjs` bundles and zero untracked/dirty files committed.
+
+
+      Implementation Notes (Non-Binding):
+
+      - `verify_runtime` on `git:a0c3f090f6eeb4183bca2133976ea26bc764a08e` observed
+      288 changed label line pairs because Wave 3 ran `npm run build` in `.vectl/worktrees/consolidate-and-e2e`
+      without a local `node_modules/` directory.
+
+      - In the isolated worktree, place a physical checkout-local `node_modules/`
+      copy/clone (not a symlink resolving to the parent checkout) during `npm run
+      build` and verification, then remove the temporary `node_modules/` before committing;
+      verify `npm run build && git diff --exit-code plugins/codex/` passes cleanly
+      under checkout-local `node_modules/`.
+
+      - Do not modify `src/**`, `scripts/**`, `tests/**`, `package.json`, or `tsconfig.json`.
+
+
+      Boundary:
+
+      - Owner: software-engineer. Repo: /Users/tefx/Projects/larva only.
+
+      - scope.allowed_paths: ["plugins/codex/dist/child-rpc-preload.mjs", "plugins/codex/dist/mcp-server.mjs",
+      "plugins/codex/dist/pi-extension.js", "plugins/codex/dist/package.json"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json"]
+
+      - Constraints: Strictly hermetic fixtures; zero host `~/.larva` or `~/.pi/agent/settings.json`
+      mutation; no version bump, publish, or push; remove any temporary worktree-local
+      `node_modules/` before commit.
+
+
+      Admit:
+
+      - `npm run typecheck`, `npm run build`, `git diff --exit-code plugins/codex/`
+      (under an ordinary checkout-local `node_modules/` layout), and `node --test
+      tests/e2e/codex-mcp.test.ts` all pass on the committed tree, with `plugins/codex/dist/mcp-server.mjs`
+      and `plugins/codex/dist/pi-extension.js` containing `node_modules/yaml/` and
+      zero `../../../node_modules/yaml/` labels.
+
+
+      Recovery:
+
+      - If checkout-local `node_modules/` rebuild still produces a non-zero `git diff
+      --exit-code plugins/codex/` or fails `tests/e2e/codex-mcp.test.ts`, report the
+      minimal reproduction without modifying out-of-scope files.'
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node --test tests/e2e/codex-mcp.test.ts
+    refs:
+    - AGENTS.md
+    - scripts/build.mjs
+    - plugins/codex/dist/mcp-server.mjs
+    - plugins/codex/dist/pi-extension.js
+    - tests/e2e/codex-mcp.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    agent: software-engineer
