@@ -167260,7 +167260,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_f1_observation_point
     name: 'Repair F1-OBSERVATION-POINT: Correlate requestBodies Strictly Against Model-Facing
       Conversation Slots ([R2], [P1])'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking DELTA gate finding `F1-OBSERVATION-POINT`\
       \ (`R2`, `P1`: `DISPROVEN` in `/tmp/larva-review/gate.report.json`, bound to\
@@ -167335,3 +167335,5 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T20:01:05.819750Z'
