@@ -167096,7 +167096,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     name: 'Repair F1: Delivered-Context Settlement Evidence, Final agent_settled Discharge
       & Exact inFlightTotal ([R2], [P1])'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking FULL gate finding `F1` (`R2`,\
       \ `P1`: `DISPROVEN` in `/tmp/larva-review/gate.report.json`, bound to `git:f85d21b870220898dcc571b8ddef75f5d662078d`)\
@@ -167181,3 +167181,5 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T19:11:59.953820Z'
