@@ -166536,7 +166536,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.pi_wake_and_tools
     name: 'Wave 2A: Pi Proactive Wake/Batch Flush, Slim Wait/Status Model Content
       & Inspector Parity ([P1], [P2])'
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -166644,6 +166644,30 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-13T17:47:00.274443Z'
+    done_at: '2026-12-13T18:07:49.270502+00:00'
+    evidence: 'Committed on main at f7f4f94ab0a18f0ec3f4ca3b4229deaac348055f (rebased
+      cleanly from 896fd0f9866bf7c930a9b1601ef9556a1b159d11 onto Wave 2B).
+
+      Verified in isolated worktree prior to integration:
+
+      - npm run build:dist -> exit 0
+
+      - npm run typecheck -> exit 0
+
+      - node --test tests/unit/activity-inspector.test.ts tests/unit/core-routing-policy.test.ts
+      tests/integration/mcp-server-surface.test.ts tests/integration/pi-extension-surface.test.ts
+      -> 96 passed, 0 failed
+
+      - node scripts/build.mjs --check-only -> exit 0
+
+      - git diff --exit-code -- plugins/codex/ -> exit 0
+
+      Implemented [P1], [P2], [P3] tool descriptions: proactive idle wake & busy turn_end/agent_before_settle
+      batch flush with branch-evidence/draft-non-proof semantics, slimmed Pi wait/status
+      default model content retaining latest_tool_error/latest_report and TUI details,
+      Pi-only status(task_id, detail="full") mutually exclusive with scope/limit and
+      absent from MCP/panel, and wait toolCallId observation wiring. Gaps: none /
+      no [DEFER_TO_CONSOLIDATE].'
   - id: larva_0_9_wait_callback_settlement.pi_ui_and_docs
     name: 'Wave 2B: Pi Wait TUI Execution/Output Views & Architecture/Guide Documentation
       ([P3])'
