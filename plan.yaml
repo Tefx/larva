@@ -167465,7 +167465,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_native_id_replay
     name: 'Repair F1-NATIVE-ID-REPLAY: Cross-API Native Wait Declaration/Result Pairing
       in requestBodies ([R2], [P1])'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve DELTA Gate blocking finding `F1-NATIVE-ID-REPLAY`\
       \ (`REPAIR_REGRESSION`, `[R2]`, `[P1]` at `a6602151`) per `software-architect`\
@@ -167530,3 +167530,5 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-13T20:53:08.105208Z'
