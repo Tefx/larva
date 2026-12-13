@@ -166898,6 +166898,7 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
+    - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
@@ -166947,6 +166948,7 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
+    - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
@@ -166995,6 +166997,7 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
+    - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
@@ -167090,3 +167093,91 @@ phases:
 
       - Verified zero ../../../node_modules/yaml/ labels and zero @earendil-works/pi-tui
       references in .mjs bundles.'
+  - id: larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
+    name: 'Repair F1: Delivered-Context Settlement Evidence, Final agent_settled Discharge
+      & Exact inFlightTotal ([R2], [P1])'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve blocking FULL gate finding `F1` (`R2`,\
+      \ `P1`: `DISPROVEN` in `/tmp/larva-review/gate.report.json`, bound to `git:f85d21b870220898dcc571b8ddef75f5d662078d`)\
+      \ across the coupled Producer–Consumer seam (`src/runtime/settlement-barrier.ts`,\
+      \ `src/runtime/supervisor.ts`, `src/pi-extension.ts`):\n  1. **Persisted `context_edit`\
+      \ (`native-context-edit` / `context-edited-wait`)**: Account for selected-branch\
+      \ `entry.type === \"context_edit\"` (`targetId`, `replacement`) and delivered\
+      \ model-facing content (not just raw JSONL rows or callback `details`) in `branchCallbackEvidence`\
+      \ (`src/runtime/settlement-barrier.ts`) so replacing or eliding a positive-budget\
+      \ `larva_subagent_wait` `toolResult` or `larva-subagent-result` `custom_message`\
+      \ via `turn_end` `context_edit` never counts as model delivery or retires the\
+      \ obligation.\n  2. **Native `context` / `context_with_system` projection mutation\
+      \ (`context-edited-callback` & hook-edited wait) & exact `inFlightTotal`**:\
+      \ Ensure obligations for both positive-budget `wait` rows and independent `larva-subagent-result`\
+      \ callbacks are only acknowledged when the actual consuming provider request\
+      \ carried the exact model-facing output (handling public `pi.on(\"context\"\
+      , ...)` / `context_with_system` projection changes without vendor-private hooks\
+      \ or shadow queues). Fix `runtimeSubagents` (`src/runtime/supervisor.ts:404-405`)\
+      \ so `\"committed\"` and `\"redriven\"` result-callback stages are included\
+      \ in `settling` / `inFlightTotal` (zero premature `inFlightTotal === 0` drops\
+      \ while obligations remain unsettled).\n  3. **Provisional `agent_before_settle`\
+      \ retirement (`before-settle-abort` / `native-late-abort`)**: Stop discharging/substituting\
+      \ obligations inside `agent_before_settle` (`src/pi-extension.ts:210`) before\
+      \ final `agent_settled` confirms normal completion. If `ctx.abort()` fires during\
+      \ `agent_before_settle` (yielding `agent_settled.aborted === true`), neither\
+      \ a `wait` row nor an independent callback may be retired or lost on lease cleanup;\
+      \ preserve each exact `run_epoch` obligation for a later eligible native delivery\
+      \ and retire it once after branch- and request-correlated normal `agent_settled`,\
+      \ while keeping the normal no-duplicate / no-extra-turn path intact.\n  4. **Real-Pi\
+      \ & Unit/Integration Regression Closure**: Add discriminating unit, integration,\
+      \ and real-Pi E2E regressions in `tests/unit/supervisor.test.ts`, `tests/integration/pi-extension-surface.test.ts`,\
+      \ `tests/e2e/pi-rpc.test.ts`, and `tests/e2e/codex-mcp.test.ts` covering persisted\
+      \ `turn_end` `context_edit` on wait/callback rows, public `context` hook body\
+      \ replacement on wait/callback rows, `ctx.abort()` inside `agent_before_settle`,\
+      \ `\"committed\"`/`\"redriven\"` `inFlightTotal` accounting, subsequent eligible\
+      \ recovery delivery, and unchanged normal no-duplicate/no-extra-turn settlement.\n\
+      \  5. **Codex Dist Artifact Parity**: Rebuild `plugins/codex/dist/**` under\
+      \ a physical checkout-local `node_modules/` layout (never a parent-worktree\
+      \ symlink) so `npm run build && git diff --exit-code plugins/codex/` exits 0\
+      \ with `node_modules/yaml/` labels, zero `../../../node_modules/yaml/` labels,\
+      \ and zero `@earendil-works/pi-tui` references in `.mjs` bundles.\n\nImplementation\
+      \ Notes (Non-Binding):\n- Apply the `dse-closure` subgraph expansion protocol\
+      \ across `settlement-barrier.ts`, `supervisor.ts`, `pi-extension.ts`, and their\
+      \ sibling handlers/callers (including middle-hop `childSettlementBarrier`, `/reload`\
+      \ handover, and abnormal `agent_settled` cleanup) without introducing shadow\
+      \ queues, ACK protocols, model read-caches, global steering edits, or vendor-private\
+      \ hooks.\n- Remove any temporary worktree-local `node_modules/` copy before\
+      \ committing.\n- `docs/guides/USER_GUIDE.md:47` badge wording was confirmed\
+      \ non-blocking and out-of-scope by `gate-reviewer`; do not expand scope into\
+      \ docs.\n\nBoundary:\n- Owner: senior-engineer. Repo: /Users/tefx/Projects/larva\
+      \ only.\n- scope.allowed_paths: [\"src/runtime/settlement-barrier.ts\", \"src/runtime/supervisor.ts\"\
+      , \"src/pi-extension.ts\", \"tests/unit/supervisor.test.ts\", \"tests/integration/pi-extension-surface.test.ts\"\
+      , \"tests/e2e/pi-rpc.test.ts\", \"tests/e2e/codex-mcp.test.ts\", \"plugins/codex/dist/**\"\
+      ]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ]\n- Constraints: Keep `src/core/**` pure; zero runtime npm dependencies; zero\
+      \ `@earendil-works/pi-tui` references in `src/{core,store,runtime,activity}/**`\
+      \ or `.mjs` bundles; strictly hermetic temp `LARVA_HOME` & `PI_CODING_AGENT_DIR`\
+      \ fixtures; zero host `~/.larva` or `~/.pi/agent/settings.json` mutation; no\
+      \ version bump, publish, or push.\n\nAdmit:\n- `npm run typecheck`, targeted\
+      \ `node --test` suites (`tests/unit/supervisor.test.ts`, `tests/integration/pi-extension-surface.test.ts`,\
+      \ `tests/e2e/pi-rpc.test.ts`, `tests/e2e/codex-mcp.test.ts`), `npm run build`,\
+      \ and `git diff --exit-code plugins/codex/` (under physical checkout-local `node_modules/`)\
+      \ all pass on the committed tree, with real-Pi regressions proving all three\
+      \ F1 counterexamples are closed and normal no-duplicate/no-extra-turn settlement\
+      \ + exact `inFlightTotal` hold.\n\nRecovery:\n- If native Pi lifecycle/context-hook\
+      \ event semantics expose a contract contradiction that cannot be satisfied without\
+      \ violating non-goals (no vendor-private hooks or shadow queues), pause dependent\
+      \ work and raise an evidence-backed design objection with a minimal reproduction."
+    verification: npm run typecheck && node --test tests/unit/supervisor.test.ts tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-rpc.test.ts tests/e2e/codex-mcp.test.ts && npm run build && git
+      diff --exit-code plugins/codex/
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/supervisor.ts
+    - src/pi-extension.ts
+    - tests/unit/supervisor.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    - tests/e2e/codex-mcp.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
+    agent: senior-engineer
