@@ -166872,18 +166872,36 @@ phases:
       \ session branch JSONL records, and per-item output content (not just mocks\
       \ or `send` call counts).\n  - Explicitly mark any unverified token/cost claims\
       \ `UNPROVEN`; do NOT require a formal cost/latency metric table or exhaustive\
-      \ special-case replay matrix, and never copy private session files.\n\nBoundary:\n\
-      - Owner: integration-verifier. Repo: /Users/tefx/Projects/larva (read-only;\
-      \ zero repo edits, zero host `~/.larva` or `~/.pi/agent/settings.json` mutation,\
-      \ zero paid LLM calls, zero publish/push).\n- scope.allowed_paths: []\n- scope.blocked_paths:\
-      \ [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\"\
-      , \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n- Reproducible command receipts,\
-      \ exit codes, clean-package smoke transcript, and controlled real-Pi verification\
-      \ evidence (provider requests, branch JSONL, per-item output across TUI/RPC/`pi\
-      \ -p`/JSON + MCP parity; unverified token/cost marked `UNPROVEN`) reported in\
-      \ `verifier.report.v2`.\n\nRecovery:\n- Report any failing invariant with minimal\
-      \ counterexample and exact command/transcript evidence without modifying repo\
-      \ files."
+      \ special-case replay matrix, and never copy private session files.\n\nScope\
+      \ Exclusions (SCOPE_BOUNDARY_CLOSE — software-architect ruling `local:sig_f99e9396c1da4d84a26cd9db17950392`):\n\
+      - Exclude ONLY: rewrites or deletions of `larva_subagent_wait` or `larva-subagent-result`\
+      \ bodies performed by a subsequent third-party `before_provider_request` handler\
+      \ running after Larva's `before_provider_request` handler has returned in the\
+      \ same request chain (symmetric for wait and callback).\n- Preserved Observation\
+      \ & Interoperability Limitation: keep the original `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
+      \ `DISPROVEN` counterexample observation (`git:2b0502e2322448b1133500051f9506676dde6483`)\
+      \ and known user-facing interoperability limitation visible (extensions that\
+      \ rewrite wait/callback payloads should run prior to Larva or leave those bodies\
+      \ intact; Larva cannot observe or guarantee final wire payload after a later-loaded\
+      \ `before_provider_request` handler within Pi's public Extension API).\n- Non-Exempted\
+      \ Scope (no blanket exemption): does NOT exempt changes effective before Larva's\
+      \ observation point (`context_edit`, `compaction`, `context`, `context_with_system`,\
+      \ or earlier `before_provider_request` handlers), normal controlled provider\
+      \ tests, error/abort recovery (`agent_before_settle` abort, HTTP 400, etc.),\
+      \ exact `inFlightTotal`, per-item identity, or any loss observed under a managed\
+      \ default extension combination.\n\nBoundary:\n- Owner: integration-verifier.\
+      \ Repo: /Users/tefx/Projects/larva (read-only; zero repo edits, zero host `~/.larva`\
+      \ or `~/.pi/agent/settings.json` mutation, zero paid LLM calls, zero publish/push).\n\
+      - scope.allowed_paths: []\n- scope.blocked_paths: [\"plan.yaml\", \"src/**\"\
+      , \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\", \"package.json\"\
+      , \"tsconfig.json\"]\n\nAdmit:\n- Reproducible command receipts, exit codes,\
+      \ clean-package smoke transcript, and controlled real-Pi verification evidence\
+      \ (provider requests, branch JSONL, per-item output across TUI/RPC/`pi -p`/JSON\
+      \ + MCP parity; unverified token/cost marked `UNPROVEN`) reported in `verifier.report.v2`,\
+      \ evaluated under the narrow `SCOPE_BOUNDARY_CLOSE` exclusion above without\
+      \ suppressing the preserved `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
+      \ observation.\n\nRecovery:\n- Report any failing invariant with minimal counterexample\
+      \ and exact command/transcript evidence without modifying repo files."
     verification: npm run typecheck && npm test && npm run build && git diff --exit-code
       plugins/codex/
     evidence_template: '`verifier.report.v2` with exact command receipts (`typecheck`,
@@ -166975,15 +166993,35 @@ phases:
       \ evidence: actual provider requests, session branch JSONL records, and per-item\
       \ output content asserted across TUI/RPC/`pi -p`/JSON + MCP parity + clean-package\
       \ smoke (reusing unchanged pass evidence where inputs did not change; unverified\
-      \ token/cost claims marked `UNPROVEN`).\n\nBoundary:\n- Owner: gate-reviewer.\
-      \ Repo: /Users/tefx/Projects/larva (read-only; zero repo edits).\n- scope.allowed_paths:\
+      \ token/cost claims marked `UNPROVEN`).\n\nScope Exclusions (SCOPE_BOUNDARY_CLOSE\
+      \ — software-architect ruling `local:sig_f99e9396c1da4d84a26cd9db17950392`):\n\
+      - Exclude ONLY: rewrites or deletions of `larva_subagent_wait` or `larva-subagent-result`\
+      \ bodies performed by a subsequent third-party `before_provider_request` handler\
+      \ running after Larva's `before_provider_request` handler has returned in the\
+      \ same request chain (symmetric for wait and callback).\n- Preserved Observation\
+      \ & Interoperability Limitation: keep the original `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
+      \ `DISPROVEN` counterexample observation (`git:2b0502e2322448b1133500051f9506676dde6483`)\
+      \ and known user-facing interoperability limitation visible (extensions that\
+      \ rewrite wait/callback payloads should run prior to Larva or leave those bodies\
+      \ intact; Larva cannot observe or guarantee final wire payload after a later-loaded\
+      \ `before_provider_request` handler within Pi's public Extension API).\n- Non-Exempted\
+      \ Scope (no blanket exemption): does NOT exempt changes effective before Larva's\
+      \ observation point (`context_edit`, `compaction`, `context`, `context_with_system`,\
+      \ or earlier `before_provider_request` handlers), normal controlled provider\
+      \ tests, error/abort recovery (`agent_before_settle` abort, HTTP 400, etc.),\
+      \ exact `inFlightTotal`, per-item identity, or any loss observed under a managed\
+      \ default extension combination.\n\nBoundary:\n- Owner: gate-reviewer. Repo:\
+      \ /Users/tefx/Projects/larva (read-only; zero repo edits).\n- scope.allowed_paths:\
       \ []\n- scope.blocked_paths: [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\"\
       , \"design/**\", \"plugins/**\", \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n\
       - `gate.report.v2` verdict (`PASS` or `FAIL` with exact file:line blocking findings)\
-      \ anchored to the same committed `HEAD` as `verify_runtime` and `verify_public_surface`.\n\
-      \nRecovery:\n- On `FAIL`, orchestrator defers all peer terminal steps (`verify_runtime`,\
-      \ `verify_public_surface`, `gate`) together back to `PENDING` and schedules\
-      \ bounded repair step(s) ahead of them without reopening completed `DONE` steps."
+      \ anchored to the same committed `HEAD` as `verify_runtime` and `verify_public_surface`,\
+      \ evaluated under the narrow `SCOPE_BOUNDARY_CLOSE` exclusion above without\
+      \ suppressing the preserved `F1-PROVIDER-STAGE` / `F1-PROVIDER-STAGE-CALLBACK`\
+      \ observation.\n\nRecovery:\n- On `FAIL`, orchestrator defers all peer terminal\
+      \ steps (`verify_runtime`, `verify_public_surface`, `gate`) together back to\
+      \ `PENDING` and schedules bounded repair step(s) ahead of them without reopening\
+      \ completed `DONE` steps."
     verification: Direct diff audit of 94eb6600e3a22a5486741baf11a05a1c99b8ef66..HEAD
       + peer verify_runtime and verify_public_surface receipts against [R1]-[P3],
       [Gate], and AGENTS.md invariants
