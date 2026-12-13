@@ -166536,7 +166536,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.pi_wake_and_tools
     name: 'Wave 2A: Pi Proactive Wake/Batch Flush, Slim Wait/Status Model Content
       & Inspector Parity ([P1], [P2])'
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -166642,10 +166642,12 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.shared_mechanism
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T17:47:00.274443Z'
   - id: larva_0_9_wait_callback_settlement.pi_ui_and_docs
     name: 'Wave 2B: Pi Wait TUI Execution/Output Views & Architecture/Guide Documentation
       ([P3])'
-    status: pending
+    status: claimed
     description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
       Deliver:\n- [P3 UI] src/ui/pi-message-views.ts (lines 149-182, 286) & src/ui/pi-subagent-console-tui.ts\
       \ (preserve workbench): Update Pi `wait` TUI rendering to explicitly distinguish\
@@ -166707,6 +166709,8 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.shared_mechanism
     agent: frontend-engineer
+    claimed_by: frontend-engineer
+    claimed_at: '2026-12-13T17:47:00.275321Z'
   - id: larva_0_9_wait_callback_settlement.consolidate_and_e2e
     name: 'Wave 3: Cross-Branch Consolidation, Controlled Real-Pi E2E Verification
       & Build/Codex Parity'
