@@ -166920,6 +166920,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     - larva_0_9_wait_callback_settlement.repair_native_id_replay
+    - larva_0_9_wait_callback_settlement.rebuild_wait_correlation
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
@@ -166973,6 +166974,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     - larva_0_9_wait_callback_settlement.repair_native_id_replay
+    - larva_0_9_wait_callback_settlement.rebuild_wait_correlation
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
@@ -167045,6 +167047,7 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     - larva_0_9_wait_callback_settlement.repair_pi_messages_container
     - larva_0_9_wait_callback_settlement.repair_native_id_replay
+    - larva_0_9_wait_callback_settlement.rebuild_wait_correlation
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
@@ -167568,3 +167571,80 @@ phases:
       settling inFlightTotal 1->0 with zero duplicate callbacks)
 
       - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
+  - id: larva_0_9_wait_callback_settlement.rebuild_wait_correlation
+    name: 'Rebuild Wait Correlation: Per-Candidate Structured Wait Pairing (CLEAN_SLATE_REBUILD
+      + PIVOT_PI_DOWN) ([R2], [P1])'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve DELTA Gate blocking finding `F1-RENAMED-WAIT-SWAP`\
+      \ (`REPAIR_REGRESSION`, `[R2]`, `[P1]` at `91e17821`) per `software-architect`\
+      \ `CLEAN_SLATE_REBUILD` + `PIVOT_PI_DOWN` ruling `local:sig_3e9799e33dab4440b8d49e8370410662`:\n\
+      \  1. **Clean-slate removal of positional zip (`src/pi-extension.ts`)**:\n \
+      \    - Delete full-history `waitIds` equal-length ordinal zipping (`waitBindings`).\n\
+      \     - Do NOT patch conditions onto the ordinal map, and do NOT build a generic\
+      \ parameter canonicalizer, key-sorting/hashing engine, or provider ID-normalization\
+      \ clone.\n  2. **Per-candidate authoritative correlation (`src/pi-extension.ts`)**:\n\
+      \     - Anchor each candidate on its selected branch original wait call, original\
+      \ `toolCallId` / `entryId`, complete result body, and `run_epoch`.\n     - On\
+      \ valid conversation result slots (`messages`, `input`, `contents`, `context.messages`),\
+      \ associate the result slot's `wireId` with the matching `larva_subagent_wait`\
+      \ wire declaration in that container.\n  3. **Unambiguous direct ID + structured\
+      \ evidence on rename (`src/pi-extension.ts`)**:\n     - Preserve unambiguous\
+      \ direct exact-ID fallback (including minimal fixtures without declarations\
+      \ and Google `id === undefined`) while forbidding known wire-ID collisions/conflicts\
+      \ from bypassing via the exact shortcut.\n     - When a wire ID is renamed (`wireId\
+      \ !== anchor`), verify structured evidence of the same `larva_subagent_wait`\
+      \ request using ONLY existing wait schema fields (`ordered task_ids`, `return_when`\
+      \ with default `\"all\"` per contract, `timeout_ms` via standard `JSON.parse`\
+      \ or existing object — direct structural comparison, no generic normalizer)\
+      \ and unique unambiguous matching so legitimately reordered paired waits (both\
+      \ declaration & result reordered together) still settle while swapped/mismatched/colliding/unidentifiable\
+      \ candidates fail closed and keep fallback callbacks ONLY for the affected items.\n\
+      \     - Do NOT globally reject merely because an earlier/other same-arg wait\
+      \ exists in history when exact anchors or real distinct result bodies disambiguate\
+      \ (and do not fabricate harm when identical args produce identical results).\n\
+      \  4. **Preserved invariants & existing suites without matrix bloat (`tests/integration/pi-extension-surface.test.ts`,\
+      \ `tests/e2e/pi-rpc.test.ts`)**:\n     - Verify `/tmp/larva-review/gate-91e17821-wait-pairing.mjs`\
+      \ (3/3: `renamed`, `moved-with-exact-anchors`, `reordered-renamed` passing),\
+      \ paired declaration+result reorder positive control, `/tmp/larva-review/gate-a6602151-virtual-route.mjs`\
+      \ (3/3), and preserved F1 controls in `tests/integration/pi-extension-surface.test.ts`\
+      \ + `tests/e2e/pi-rpc.test.ts` (replacing any synthetic test assertion that\
+      \ forces ordinal-only or global-veto rules if it contradicts real harm, while\
+      \ preserving all mismatch-safety assertions).\n     - Keep `Fleet` / global\
+      \ scheduling untouched; preserve all `DONE` step invariants and existing `SCOPE_BOUNDARY_CLOSE`\
+      \ exclusions verbatim without widening.\n  5. **Codex dist parity (`plugins/codex/dist/pi-extension.js`)**:\n\
+      \     - Rebuild under physical checkout-local `node_modules/` (never a parent-worktree\
+      \ symlink) so `npm run build && git diff --exit-code plugins/codex/` exits 0\
+      \ with zero `../../../node_modules/yaml/` labels and zero `@earendil-works/pi-tui`\
+      \ references in `.mjs` bundles.\n\nBoundary:\n- Owner: senior-engineer. Repo:\
+      \ /Users/tefx/Projects/larva only.\n- scope.allowed_paths: [\"src/pi-extension.ts\"\
+      , \"plugins/codex/dist/pi-extension.js\", \"tests/integration/pi-extension-surface.test.ts\"\
+      , \"tests/e2e/pi-rpc.test.ts\"]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\"\
+      , \"tsconfig.json\"]\n- Constraints: Keep `src/core/**` pure; zero runtime npm\
+      \ dependencies; zero `@earendil-works/pi-tui` references in `src/{core,store,runtime,activity}/**`\
+      \ or `.mjs` bundles; strictly hermetic temp `LARVA_HOME` & `PI_CODING_AGENT_DIR`\
+      \ fixtures; zero host `~/.larva` or `~/.pi/agent/settings.json` mutation; no\
+      \ version bump, publish, or push.\n\nAdmit:\n- `npm run typecheck`, targeted\
+      \ `node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts`,\
+      \ `/tmp/larva-review/gate-91e17821-wait-pairing.mjs` (3/3), paired declaration+result\
+      \ reorder positive control, `/tmp/larva-review/gate-a6602151-virtual-route.mjs`\
+      \ (3/3), `npm run build`, and `git diff --exit-code plugins/codex/` (under physical\
+      \ checkout-local `node_modules/`) all pass on the committed tree, proving full-history\
+      \ `waitIds` positional zipping (`waitBindings`) is removed and per-candidate\
+      \ structured correlation settles unambiguous exact, renamed, cross-API, and\
+      \ paired-reordered waits while failing closed (preserving fallback callbacks\
+      \ only for affected items) on swapped, mismatched, colliding, or unidentifiable\
+      \ candidates.\n\nRecovery:\n- If any wire replay surface reveals an unresolvable\
+      \ ambiguity within Pi's public Extension API, pause dependent work and raise\
+      \ an evidence-backed design objection with the minimal observed payload counterexample."
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-rpc.test.ts && npm run build && git diff --exit-code plugins/codex/
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.repair_native_id_replay
+    agent: senior-engineer
