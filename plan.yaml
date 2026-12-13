@@ -166998,7 +166998,7 @@ phases:
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -167070,3 +167070,5 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-13T18:44:46.974087Z'
