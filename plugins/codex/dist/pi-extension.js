@@ -15549,16 +15549,27 @@ function wakeSubagentTurn(pi) {
   );
 }
 var waitName = "larva_subagent_wait";
+function waitRequest(args) {
+  try {
+    return admitToolInput(waitName, commonToolSchemas[waitName], typeof args === "string" ? JSON.parse(args) : args);
+  } catch {
+    return;
+  }
+}
+function sameWait(a, b) {
+  return (a.return_when ?? "all") === (b.return_when ?? "all") && a.timeout_ms === b.timeout_ms && a.task_ids.length === b.task_ids.length && a.task_ids.every((task, i) => task === b.task_ids[i]);
+}
 function projectedBodies(messages, ctx) {
   const waits = /* @__PURE__ */ new Map(), results = /* @__PURE__ */ new Map();
-  const waitIds = [];
+  const originals = /* @__PURE__ */ new Set();
   for (const message2 of messages) {
     if (message2.role === "assistant" && message2.stopReason !== "error" && message2.stopReason !== "aborted") {
-      for (const part of message2.content ?? []) if (part.type === "toolCall" && part.name === waitName) waitIds.push(part.id);
+      for (const part of message2.content ?? []) if (part.type === "toolCall" && part.name === waitName) originals.add(part.id);
     } else if (message2.role === "custom" && message2.customType === "larva-subagent-result" && isRecord(message2.details) && typeof message2.details.callback_id === "string" && typeof message2.content === "string") {
       results.set(message2.details.callback_id, message2.content);
     } else if (message2.role === "toolResult" && message2.toolName === waitName && !message2.isError && message2.content.length === 1 && message2.content[0].type === "text") {
-      waits.set(message2.toolCallId, message2.content[0].text);
+      originals.add(message2.toolCallId);
+      waits.set(message2.toolCallId, { text: message2.content[0].text });
     }
   }
   const sources = [];
@@ -15567,54 +15578,54 @@ function projectedBodies(messages, ctx) {
     if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && typeof entry.content === "string" && results.get(entry.details.callback_id) === entry.content) {
       sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
     }
-    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== waitName || entry.message.isError) continue;
-    const { content, toolCallId } = entry.message;
-    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) {
-      sources.push({ entryId: entry.id, toolCallId, text: content[0].text });
+    if (entry.type !== "message") continue;
+    const message2 = entry.message;
+    if (message2.role === "assistant" && message2.stopReason !== "error" && message2.stopReason !== "aborted") {
+      for (const part of message2.content ?? []) {
+        if (part.type !== "toolCall" || part.name !== waitName) continue;
+        const wait2 = waits.get(part.id);
+        if (wait2) wait2.request = structuredClone(waitRequest(part.arguments));
+      }
+    }
+    if (message2.role !== "toolResult" || message2.toolName !== waitName || message2.isError) continue;
+    const { content, toolCallId } = message2;
+    const wait = waits.get(toolCallId);
+    if (wait && content.length === 1 && content[0].type === "text" && wait.text === content[0].text) {
+      sources.push({ entryId: entry.id, toolCallId, ...wait });
     }
   }
-  return { sources, waitIds };
+  return { sources, originals };
 }
-function waitBindings(key2, messages, { waitIds, sources }, candidates2) {
-  const exact = /* @__PURE__ */ new Map();
-  const originals = new Set(waitIds);
-  if (originals.size !== waitIds.length) return;
-  for (const source of sources) if ("toolCallId" in source) originals.add(source.toolCallId);
-  for (const id of originals) {
-    const anchor = key2 === "input" ? id.split("|", 1)[0] : id;
-    exact.set(anchor, exact.has(anchor) ? void 0 : id);
-  }
-  const wire = [];
-  function declare(name, id) {
-    if (name === waitName) wire.push(id);
-    else if (typeof id === "string" && candidates2.has(id)) exact.set(id, void 0);
+function waitDeclarations(key2, messages, relevant) {
+  const declarations = /* @__PURE__ */ new Map();
+  function declare(name, id, args) {
+    if (typeof id !== "string" || !relevant(id)) return;
+    declarations.set(id, name === waitName && !declarations.has(id) ? waitRequest(args) ?? null : null);
   }
   for (const m of messages) {
-    if (!isRecord(m)) continue;
-    if (key2 === "input" && m.type === "function_call" && m.role === void 0) declare(m.name, m.call_id);
+    if (!isRecord(m) || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    if (key2 === "input" && m.type === "function_call" && m.role === void 0) declare(m.name, m.call_id, m.arguments);
     if (key2 === "contents" && m.role === "model" && Array.isArray(m.parts)) {
-      for (const part of m.parts) if (isRecord(part) && isRecord(part.functionCall)) declare(part.functionCall.name, part.functionCall.id);
+      for (const part of m.parts) if (isRecord(part) && isRecord(part.functionCall)) {
+        declare(part.functionCall.name, part.functionCall.id, part.functionCall.args);
+      }
     }
-    if (key2 !== "messages" && key2 !== "context.messages" || m.role !== "assistant" || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    if (key2 !== "messages" && key2 !== "context.messages" || m.role !== "assistant") continue;
     if (key2 === "messages") for (const calls of [m.tool_calls, m.toolCalls]) {
       if (Array.isArray(calls)) for (const call of calls) {
-        if (isRecord(call) && (call.type === void 0 || call.type === "function") && isRecord(call.function)) declare(call.function.name, call.id);
+        if (isRecord(call) && (call.type === void 0 || call.type === "function") && isRecord(call.function)) {
+          declare(call.function.name, call.id, call.function.arguments);
+        }
       }
     }
     if (Array.isArray(m.content)) for (const part of m.content) {
       if (!isRecord(part)) continue;
-      if (part.type === "toolCall" || key2 === "messages" && part.type === "tool_use") declare(part.name, part.id);
-      if (key2 === "messages" && isRecord(part.toolUse)) declare(part.toolUse.name, part.toolUse.toolUseId);
+      if (part.type === "toolCall") declare(part.name, part.id, part.arguments);
+      if (key2 === "messages" && part.type === "tool_use") declare(part.name, part.id, part.input);
+      if (key2 === "messages" && isRecord(part.toolUse)) declare(part.toolUse.name, part.toolUse.toolUseId, part.toolUse.input);
     }
   }
-  if (!wire.length) return exact;
-  if (wire.length !== waitIds.length) return;
-  const paired = /* @__PURE__ */ new Map();
-  for (const [index, id] of wire.entries()) {
-    if (typeof id !== "string" || !id || paired.has(id) || exact.has(id) && exact.get(id) !== waitIds[index]) return;
-    paired.set(id, waitIds[index]);
-  }
-  return paired;
+  return declarations;
 }
 function requestBodies(payload, projected) {
   const matched = /* @__PURE__ */ new Set();
@@ -15684,10 +15695,19 @@ function requestBodies(payload, projected) {
     }
   }
   if (candidates2.size) {
-    const bindings = waitBindings(key2, messages, projected, candidates2);
-    if (bindings) for (const [id, rows2] of candidates2) {
-      const original = bindings.get(id);
-      for (const source of rows2) if (source.toolCallId === original) matched.add(source.entryId);
+    const anchor = (id) => key2 === "input" ? id.split("|", 1)[0] : id;
+    const originals = Map.groupBy(projected.originals, anchor);
+    const declarations = waitDeclarations(key2, messages, (id) => candidates2.has(id) || originals.has(id));
+    for (const [id, rows2] of candidates2) {
+      const declared = declarations.get(id), direct = originals.get(id);
+      if (declared === null || rows2.some((row) => row.text !== rows2[0].text)) continue;
+      for (const source of rows2) {
+        if (direct) {
+          if (direct.length !== 1 || direct[0] !== source.toolCallId) continue;
+        } else if (!declared || declarations.has(anchor(source.toolCallId))) continue;
+        if (declared && (!source.request || !sameWait(declared, source.request))) continue;
+        matched.add(source.entryId);
+      }
     }
   }
   return matched;

@@ -1441,8 +1441,8 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
     const messageEntryId = append({ type: "message", message: { role: "assistant", stopReason: "stop" } });
     await host.emit("turn_end", { type: "turn_end", outcome: "completed", messageEntryId, toolResults: [], entries: [] });
   };
-  const consume = async (message: object, payload: object) => {
-    await turn([message], payload);
+  const consume = async (messages: object[], payload: object) => {
+    await turn(messages, payload);
     const draft = await host.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] });
     assert.equal(total(), 1, "preview never retires a result");
     if (!draft) await host.emit("agent_settled", { aborted: false });
@@ -1488,13 +1488,28 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
       const { details } = await execute("larva_subagent", format, { persona_id: "worker", task });
       assert.equal(details.status, "accepted", JSON.stringify(details));
       const toolCallId = format === "responses" ? "call|fc_item" : format === "user" ? `call_${"a".repeat(35)}` : `wait-${format}`;
-      append({ type: "message", message: { role: "assistant", stopReason: "toolUse" } });
+      const input = { task_ids: [details.task_id], timeout_ms: format === "mistral" ? 500 : 5000 };
+      const call = { type: "toolCall", name: wait, id: toolCallId, arguments: input };
+      const assistant = { role: "assistant", stopReason: "toolUse", content: [call] };
+      const history: object[] = [];
+      if (format === "mistral") {
+        // Same request, distinct real body. The provider keeps only the later pair.
+        const id = "earlier-wait";
+        const earlier = { ...assistant, content: [{ ...call, id }] };
+        append({ type: "message", message: earlier });
+        const { content, isError } = await execute(wait, id, input);
+        assert.equal(JSON.parse(content[0].text).timed_out, true);
+        const snapshot = { role: "toolResult", toolName: wait, toolCallId: id, isError, content };
+        append({ type: "message", message: snapshot });
+        history.push(earlier, snapshot);
+      }
+      append({ type: "message", message: assistant });
       const ready = Promise.withResolvers<void>();
       const onState = (state: LarvaRuntimeStateV1) => {
         if (state.subagents.pendingResultCallbacks === 1) ready.resolve();
       };
       host.events.on(changed, onState);
-      const pending = execute(wait, toolCallId, { task_ids: [details.task_id], timeout_ms: 5000 });
+      const pending = execute(wait, toolCallId, input);
       (await f.provider(0, task)).reply(`Output for ${format}`);
       const { content, isError } = await pending;
       const body = content[0].text;
@@ -1507,45 +1522,55 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
         // Receipts accumulate until settlement: none of these completed turns
         // may prevent the fallback callback below, even on a direct ID hit.
         const long = `${toolCallId}extra`;
-        const calls = (ids: string[]) => ({ role: "assistant", stopReason: "toolUse",
-          content: ids.map(id => ({ type: "toolCall", name: wait, id })) });
-        const chat = (ids: string[], id: string) => ({ messages: [
-          { role: "assistant", tool_calls: ids.map(id => ({ type: "function", function: { name: wait }, id })) },
-          { role: "tool", tool_call_id: id, content: body },
+        const other = { ...input, task_ids: ["another-task"] };
+        const projected = [{ ...assistant, content: [{ ...call, id: long, arguments: other }, call] }, message];
+        const declare = (id: string, args: object = input, name = wait) =>
+          ({ type: "function", function: { name, arguments: JSON.stringify(args) }, id });
+        const chat = (id: string, ...tool_calls: object[]) => ({ messages: [
+          { role: "assistant", tool_calls }, { role: "tool", tool_call_id: id, content: body },
         ] });
-        const projected = [calls([long, toolCallId]), message];
-        await turn(projected, chat([long.slice(0, 40), toolCallId], toolCallId)); // truncation collision
-        await turn(projected, chat([toolCallId, long], toolCallId)); // crossed anchors
-        await turn(projected, chat(["wire-a", "wire-a"], "wire-a")); // two renamed calls collide
-        await turn(projected, chat(["wire-a", "wire-b"], "wire-a")); // B's body under A
-        await turn(projected, chat(["wire-b"], "wire-b")); // incomplete alignment
-        await turn(projected, chat([], "other"));
-        await turn(projected, { input: [{ type: "function_call", name: wait, call_id: "wire-a" },
-          { type: "function_call", name: wait, call_id: "wire-b" }, { type: "function_call_output", call_id: toolCallId, output: body }] });
-        await turn(projected, { input: [{ type: "function_call", name: wait, call_id: "wire-a" },
-          { type: "function_call", name: wait, call_id: "wire-b" }, { type: "function_call", name: "other", call_id: "wire-b" },
+        await turn(projected, chat(toolCallId, declare(long.slice(0, 40), other), declare(toolCallId))); // truncation collision
+        await turn(projected, chat(toolCallId, declare(toolCallId, other), declare(long))); // crossed requests
+        await turn(projected, chat(toolCallId, declare(toolCallId), declare(toolCallId, input, "other")));
+        await turn(projected, chat("wire-a", declare("wire-a"), declare("wire-a")));
+        await turn(projected, chat("wire-a", declare("wire-a", other), declare("wire-b"))); // moved body
+        await turn(projected, chat("wire-a", declare("wire-b"))); // missing declaration
+        await turn(projected, chat("wire-a", declare("wire-a"), declare(toolCallId))); // original declaration still present
+        await turn(projected, { context: { messages: [{ ...assistant, stopReason: "aborted", content: [{ ...call, id: "wire-a" }] },
+          { ...message, toolCallId: "wire-a" }] } });
+        await turn(projected, chat("wire-a", declare("wire-a", { ...input, timeout_ms: 0 })));
+        await turn(projected, chat("wire-a", declare("wire-a", { ...input, return_when: "any" })));
+        await turn(projected, chat("other"));
+        const response = { type: "function_call", name: wait, call_id: "wire-b", arguments: JSON.stringify(input) };
+        await turn(projected, { input: [{ ...response, call_id: toolCallId, arguments: "{" },
+          { type: "function_call_output", call_id: toolCallId, output: body }] });
+        await turn(projected, { input: [response, { ...response, name: "other" },
           { type: "function_call_output", call_id: "wire-b", output: body }] });
       }
       const waits: Record<string, object> = {
         chat: { messages: [{ role: "tool", tool_call_id: toolCallId, content: body }] },
-        mistral: { messages: [{ role: "tool", toolCallId, name: wait, content }] },
+        mistral: { messages: [{ role: "assistant", toolCalls: [{ id: "alias", function: { name: wait,
+          arguments: JSON.stringify({ timeout_ms: input.timeout_ms, return_when: "all", task_ids: input.task_ids }) } }] },
+          { role: "tool", toolCallId: "alias", name: wait, content }] },
         responses: { input: [{ type: "function_call_output", call_id: "call", output: body }] },
-        anthropic: { messages: [user({ type: "tool_result", tool_use_id: toolCallId, content })] },
-        bedrock: { messages: [user({ toolResult: { toolUseId: toolCallId, content: [{ text: body }] } })] },
+        anthropic: { messages: [{ role: "assistant", content: [{ type: "tool_use", id: "alias", name: wait, input }] },
+          user({ type: "tool_result", tool_use_id: "alias", content })] },
+        bedrock: { messages: [{ role: "assistant", content: [{ toolUse: { toolUseId: "alias", name: wait, input } }] },
+          user({ toolResult: { toolUseId: "alias", content: [{ text: body }] } })] },
         google: { contents: [{ role: "user", parts: [google(wait, body)] }] },
         native: { messages: [message] },
-        "pi-wait": { context: { messages: [message] } },
+        "pi-wait": { context: { messages: [{ ...assistant, content: [{ ...call, id: "alias" }] }, { ...message, toolCallId: "alias" }] } },
       };
       if (waits[format]) {
-        assert.equal(await consume(message, waits[format]), undefined, format);
+        assert.equal(await consume([...history, assistant, message], waits[format]), undefined, format);
       } else {
-        const draft = await consume(message, decoys(format, body, toolCallId, true));
+        const draft = await consume([assistant, message], decoys(format, body, toolCallId, true));
         assert.ok(isRecord(draft) && Array.isArray(draft.entries) && draft.entries.length === 1);
         const [row] = draft.entries;
         assert.equal(row.details.callback_id, details.run_epoch);
         append(row);
         const callback = { ...row, role: "custom" };
-        assert.equal(await consume(callback, decoys(format, row.content, details.run_epoch, false)), undefined);
+        assert.equal(await consume([callback], decoys(format, row.content, details.run_epoch, false)), undefined);
         assert.equal(total(), 1, `decoys cannot discharge a callback: ${format}`);
         const callbacks: Record<string, object> = {
           user: { messages: [{ role: "user", content: row.content }] },
@@ -1556,7 +1581,7 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
           "pi-user": { context: { messages: [user(text(row.content))] } },
         };
         const recovery = format.startsWith("mixed-") ? { context: { messages: [callback] } } : callbacks[format];
-        assert.equal(await consume(callback, recovery), undefined, format);
+        assert.equal(await consume([callback], recovery), undefined, format);
       }
       assert.equal(total(), 0, format);
     }

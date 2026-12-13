@@ -191,6 +191,68 @@ const observeFleet = `
 const userTexts = (messages: { role: string; content: unknown }[]) => messages.filter(m => m.role === "user")
   .flatMap(m => Array.isArray(m.content) ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : [m.content]);
 
+for (const variant of ["paired", "swapped", "one collision"] as const) {
+  test(`Pi RPC correlates reordered wait declarations: ${variant}`, { timeout: 20_000 }, () => fixture(async f => {
+    const wait = "larva_subagent_wait", tasks = ["First dependency", "Second dependency"];
+    const provider = join(dirname(f.modelCatalog), "provider.mjs"), original = join(dirname(f.modelCatalog), "original.mjs");
+    await rename(provider, original);
+    await f.config({ subagent: { extension_sources: [original] } });
+    await writeFile(provider, `import register from './original.mjs';
+      export default pi => {
+        register(pi);
+        ${observeFleet}
+        pi.on('before_provider_request', ({ payload }) => {
+          const rows = payload.messages;
+          const turn = rows.find(m => m.tool_calls?.every(c => c.function.name === '${wait}') && m.tool_calls.length === 2);
+          if (!turn) return;
+          const results = turn.tool_calls.map(c => rows.find(m => m.role === 'tool' && m.tool_call_id === c.id));
+          const calls = turn.tool_calls.toReversed().map((call, i) => ({ ...call, id: 'wire-' + i }));
+          const slots = calls.map(({ id }, i) => ({ ...results[${variant === "swapped" ? "i" : "1 - i"}], tool_call_id: id }));
+          if (${variant === "one collision"}) calls.push(calls[0]);
+          return { ...payload, messages: rows.flatMap(m => m === turn ? [{ ...m, tool_calls: calls }, ...slots] : results.includes(m) ? [] : [m]) };
+        });
+      };`);
+    const pi = f.pi(["--larva-persona", "parent"]);
+    const total = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText).inFlightTotal;
+    const from = await pi.prompt("Launch two dependencies");
+    (await f.provider(0, "Launch two dependencies")).reply(tasks.map(task => tool("larva_subagent", { persona_id: "worker", task })));
+    const workers = await Promise.all(tasks.map(task => f.provider(1, task)));
+    const parent = await f.provider(1, '"status":"accepted"');
+    const runs = parent.payload.messages.filter(m => m.role === "tool").map(m => JSON.parse(String(m.content)));
+    assert.equal(runs.length, 2);
+    parent.reply(runs.map(r => tool(wait, { task_ids: [r.task_id], timeout_ms: 5000 })));
+    for (const [i, worker] of workers.entries()) {
+      await pi.frame(from, "tool_execution_update", e => e.toolName === wait && e.partialResult.details.runs[0].task_id === runs[i].task_id);
+      worker.reply(`Terminal result ${i}`);
+    }
+    await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 2);
+    const first = await f.provider(4, "Terminal result");
+    const calls = first.payload.messages.flatMap(m => "tool_calls" in m && Array.isArray(m.tool_calls) ? m.tool_calls : [])
+      .filter(c => c.function.name === wait);
+    const slots = first.payload.messages.filter(m => "tool_call_id" in m && String(m.tool_call_id).startsWith("wire-"));
+    assert.deepEqual(calls.map(c => [c.id, JSON.parse(c.function.arguments).task_ids]),
+      (variant === "one collision" ? [1, 0, 1] : [1, 0]).map(i => [`wire-${1 - i}`, [runs[i].task_id]]));
+    assert.deepEqual(slots.map(m => ["tool_call_id" in m && m.tool_call_id, JSON.parse(String(m.content)).runs[0].run_epoch]),
+      (variant === "swapped" ? [0, 1] : [1, 0]).map((i, index) => [`wire-${index}`, runs[i].run_epoch]));
+    assert.equal(total(), 2);
+    first.reply("Consumed the two slots");
+    const expected = (variant === "paired" ? [] : variant === "swapped" ? runs : runs.slice(1)).map(r => r.run_epoch).sort();
+    if (expected.length) {
+      const retry = await f.provider(5, "");
+      const texts = userTexts(retry.payload.messages);
+      assert.deepEqual(runs.filter(r => texts.some(t => t.includes(r.run_epoch))).map(r => r.run_epoch).sort(), expected);
+      retry.reply("Consumed fallback callbacks");
+    }
+    await pi.settled(from);
+    assert.equal(total(), 0);
+    const branch = SessionManager.open((await pi.rpc("get_state")).sessionFile).getBranch();
+    assert.deepEqual(branch.flatMap(e => e.type === "custom_message" && e.customType === "larva-subagent-result" && isRecord(e.details)
+      ? [e.details.run_epoch] : []).sort(), expected);
+    assert.equal(f.requests.length, expected.length ? 6 : 5);
+    assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+  }));
+}
+
 const longWaitId = `call_${"a".repeat(48)}`;
 for (const [delivery, waitId, cross] of [["same-route wait", longWaitId, false], ["cross-API short wait", "call_abc", true],
     ["cross-API long wait", longWaitId, true], ["callback", undefined, false]] as const) {

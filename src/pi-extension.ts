@@ -10,7 +10,7 @@ import { modelMapProfilePath, resolveLarvaHome } from "./core/paths.ts";
 import { clipCodePoints, isRecord } from "./core/predicates.ts";
 import { evaluateEffectiveCanSpawn } from "./core/spawn-policy.ts";
 import { composeToolPolicy, evaluateToolInvocation } from "./core/tool-policy.ts";
-import type { EffectiveCanSpawn, LarvaRuntimeStateV1, PersonaSpec } from "./core/types.ts";
+import type { EffectiveCanSpawn, LarvaRuntimeStateV1, PersonaSpec, SubagentWaitToolInput } from "./core/types.ts";
 import { entryData, reloadSessionProjection, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
 import { branchCallbackEvidence, type FrameBridge } from "./runtime/settlement-barrier.ts";
 import { runtimeSubagents, SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
@@ -21,6 +21,7 @@ import { PersonaStore } from "./store/persona-store.ts";
 import { readTextIfPresent } from "./store/bounded-read.ts";
 import { registerPiCommands, reportPiOutcome } from "./surfaces/pi-commands.ts";
 import { registerPiTools } from "./surfaces/pi-tools.ts";
+import { admitToolInput, commonToolSchemas } from "./surfaces/tool-schemas.ts";
 import { terminalText } from "./ui/pi-tui-chrome.ts";
 
 const childBridge = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
@@ -161,20 +162,33 @@ function wakeSubagentTurn(pi: ExtensionAPI) {
 // A provider may render a callback as plain user text, but a wait must
 // remain a tool result. Keep the branch identity through both projections.
 const waitName = "larva_subagent_wait";
-type ProjectedBody = { entryId: string; text: string } & ({ toolCallId: string } | { callbackId: string });
-type BodyProjection = { sources: ProjectedBody[]; waitIds: string[] };
+type ProjectedBody = { entryId: string; text: string } & ({ toolCallId: string; request?: SubagentWaitToolInput } | { callbackId: string });
+type BodyProjection = { sources: ProjectedBody[]; originals: Set<string> };
+
+function waitRequest(args: unknown): SubagentWaitToolInput | undefined {
+  try {
+    return admitToolInput<SubagentWaitToolInput>(waitName, commonToolSchemas[waitName], typeof args === "string" ? JSON.parse(args) : args);
+  } catch { return; }
+}
+
+function sameWait(a: SubagentWaitToolInput, b: SubagentWaitToolInput) {
+  return (a.return_when ?? "all") === (b.return_when ?? "all") && a.timeout_ms === b.timeout_ms
+    && a.task_ids.length === b.task_ids.length && a.task_ids.every((task, i) => task === b.task_ids[i]);
+}
+
 function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): BodyProjection | undefined {
-  const waits = new Map<string, string>(), results = new Map<string, string>();
-  const waitIds: string[] = [];
+  const waits = new Map<string, { text: string; request?: SubagentWaitToolInput }>(), results = new Map<string, string>();
+  const originals = new Set<string>();
   for (const message of messages) {
     if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
-      for (const part of message.content ?? []) if (part.type === "toolCall" && part.name === waitName) waitIds.push(part.id);
+      for (const part of message.content ?? []) if (part.type === "toolCall" && part.name === waitName) originals.add(part.id);
     } else if (message.role === "custom" && message.customType === "larva-subagent-result" && isRecord(message.details)
         && typeof message.details.callback_id === "string" && typeof message.content === "string") {
       results.set(message.details.callback_id, message.content);
     } else if (message.role === "toolResult" && message.toolName === waitName && !message.isError
         && message.content.length === 1 && message.content[0].type === "text") {
-      waits.set(message.toolCallId, message.content[0].text);
+      originals.add(message.toolCallId);
+      waits.set(message.toolCallId, { text: message.content[0].text });
     }
   }
   const sources: ProjectedBody[] = [];
@@ -185,61 +199,57 @@ function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: Exte
         && results.get(entry.details.callback_id) === entry.content) {
       sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
     }
-    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== waitName || entry.message.isError) continue;
-    const { content, toolCallId } = entry.message;
-    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) {
-      sources.push({ entryId: entry.id, toolCallId, text: content[0].text });
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
+      for (const part of message.content ?? []) {
+        if (part.type !== "toolCall" || part.name !== waitName) continue;
+        const wait = waits.get(part.id);
+        if (wait) wait.request = structuredClone(waitRequest(part.arguments));
+      }
+    }
+    if (message.role !== "toolResult" || message.toolName !== waitName || message.isError) continue;
+    const { content, toolCallId } = message;
+    const wait = waits.get(toolCallId);
+    if (wait && content.length === 1 && content[0].type === "text" && wait.text === content[0].text) {
+      sources.push({ entryId: entry.id, toolCallId, ...wait });
     }
   }
-  return { sources, waitIds };
+  return { sources, originals };
 }
 
-// Pi preserves declaration order but can rename a call and its result together
-// on replay. Use the observed pair, never a guess at the provider's spelling.
-function waitBindings(key: string, messages: unknown[], { waitIds, sources }: BodyProjection, candidates: ReadonlyMap<string, ProjectedBody[]>) {
-  const exact = new Map<string, string | undefined>();
-  const originals = new Set(waitIds);
-  if (originals.size !== waitIds.length) return;
-  for (const source of sources) if ("toolCallId" in source) originals.add(source.toolCallId);
-  for (const id of originals) {
-    // Responses sends call_id, not the optional item_id after the pipe.
-    const anchor = key === "input" ? id.split("|", 1)[0] : id;
-    exact.set(anchor, exact.has(anchor) ? undefined : id);
-  }
-  const wire: unknown[] = [];
-  function declare(name: unknown, id: unknown) {
-    if (name === waitName) wire.push(id);
-    else if (typeof id === "string" && candidates.has(id)) exact.set(id, undefined);
+// Only inspect declarations for exact bodies and their original IDs. A missing
+// declaration can support a direct ID; a conflicting one never can.
+function waitDeclarations(key: string, messages: unknown[], relevant: (id: string) => boolean) {
+  const declarations = new Map<string, SubagentWaitToolInput | null>();
+  function declare(name: unknown, id: unknown, args: unknown) {
+    if (typeof id !== "string" || !relevant(id)) return;
+    declarations.set(id, name === waitName && !declarations.has(id) ? waitRequest(args) ?? null : null);
   }
   for (const m of messages) {
-    if (!isRecord(m)) continue;
-    if (key === "input" && m.type === "function_call" && m.role === undefined) declare(m.name, m.call_id);
+    if (!isRecord(m) || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    if (key === "input" && m.type === "function_call" && m.role === undefined) declare(m.name, m.call_id, m.arguments);
     if (key === "contents" && m.role === "model" && Array.isArray(m.parts)) {
-      for (const part of m.parts) if (isRecord(part) && isRecord(part.functionCall)) declare(part.functionCall.name, part.functionCall.id);
+      for (const part of m.parts) if (isRecord(part) && isRecord(part.functionCall)) {
+        declare(part.functionCall.name, part.functionCall.id, part.functionCall.args);
+      }
     }
-    if ((key !== "messages" && key !== "context.messages") || m.role !== "assistant"
-        || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    if ((key !== "messages" && key !== "context.messages") || m.role !== "assistant") continue;
     if (key === "messages") for (const calls of [m.tool_calls, m.toolCalls]) {
       if (Array.isArray(calls)) for (const call of calls) {
-        if (isRecord(call) && (call.type === undefined || call.type === "function") && isRecord(call.function)) declare(call.function.name, call.id);
+        if (isRecord(call) && (call.type === undefined || call.type === "function") && isRecord(call.function)) {
+          declare(call.function.name, call.id, call.function.arguments);
+        }
       }
     }
     if (Array.isArray(m.content)) for (const part of m.content) {
       if (!isRecord(part)) continue;
-      if (part.type === "toolCall" || (key === "messages" && part.type === "tool_use")) declare(part.name, part.id);
-      if (key === "messages" && isRecord(part.toolUse)) declare(part.toolUse.name, part.toolUse.toolUseId);
+      if (part.type === "toolCall") declare(part.name, part.id, part.arguments);
+      if (key === "messages" && part.type === "tool_use") declare(part.name, part.id, part.input);
+      if (key === "messages" && isRecord(part.toolUse)) declare(part.toolUse.name, part.toolUse.toolUseId, part.toolUse.input);
     }
   }
-  if (!wire.length) return exact;
-  if (wire.length !== waitIds.length) return;
-  const paired = new Map<string, string>();
-  for (const [index, id] of wire.entries()) {
-    // A collision or crossed exact anchor invalidates the alignment, even
-    // when the result happens to carry one of the original IDs verbatim.
-    if (typeof id !== "string" || !id || paired.has(id) || (exact.has(id) && exact.get(id) !== waitIds[index])) return;
-    paired.set(id, waitIds[index]);
-  }
-  return paired;
+  return declarations;
 }
 
 // Inspect only conversation slots at our public request hook. An exact copy
@@ -315,10 +325,24 @@ function requestBodies(payload: unknown, projected: BodyProjection | undefined) 
     }
   }
   if (candidates.size) {
-    const bindings = waitBindings(key, messages, projected, candidates);
-    if (bindings) for (const [id, rows] of candidates) {
-      const original = bindings.get(id);
-      for (const source of rows) if (source.toolCallId === original) matched.add(source.entryId);
+    // Responses sends call_id, not the optional item_id after the pipe.
+    const anchor = (id: string) => key === "input" ? id.split("|", 1)[0] : id;
+    const originals = Map.groupBy(projected.originals, anchor);
+    const declarations = waitDeclarations(key, messages, id => candidates.has(id) || originals.has(id));
+    for (const [id, rows] of candidates) {
+      const declared = declarations.get(id), direct = originals.get(id);
+      // Repeated requests can have different results. Only competing bodies
+      // under this same wire ID are ambiguous, not a sibling's matching args.
+      if (declared === null || rows.some(row => row.text !== rows[0].text)) continue;
+      for (const source of rows) {
+        // Never borrow another wait's anchor, or reassign a wait whose own
+        // declaration survived replay. Complete pairs may move in any order.
+        if (direct) {
+          if (direct.length !== 1 || direct[0] !== source.toolCallId) continue;
+        } else if (!declared || declarations.has(anchor(source.toolCallId))) continue;
+        if (declared && (!source.request || !sameWait(declared, source.request))) continue;
+        matched.add(source.entryId);
+      }
     }
   }
   return matched;
