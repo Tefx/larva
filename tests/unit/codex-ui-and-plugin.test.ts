@@ -199,10 +199,10 @@ test("Pi strips terminal controls, keeps JSON-like results literal, and renders 
   assert.deepEqual(result.render(70), ["Invalid query", "Use an exact handle."]);
 });
 
-function waitCard(details: PiSubagentWaitOutput, isPartial = false) {
+function waitCard(details: PiSubagentWaitOutput, isPartial = false, options: { return_when?: "any" | "first_error"; timeout_ms?: number } = {}) {
   initTheme("dark");
   const name = "larva_subagent_wait";
-  const args = { task_ids: details.runs.map(row => row.task_id), return_when: "any" };
+  const args = { task_ids: details.runs.map(row => row.task_id), return_when: "any", ...options };
   const card = new ToolExecutionComponent(name, "wait-test", args, {}, piToolRenderers(name, "Wait"),
     { requestRender() {} } as ConstructorParameters<typeof ToolExecutionComponent>[5], "/repo");
   card.updateResult({ details, isError: false, content: [{ type: "text", text: "MODEL_ONLY_SENTINEL" }] }, isPartial);
@@ -274,6 +274,15 @@ test("Pi wait renders a cross-target question separately from bound paused runs"
   const partial = waitCard({ runs: [run()], ready: false, timed_out: false }, true)(100, false);
   assert.match(partial, /Waiting… · 0\/1 ready[\s\S]*Execution: running[^\n]*\nOutput: pending/);
   assert.doesNotMatch(partial, /… \(details|Awaiting input/);
+});
+
+test("Pi wait distinguishes a settled first_error non-match from a non-consuming snapshot", () => {
+  const runs = [run({ status: "success", phase: "success", output_state: "inline", result_text: "Completed fixture" })];
+  const settled = waitCard({ runs, ready: false, timed_out: false }, false, { return_when: "first_error" })(100, false);
+  assert.match(settled, /No errors · 0\/1 ready \(execution\)[\s\S]*Output: inline[\s\S]*Completed fixture/);
+  const snapshot = waitCard({ runs, ready: true, timed_out: false }, false, { timeout_ms: 0 })(100, false);
+  assert.match(snapshot, /Snapshot · Ready · 1\/1 ready \(execution\)[\s\S]*Completed fixture/);
+  assert.doesNotMatch(snapshot, /No errors|Waiting…/);
 });
 
 test("Pi console aligns status badges and shows local start times and short run handles", async t => {

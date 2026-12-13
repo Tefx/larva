@@ -825,7 +825,7 @@ test("MCP panel pages disk sessions and merges live epochs into active and recen
     const schema = tools.find((tool: { name: string }) => tool.name === "larva_subagent_panel").inputSchema;
     const validator = compile(schema);
     for (const args of [{ run_epochs: guards, cursor: next_cursor }, { slice: { ...guards[0], source: "prompt" }, cursor: next_cursor },
-      { scope: "active", extra: true }]) {
+      { scope: "active", extra: true }, { task_id: first.task_id, detail: "full" }]) {
       assert.equal(validator.check(args), false);
       assert.equal((await panel(args)).structuredContent.error.code, "LARVA_BAD_INPUT");
     }

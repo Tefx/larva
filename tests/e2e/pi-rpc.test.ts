@@ -4,6 +4,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../../src/core/predicates.ts";
 import { fixture, tool } from "./fixture.ts";
 
 const identity = (persona_id: string | null, switch_mode: string) => ({ persona_id, switch_mode });
@@ -28,6 +30,149 @@ test("Pi RPC transports dismissed and closed outcomes under larva-outcome", { ti
     assert.deepEqual(JSON.parse(event.statusText), { action, data: { status } });
   }
   assert.equal(f.requests.length, 0);
+}));
+
+test("Pi RPC preserves a terminal 0ms snapshot callback and substitutes only the resumed epoch after reload", { timeout: 25_000 }, () => fixture(async f => {
+  const driver = join(f.cwd, "observe-fleet.mjs");
+  await writeFile(driver, `export default pi => {
+    let ui;
+    pi.on('session_start', (_, ctx) => { ui = ctx.ui; });
+    pi.events.on('larva:runtime-state-changed:v1', state => ui?.setStatus('fixture-pending', String(state.subagents.pendingResultCallbacks)));
+  };`);
+  const pi = f.pi(["-e", driver, "--larva-persona", "parent"]);
+  const spawn = "larva_subagent", wait = "larva_subagent_wait";
+  const launch = async (task: string, task_id?: string) => {
+    const req = f.requests.length;
+    const from = await pi.prompt(`Parent launches ${task}`);
+    (await f.provider(req, `Parent launches ${task}`)).reply([tool(spawn, { persona_id: "worker", task, ...(task_id && { task_id }) })]);
+    const receipt = await pi.toolResult(from, spawn);
+    assert.equal(receipt.status, "accepted");
+    const worker = await f.provider(req + 1, task);
+    const parent = await f.provider(req, '"status":"accepted"');
+    return { from, req, receipt, worker, parent };
+  };
+  const first = await launch("epoch one fixture");
+  const { task_id, run_epoch } = first.receipt;
+  first.worker.reply("Epoch one terminal text");
+  await pi.frame(first.from, "extension_ui_request", e => e.statusKey === "fixture-pending" && e.statusText === "1");
+  first.parent.reply([tool(wait, { task_ids: [task_id], timeout_ms: 0 })]);
+  const checkWait = async (from: number, epoch: string, text: string) => {
+    const { result } = await pi.frame(from, "tool_execution_end", e => e.toolName === wait);
+    const wire = JSON.parse(result.content[0].text);
+    assert.deepEqual([wire.ready, wire.timed_out, wire.runs.map((r: typeof first.receipt) => [r.task_id, r.run_epoch, r.output_state, r.result_text])],
+      [true, false, [[task_id, epoch, "inline", text]]]);
+    return result.content[0];
+  };
+  const snapshot = await checkWait(first.from, run_epoch, "Epoch one terminal text");
+  const push = await f.provider(first.req, "Epoch one terminal text");
+  assert.equal(push.payload.model, "parent");
+  const messages = push.payload.messages.map(message => JSON.stringify(message.content));
+  assert.equal(messages.filter(message => message.includes("Epoch one terminal text")).length, 2, "snapshot and still-required callback");
+  push.reply("Parent consumed callback and snapshot");
+  await pi.settled(first.from);
+  assert.deepEqual(await pi.reload(), identity("parent", "confirm"));
+
+  const second = await launch("epoch two fixture", task_id);
+  assert.equal(second.receipt.task_id, task_id);
+  assert.notEqual(second.receipt.run_epoch, run_epoch);
+  second.parent.reply([tool(wait, { task_ids: [task_id], timeout_ms: 5_000 })]);
+  await pi.frame(second.from, "tool_execution_update", e => e.toolName === wait);
+  second.worker.reply("Epoch two terminal text");
+  const settled = await checkWait(second.from, second.receipt.run_epoch, "Epoch two terminal text");
+  const follow = await f.provider(second.req, "Epoch two terminal text");
+  assert.equal(follow.last, settled.text);
+  follow.reply("Parent consumed resumed result without callback");
+  await pi.settled(second.from);
+  assert.equal(f.requests.filter(r => r.payload.model === "parent").length, 6);
+  const { sessionFile } = await pi.rpc("get_state");
+  const branch = SessionManager.open(sessionFile).getBranch();
+  assert.deepEqual(branch.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === wait
+    ? entry.message.content : []), [snapshot, settled]);
+  assert.deepEqual(branch.flatMap(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-result"
+    ? [entry.details].map(details => {
+      assert.ok(isRecord(details));
+      return [details.callback_id, details.task_id, details.result_text];
+    }) : []), [[run_epoch, task_id, "Epoch one terminal text"]]);
+}));
+
+test("Pi RPC interrupts a positive wait for a cross-target ask without satisfying the wait", { timeout: 25_000 }, () => fixture(async f => {
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const spawn = "larva_subagent", wait = "larva_subagent_wait", send = "larva_subagent_send";
+  const from = await pi.prompt("Launch wait target and question sibling");
+  (await f.provider(0, "Launch wait target and question sibling")).reply(["Hold target open", "Ask outside the wait"].map(task =>
+    tool(spawn, { persona_id: "worker", task })));
+  const target = await f.provider(1, "Hold target open"), sibling = await f.provider(1, "Ask outside the wait");
+  const parent = await f.provider(1, '"status":"accepted"');
+  const receipts = parent.payload.messages.filter(m => m.role === "tool").map(m => JSON.parse(String(m.content)));
+  assert.equal(receipts.length, 2);
+  const [a, b] = receipts;
+  assert.notEqual(a.task_id, b.task_id);
+  const task_ids = [a.task_id];
+  parent.reply([tool(wait, { task_ids, timeout_ms: 60_000 })]);
+  await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
+  const question = "Which isolated fixture should I use?";
+  sibling.reply([tool("larva_parent", { mode: "ask", message: question })]);
+  const { result } = await pi.frame(from, "tool_execution_end", e => e.toolName === wait, 5_000);
+  const wire = JSON.parse(result.content[0].text);
+  assert.deepEqual([wire.ready, wire.timed_out, wire.runs.map((r: typeof a) => [r.task_id, r.run_epoch, r.status])],
+    [false, false, [[a.task_id, a.run_epoch, "running"]]]);
+  const { ask_unblock } = wire;
+  assert.deepEqual([ask_unblock.task_id, ask_unblock.run_epoch, ask_unblock.pending_input.message], [b.task_id, b.run_epoch, question]);
+  const next = await f.provider(3, question);
+  assert.equal(next.payload.model, "parent");
+  assert.ok(next.payload.messages.some(m => m.content === result.content[0].text));
+  next.reply([tool(send, { task_id: b.task_id, expected_run_epoch: b.run_epoch, message: "Use the smaller fixture" })]);
+  const answered = await f.provider(3, "Use the smaller fixture");
+  assert.equal(answered.payload.model, "worker");
+  const afterSend = await f.provider(3, '"status":"started"');
+  afterSend.reply([tool(wait, { task_ids: [a.task_id, b.task_id], timeout_ms: 5_000 })]);
+  await pi.frame(from, "tool_execution_update", e => e.toolName === wait && e.partialResult?.details?.runs.length === 2);
+  target.reply("Target result after ask");
+  answered.reply("Sibling result after answer");
+  const final = await f.provider(4, "Sibling result after answer");
+  assert.deepEqual(JSON.parse(final.last).runs.map((r: typeof a) => [r.task_id, r.result_text]),
+    [[a.task_id, "Target result after ask"], [b.task_id, "Sibling result after answer"]]);
+  final.reply("Both results consumed");
+  await pi.settled(from);
+  const { sessionFile } = await pi.rpc("get_state");
+  const branch = SessionManager.open(sessionFile).getBranch();
+  assert.deepEqual(branch.flatMap(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-uplink"
+    ? [entry.details].map(details => {
+      assert.ok(isRecord(details));
+      return [details.run_epoch, details.uplink_id, details.message];
+    }) : []), [[b.run_epoch, ask_unblock.pending_input.uplink_id, question]]);
+  assert.ok(!branch.some(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-result"));
+}));
+
+test("Pi RPC preserves a positive wait callback when the consuming assistant turn aborts", { timeout: 20_000 }, () => fixture(async f => {
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const spawn = "larva_subagent", wait = "larva_subagent_wait", output = "Unconsumed wait evidence";
+  const from = await pi.prompt("Wait and abort the first consuming turn");
+  (await f.provider(0, "Wait and abort the first consuming turn")).reply([tool(spawn, { persona_id: "worker", task: "Return the abort fixture" })]);
+  const { task_id, run_epoch } = await pi.toolResult(from, spawn);
+  (await f.provider(1, '"status":"accepted"')).reply([tool(wait, { task_ids: [task_id], timeout_ms: 5_000 })]);
+  await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
+  (await f.provider(1, "Return the abort fixture")).reply(output);
+  const first = await f.provider(2, output);
+  assert.equal(first.payload.model, "parent");
+  assert.deepEqual(JSON.parse(first.last).runs.map((r: { run_epoch: string; result_text: string }) => [r.run_epoch, r.result_text]), [[run_epoch, output]]);
+  await pi.rpc("abort");
+  assert.equal((await pi.frame(from, "agent_settled")).aborted, true);
+  await first.waitClosed();
+  const retry = await f.provider(f.requests.indexOf(first) + 1, "Continue with the recorded Larva subagent result");
+  assert.equal(retry.payload.model, "parent");
+  assert.ok(retry.payload.messages.some(m => JSON.stringify(m.content).includes(`\\n${output}\\n`)));
+  const callback = await pi.frame(from, "message_end", e => e.message?.customType === "larva-subagent-result");
+  retry.reply("Callback consumed after the aborted turn");
+  await pi.settled(pi.frames.indexOf(callback));
+  const { sessionFile } = await pi.rpc("get_state");
+  const branch = SessionManager.open(sessionFile).getBranch();
+  const waitIndex = branch.findIndex(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === wait);
+  const callbackIndex = branch.findIndex(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-result"
+    && isRecord(entry.details) && entry.details.callback_id === run_epoch && entry.details.result_text === output);
+  assert.ok(waitIndex !== -1 && callbackIndex > waitIndex);
+  assert.ok(branch.slice(waitIndex + 1, callbackIndex).every(entry => entry.type !== "message" || entry.message.role !== "assistant"
+    || entry.message.stopReason === "aborted"));
 }));
 
 test("Pi RPC startup: explicit flags, restored branch, config, and fail-closed identity", { timeout: 30_000 }, () => fixture(async f => {

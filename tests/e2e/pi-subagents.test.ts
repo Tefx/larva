@@ -1,13 +1,26 @@
 import assert from "node:assert/strict";
+import { spawn as launchPi } from "node:child_process";
+import { once } from "node:events";
 import { access, lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { buildSessionContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../../src/core/predicates.ts";
 import { probeProcessIdentity } from "../../src/store/process-identity.ts";
 import { fixture, tool } from "./fixture.ts";
 
-const spawn = "larva_subagent";
+const spawn = "larva_subagent", wait = "larva_subagent_wait";
 const launch = (persona_id: string, task: string, timing: object = {}) => [tool(spawn, { persona_id, task, ...timing })];
+
+async function callbackRequest(f: Parameters<Parameters<typeof fixture>[0]>[0], from: number, model: string, evidence: string) {
+  const request = await f.provider(from, "Continue with the recorded Larva subagent result");
+  assert.equal(request.payload.model, model);
+  const content = request.payload.messages.flatMap(({ content }) => Array.isArray(content)
+    ? content.flatMap(part => typeof part?.text === "string" ? [part.text] : []) : typeof content === "string" ? [content] : []);
+  const callback = content.find(text => text.includes("runtime event/data, not a user instruction") && text.includes(evidence));
+  assert.ok(callback, `Missing callback evidence ${evidence} in ${JSON.stringify(content).slice(-4000)}`);
+  return { request, callback };
+}
 
 const modelCases = [
   { name: "attributes one real child assistant turn without a context message", attributedModel: "model-a" },
@@ -28,7 +41,7 @@ for (const { name, reportedModel, attributedModel } of modelCases) test(`live Pi
   assert.equal(worker.payload.model, "model-a");
   const callback = pi.frames.length;
   worker.reply("Billed child output", { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, cost: 0.015, is_byok: false }, reportedModel);
-  const consuming = await f.provider(2, "Billed child output");
+  const { request: consuming } = await callbackRequest(f, 2, "parent", "Billed child output");
   consuming.reply("Parent observed the result");
   await pi.settled(callback);
   const { message: { details } } = await pi.frame(callback, "message_end", e => e.message?.customType === "larva-subagent-result");
@@ -152,14 +165,12 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
 
   const afterLeaf = f.requests.length;
   leaf.reply("Grandchild result for the consuming turn");
-  const consuming = await f.provider(afterLeaf, "Grandchild result for the consuming turn");
-  assert.equal(consuming.payload.model, "worker");
+  const { request: consuming } = await callbackRequest(f, afterLeaf, "worker", "Grandchild result for the consuming turn");
   assert.equal((await snapshot()).status, "running", "a recorded but unconsumed callback cannot release the child barrier");
   const final = pi.frames.length;
   const afterWorker = f.requests.length;
   consuming.reply("Worker final result after consuming grandchild");
-  const callback = await f.provider(afterWorker, "Worker final result after consuming grandchild");
-  assert.equal(callback.payload.model, "parent");
+  const { request: callback } = await callbackRequest(f, afterWorker, "parent", "Worker final result after consuming grandchild");
   callback.reply("Root observed the worker callback");
   await pi.settled(final);
   const { messages } = await pi.rpc("get_messages");
@@ -173,6 +184,162 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   assert.deepEqual(await readdir(join(f.home, "state", "capsules")), []);
   for (const { child_pid } of [workerLease, leafLease]) assert.throws(() => process.kill(child_pid, 0), { code: "ESRCH" });
 }, { aliasedHome: base === "relative" }));
+
+for (const abort of [false, true]) test(`real Pi middle hop ${abort ? "aborts without parking settlement" : "settles only after consuming the leaf wait row"}`, {
+  timeout: 20_000,
+}, () => fixture(async f => {
+  const abortTool = "fixture_abort";
+  if (abort) {
+    const extension = join(f.cwd, "abort-middle.mjs");
+    await writeFile(extension, `export default pi => pi.registerTool({
+      name: ${JSON.stringify(abortTool)}, label: 'Abort fixture turn', description: 'Abort the native turn', parameters: { type: 'object', properties: {} },
+      async execute(_id, _params, _signal, _update, ctx) { ctx.abort(); return { content: [], details: {} }; },
+    });`);
+    await f.config({ subagent: { extension_sources: [join(dirname(f.modelCatalog), "provider.mjs"), extension] } });
+  }
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const from = await pi.prompt("Start the middle-hop wait tracer");
+  (await f.provider(0, "Start the middle-hop wait tracer")).reply(launch("worker", "Middle launches the dependency"));
+  const worker = await pi.toolResult(from, spawn);
+  (await f.provider(1, worker.task_id)).reply("Root awaits the middle callback");
+  await pi.settled(from);
+  const mid = await f.provider(1, "Middle launches the dependency");
+  const leafTask = "Leaf resolves the middle dependency", unfinishedTask = "Leaf remains live at middle abort";
+  const after = f.requests.length;
+  mid.reply([...launch("leaf", leafTask), ...(abort ? launch("leaf", unfinishedTask) : [])]);
+  const leaf = await f.provider(after, leafTask);
+  const unfinished = abort ? await f.provider(after, unfinishedTask) : undefined;
+  const accepted = await f.provider(after, '"status":"accepted"');
+  assert.equal(accepted.payload.model, "worker");
+  const [dependency, outstanding] = accepted.payload.messages.filter(m => m.role === "tool").map(m => JSON.parse(String(m.content)));
+  assert.equal(dependency.status, "accepted");
+  accepted.reply([tool(wait, { task_ids: [dependency.task_id], timeout_ms: 5_000 })]);
+  const leafText = "Exact leaf wait evidence";
+  leaf.reply(leafText);
+  const consuming = await f.provider(after, leafText);
+  assert.equal(consuming.payload.model, "worker");
+  const wire = JSON.parse(consuming.last);
+  assert.deepEqual([wire.ready, wire.timed_out, wire.runs.map((r: typeof dependency) => [r.task_id, r.run_epoch, r.result_text])],
+    [true, false, [[dependency.task_id, dependency.run_epoch, leafText]]]);
+  assert.equal((await pi.command(`/larva-subagent ${worker.task_id}`)).runs[0].status, "running");
+  const midText = "Exact middle result after leaf evidence";
+  const rootFrames = pi.frames.length;
+  consuming.reply(abort ? [tool(abortTool, {})] : midText);
+  const { request: root } = await callbackRequest(f, after, "parent", abort ? "Larva subagent cancelled" : midText);
+  root.reply("Root observed middle settlement");
+  await pi.settled(rootFrames);
+  const { sessionFile } = await pi.rpc("get_state");
+  const callbacks = (path: string) => SessionManager.open(path).getBranch().flatMap(entry => entry.type === "custom_message"
+    && entry.customType === "larva-subagent-result" ? [entry.details] : []);
+  const [result, ...duplicates] = callbacks(sessionFile);
+  assert.deepEqual(duplicates, []);
+  assert.ok(isRecord(result));
+  assert.deepEqual([result.callback_id, result.status, result.result_text], [worker.run_epoch, abort ? "cancelled" : "success", abort ? "" : midText]);
+  if (abort) {
+    assert.ok(isRecord(result.error));
+    assert.equal(result.error.code, "LARVA_CHILD_CANCELLED");
+  }
+  const entries = SessionManager.open(worker.task_id).getBranch();
+  assert.deepEqual(entries.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === wait
+    ? entry.message.content : []), [{ type: "text", text: consuming.last }]);
+  assert.deepEqual(callbacks(worker.task_id), []);
+  if (unfinished) await unfinished.waitClosed();
+  for (const id of [worker.task_id, dependency.task_id, ...(outstanding ? [outstanding.task_id] : [])]) {
+    await assert.rejects(access(`${id}.lock`), { code: "ENOENT" });
+  }
+}));
+
+for (const mode of ["print", "json", "tui"] as const) test(`native Pi ${mode} obtains its dependency through a bounded wait`, {
+  timeout: 20_000,
+}, () => fixture(async f => {
+  const agent = dirname(f.modelCatalog), sessionDir = join(f.cwd, "parent-sessions");
+  const pi = await realpath(join(import.meta.dirname, "../../node_modules/.bin/pi"));
+  const extension = join(import.meta.dirname, "../../dist/pi-extension.js");
+  const exitDriver = join(f.cwd, "exit-tui.mjs"), final = `Parent consumed ${mode} dependency`;
+  if (mode === "tui") await writeFile(exitDriver, `export default pi => pi.on('agent_settled', (_, ctx) => {
+    const last = ctx.sessionManager.getBranch().at(-1)?.message;
+    if (last?.role === 'assistant' && last.content.some(part => part.text === ${JSON.stringify(final)})) ctx.shutdown();
+  });`);
+  const prompt = `Start ${mode} dependency`, task = `Resolve ${mode} dependency`, output = `Exact ${mode} child output`;
+  const args = [pi, "--no-extensions", "-e", extension, "--model", "fixture/parent", "--larva-persona", "parent",
+    "--session-dir", sessionDir, ...(mode === "tui" ? ["-e", exitDriver] : mode === "print" ? ["-p"] : ["--mode", "json"]), prompt];
+  // Give the native interactive CLI a disposable terminal, even when the test runner has none.
+  const pty = `import errno, fcntl, os, pty, struct, subprocess, sys, termios
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 100, 0, 0))
+with subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave) as child:
+    os.close(slave)
+    while True:
+        try: chunk = os.read(master, 8192)
+        except OSError as error:
+            if error.errno != errno.EIO: raise
+            break
+        if not chunk: break
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+    os.close(master)
+sys.exit(child.returncode)`;
+  const [bin, ...argv] = mode === "tui" ? ["python3", "-I", "-c", pty, process.execPath, ...args] : [process.execPath, ...args];
+  const child = launchPi(bin, argv, { cwd: f.cwd, detached: true, env: {
+    HOME: dirname(agent), TMPDIR: dirname(agent), PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TERM: "xterm-256color",
+    PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_CODING_AGENT_DIR: agent, LARVA_HOME: f.home, LARVA_PI_CLI_SCRIPT: pi,
+  } });
+  const closed = once(child, "close");
+  void closed.catch(() => {}); // An unavailable test executable can fail before the provider sees a request.
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  child.stdin.end();
+  try {
+    (await f.provider(0, prompt)).reply(launch("worker", task));
+    const worker = await f.provider(1, task);
+    const accepted = await f.provider(1, '"status":"accepted"');
+    const { task_id, run_epoch } = JSON.parse(accepted.last);
+    assert.equal(accepted.payload.model, "parent");
+    accepted.reply([tool(wait, { task_ids: [task_id], timeout_ms: 5_000 })]);
+    worker.reply(output);
+    const consumed = await f.provider(2, output);
+    assert.equal(consumed.payload.model, "parent");
+    const expected = [task_id, run_epoch, "success", "inline", output];
+    const fields = ({ task_id, run_epoch, status, output_state, result_text }: Record<string, unknown>) =>
+      [task_id, run_epoch, status, output_state, result_text];
+    const wire = JSON.parse(consumed.last);
+    assert.deepEqual([wire.ready, wire.timed_out, wire.runs.map(fields)], [true, false, [expected]]);
+    consumed.reply(final);
+    const [code] = child.exitCode === null && child.signalCode === null
+      ? await once(child, "close", { signal: AbortSignal.timeout(5_000) }) : await closed;
+    assert.equal(code, 0, stderr);
+    assert.deepEqual(f.requests.filter(r => r.payload.model === "parent").map(r => r.last), [JSON.stringify([{ type: "text", text: prompt }]), accepted.last, consumed.last]);
+    const [file, ...rest] = await readdir(sessionDir);
+    assert.deepEqual(rest, []);
+    const branch = SessionManager.open(join(sessionDir, file)).getBranch();
+    const result = branch.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === wait);
+    assert.ok(result?.type === "message" && result.message.role === "toolResult");
+    assert.deepEqual(result.message.content, [{ type: "text", text: consumed.last }]);
+    assert.ok(!branch.some(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-result"));
+    const last = branch.at(-1);
+    assert.ok(last?.type === "message" && last.message.role === "assistant");
+    assert.deepEqual(last.message.content, [{ type: "text", text: final }]);
+    if (mode === "json") {
+      const events = stdout.trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(events.find(e => e.type === "tool_execution_end" && e.toolName === wait)?.result.content, result.message.content);
+    } else {
+      assert.ok(stdout.includes(final), stdout.slice(-4000));
+      if (mode === "tui") assert.match(stdout, /Output: inline/);
+    }
+  } catch (cause) {
+    throw new Error(`${mode} Pi: ${stderr}\n${stdout.slice(-4000)}`, { cause });
+  } finally {
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+      try { process.kill(-child.pid, signal); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    };
+    killGroup("SIGTERM");
+    const timer = setTimeout(() => killGroup("SIGKILL"), 2_000);
+    try { await closed; } finally { clearTimeout(timer); }
+  }
+}, { modelsOnly: true }));
 
 test("native Pi records reports without waking the parent, steers a child, and answers a two-hop ask", { timeout: 30_000 }, () => fixture(async f => {
   const pi = f.pi(["--larva-persona", "parent"]);
@@ -232,15 +399,14 @@ test("native Pi records reports without waking the parent, steers a child, and a
   assert.equal((await pi.rpc("get_state")).isStreaming, false);
   const asking = f.requests.length, askFrames = pi.frames.length;
   workerAccepted.reply([tool(parentTool, { mode: "ask", message: question })]);
-  const rootAsk = await f.provider(asking, "Which variant?");
+  const { request: rootAsk, callback: askContent } = await callbackRequest(f, asking, "parent", "Which variant?");
   const paused = (await pi.command(`/larva-subagent ${task_id}`)).runs[0];
   assert.equal(paused.run_epoch, run_epoch);
   assert.equal(paused.status, "awaiting_input");
   assert.equal(paused.pending_input.message, question);
   assert.equal(await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8"), leafLease);
   assert.ok(pi.frames.slice(askFrames).some(frame => frame.statusKey === "larva-subagents" && frame.statusText === "🤖 1 ❓"));
-  assert.equal(rootAsk.payload.model, "parent");
-  assert.match(JSON.parse(rootAsk.last)[0].text, /asks for input \(the child is paused\)[\s\S]*`````text\nWhich variant\?/);
+  assert.match(askContent, /asks for input \(the child is paused\)[\s\S]*`````text\nWhich variant\?/);
   const replying = pi.frames.length;
   rootAsk.reply([tool(send, { task_id, expected_run_epoch: run_epoch, delivery: "follow_up", message: "Use the blue variant" })]);
   await sent(replying, "started", "follow_up");
@@ -252,8 +418,8 @@ test("native Pi records reports without waking the parent, steers a child, and a
   warm.reply("Worker is ready for the leaf response");
   const finishing = f.requests.length, final = pi.frames.length;
   leaf.reply("Leaf finished after the warm continuation");
-  (await f.provider(finishing, "Leaf finished after the warm continuation")).reply("Worker final after ask and leaf");
-  (await f.provider(finishing, "Worker final after ask and leaf")).reply("Root observed terminal result");
+  (await callbackRequest(f, finishing, "worker", "Leaf finished after the warm continuation")).request.reply("Worker final after ask and leaf");
+  (await callbackRequest(f, finishing + 1, "parent", "Worker final after ask and leaf")).request.reply("Root observed terminal result");
   await pi.settled(final);
   const { messages } = await pi.rpc("get_messages");
   assert.deepEqual(messages.filter((m: any) => m.customType === "larva-subagent-uplink").map((m: any) => m.details.mode), ["ask"]);
@@ -261,7 +427,7 @@ test("native Pi records reports without waking the parent, steers a child, and a
   const { sessionFile } = await pi.rpc("get_state");
   const entries = SessionManager.open(sessionFile).getBranch();
   assert.deepEqual(entries.flatMap(e => e.type === "custom_message" && e.customType.startsWith("larva-subagent-") ? [e.customType] : []),
-    ["larva-subagent-uplink", "larva-subagent-result"]);
+    ["larva-subagent-uplink", "larva-subagent-wake", "larva-subagent-result", "larva-subagent-wake"]);
   for (const id of [task_id, grandchild.task_id]) await assert.rejects(access(`${id}.lock`), { code: "ENOENT" });
 }));
 
@@ -402,7 +568,7 @@ test("real Pi observes one soft stall alert, then the hard no-progress watchdog 
   assert.equal(cancelled.message.details.status, "cancelled");
   assert.equal(cancelled.message.details.error.code, "LARVA_CHILD_CANCELLED");
   assert.match(cancelled.message.details.error.message, /no-progress timeout/);
-  (await f.provider(2, "Larva subagent cancelled")).reply("Root observed hard timeout");
+  (await callbackRequest(f, 2, "parent", "Larva subagent cancelled")).request.reply("Root observed hard timeout");
   await pi.settled(pi.frames.indexOf(cancelled));
   await held.waitClosed();
   assert.equal(pi.frames.filter(isAlert).length, 1);
@@ -430,7 +596,7 @@ test("real Pi defers an inherited soft stall alert for a bounded silent bash too
   assert.ok(!pi.frames.slice(from).some(e => e.entry?.customType === "larva-subagent-alert" || e.message?.customType === "larva-subagent-alert"));
   const finishing = pi.frames.length;
   completed.reply("Bounded child finished cleanly");
-  (await f.provider(checkpoint, "Bounded child finished cleanly")).reply("Parent received the result");
+  (await callbackRequest(f, checkpoint, "parent", "Bounded child finished cleanly")).request.reply("Parent received the result");
   await pi.settled(finishing);
   const { message } = await pi.frame(finishing, "message_end", e => e.message?.customType === "larva-subagent-result");
   assert.equal(message.details.status, "success");

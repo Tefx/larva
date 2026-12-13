@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { captureProcessIdentity } from "../../src/store/process-identity.ts";
 import { fixture, tool } from "./fixture.ts";
 
@@ -329,8 +330,24 @@ test("packaged MCP detaches from each actionable ask and delivers follow-up to t
   reported.reply("Working before follow-up");
   (await f.provider(4, "Queued follow-up")).reply("Completed after queued follow-up");
   const finished = await client.ok(wait, { task_ids: [task_id] });
-  assert.equal(finished.terminal_outputs[task_id].result_text, "Completed after queued follow-up");
-  assert.deepEqual(finished.runs[0].interactions.map((row: { kind: string }) => row.kind), ["ask", "steer", "ask", "steer", "report", "follow_up"]);
+  const terminal = finished.terminal_outputs[task_id];
+  assert.deepEqual([terminal.run_epoch, terminal.status, terminal.output_state, terminal.result_text],
+    [run_epoch, "success", "inline", "Completed after queued follow-up"]);
+  const exact = (await client.ok(status, { task_id })).runs[0];
+  const pinned = (await client.ok(panel, { run_epochs: [{ task_id, run_epoch }] })).runs[0];
+  assert.deepEqual(pinned, exact);
+  assert.deepEqual(finished.runs[0].tool_snapshots, exact.tool_snapshots);
+  assert.ok(exact.tool_snapshots.length >= 3);
+  assert.deepEqual(exact.interactions, finished.runs[0].interactions);
+  assert.deepEqual(exact.interactions.map((row: { kind: string }) => row.kind), ["ask", "steer", "ask", "steer", "report", "follow_up"]);
+  for (const name of [status, panel]) await client.error(name, { task_id, detail: "full" }, "LARVA_BAD_INPUT");
+  const uplinks = SessionManager.open(task_id).getBranch().flatMap(entry => {
+    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== parent) return [];
+    const [content] = entry.message.content;
+    assert.equal(content.type, "text");
+    return [JSON.parse(content.text).status];
+  });
+  assert.deepEqual(uplinks, ["awaiting_parent", "awaiting_parent", "emitted"]);
   await client.error(send, { ...reply, message: "Too late" }, "LARVA_SESSION_NOT_ACTIVE");
   await client.error(send, { task_id: join(f.sessions, "missing.jsonl"), message: "Not owned" }, "LARVA_SESSION_NOT_FOUND");
   assert.equal((await client.close()).code, 0);

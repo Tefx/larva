@@ -149,7 +149,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
         surface: "pi", cwd: ctx.cwd, sessionKey: key, activePersona: session.activePersona, selfTaskId: ctx.sessionManager.getSessionFile(), signal,
       });
       return toolResult(data, { ...data, persona_id: input.persona_id },
-        "Accepted, not finished. In a live session Pi will push a larva-subagent-result callback unless a positive-budget wait already delivered the terminal outcome. Do not sleep-poll. Reuse the exact task_id with larva_subagent_wait when you need the result, larva_subagent_status for state, or larva_subagent_activity for recorded tool activity. In pi -p or JSON mode, obtain any result you depend on with a bounded wait before exit; there is no post-exit delivery.");
+        "Accepted, not finished. In interactive Pi, expect a larva-subagent-result callback unless an equivalent terminal row from a positive-budget wait is visible to the model on the selected branch at normal settlement. Do not sleep-poll. Reuse the exact task_id with larva_subagent_wait when you need the result, larva_subagent_status for state, or larva_subagent_activity for recorded tool activity. In pi -p or JSON mode, obtain any result you depend on with a bounded wait before exit; there is no post-exit delivery.");
     });
   register<SubagentSendToolInput>("larva_subagent_send", "Steer an active child, queue a follow-up, or reply to its pending question.",
     commonToolSchemas.larva_subagent_send, async (input, { supervisor }, _ctx, _id, signal) => {
@@ -166,7 +166,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       ctx.ui.setStatus(PARENT_UPLINK_STATUS_KEY, JSON.stringify({ mode, uplink_id, message }));
       return toolResult(mode === "ask" ? { status: "awaiting_parent", uplink_id, terminate: true } : { status: "emitted", uplink_id });
     });
-  register<SubagentWaitToolInput>("larva_subagent_wait", "Wait within a bounded budget for exact task IDs without changing their watchdogs. Use pushed results when possible; do not busy-poll. No secondary callback is needed when a positive-budget wait returns the terminal output or its artifact reference. In pi -p or JSON mode, obtain dependent results before exit.",
+  register<SubagentWaitToolInput>("larva_subagent_wait", "Wait within a bounded budget for exact task IDs without changing their watchdogs. Use pushed results when possible; do not busy-poll. No secondary callback is needed when an equivalent terminal row from a positive-budget wait is visible to the model on the selected branch at normal settlement. A 0ms snapshot does not replace a callback. In pi -p or JSON mode, obtain dependent results before exit.",
     commonToolSchemas.larva_subagent_wait, (input, { supervisor }, _ctx, id, signal, update) => waitWithProgress(supervisor, input, id, signal, update));
   register<PiSubagentStatusToolInput>("larva_subagent_status", "Inspect local runs or recorded disk sessions by exact task ID or scope. Use detail=full with an exact task ID for full snapshot history; use larva_subagent_activity for recorded tool calls and results.",
     piSubagentStatusSchema, async ({ detail, ...input }, { supervisor }) => {

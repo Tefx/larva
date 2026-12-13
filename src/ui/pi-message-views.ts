@@ -307,7 +307,7 @@ function resultView(name: string, d: Fields, details: unknown, args: Fields, vie
   const { add, label, group, emit } = view;
   const id = subagentIdentity(identity({ ...args, ...d }));
   switch (name) {
-    case "larva_subagent": label("Accepted", id, "— result arrives by callback", "warning", " · ", " "); break;
+    case "larva_subagent": label("Accepted", id, "— result pending", "warning", " · ", " "); break;
     case "larva_subagent_send": label(`${d.delivery === "follow_up" ? "Follow-up" : "Steer"} ${str(d.status)}`, id, "", "accent"); break;
     case "larva_subagent_wait":
     case "larva_subagent_status": fleetView(view, d, args, name === "larva_subagent_wait", partial, width); break;

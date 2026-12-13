@@ -12,9 +12,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { compile } from "@earendil-works/pi-schema";
 import { getCurrentSystemPrompt, type SystemMessage } from "@earendil-works/pi-ai";
 import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { CustomMessageComponent, initTheme, keyHint, keyText, Theme, ToolExecutionComponent, type EntryRenderer, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomMessageComponent, initTheme, keyHint, keyText, SessionManager, Theme, ToolExecutionComponent, type EntryRenderer, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import larvaExtension, { formatSubagentMessage } from "../../src/pi-extension.ts";
 import { LarvaError } from "../../src/core/errors.ts";
+import { isRecord } from "../../src/core/predicates.ts";
 import { SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
 import { registerPiCommands, reportPiOutcome } from "../../src/surfaces/pi-commands.ts";
 import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
@@ -2695,7 +2696,8 @@ export default function(pi) {
     return { entries: event.entries.filter(entry => entry !== candidates[1]), continue: false };
   });
 }`);
-  const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-extensions", "-e", driver,
+  const sessionDir = join(workspace, "parent-sessions");
+  const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-extensions", "-e", driver, "--session-dir", sessionDir,
     "--model", "surface/alice", "--larva-persona", "alice", "--larva-mode", "auto"], {
     cwd: workspace, env: { HOME: workspace, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1",
       PI_CODING_AGENT_DIR: agent, LARVA_HOME: home, LARVA_PI_CLI_SCRIPT: cli },
@@ -2762,7 +2764,7 @@ export default function(pi) {
   const { status, task_id, run_epoch } = receipt.result.details;
   assert.equal(status, "accepted", JSON.stringify(receipt.result));
   const acceptance = receipt.result.content[0].text;
-  assert.match(acceptance, /Pi will push a larva-subagent-result callback.*Do not sleep-poll.*exact task_id/);
+  assert.match(acceptance, /expect a larva-subagent-result callback unless.*selected branch at normal settlement.*Do not sleep-poll.*exact task_id/);
   for (const tool of ["larva_subagent_wait", "larva_subagent_status", "larva_subagent_activity"]) assert.ok(acceptance.includes(tool));
   const tui = tuiHost(workspace);
   larvaExtension(tui.pi);
@@ -2770,15 +2772,15 @@ export default function(pi) {
   const theme = tuiTheme;
   const replayArgs = { persona_id: "bob", task: "inspect the widget\n界👩🏽‍💻 More context\nFinal line", cwd: workspace, stall_alert_ms: 0 };
   const replay = nativeTool(tui, "larva_subagent", replayArgs, receipt.result);
-  assert.match(replay.collapsed, /Accepted · bob #\S+ — result arrives by callback[\s\S]*details/);
+  assert.match(replay.collapsed, /Accepted · bob #\S+ — result pending[\s\S]*details/);
   assert.doesNotMatch(replay.collapsed, /Final line|cwd:/);
   assert.match(replay.expanded, /Final line[\s\S]*cwd:[\s\S]*Stall alert \(ms\): 0/);
   assert.match(plain(tool.renderCall({ persona_id: "bob", task: "inspect the widget" }, theme).render(90).join("\n")), /^subagent -> bob \[spawn\]\ninspect the widget\s*$/);
   const compact = tool.renderResult(receipt.result, { expanded: false }, theme).render(90).join("\n");
-  assert.match(compact, /Accepted.*callback/);
+  assert.match(compact, /Accepted.*result pending/);
   assert.ok(!compact.includes(task_id));
   const expanded = tool.renderResult(receipt.result, { expanded: true }, theme).render(90).join("\n");
-  assert.match(plain(expanded), /Accepted · bob #\S+ — result arrives by callback/);
+  assert.match(plain(expanded), /Accepted · bob #\S+ — result pending/);
   assert.ok(!expanded.includes(task_id));
   await waitFor(() => events.slice(spawnIndex).find(event => event.type === "agent_settled"));
   const { response, payload } = await waitFor(() => held);
@@ -2901,7 +2903,7 @@ export default function(pi) {
   assert.ok(Number.isFinite(Date.parse(partial.details.observed_at)));
   assert.deepEqual([partial.details.ready, partial.details.timed_out], [false, false]);
   const waitView = tui.tools.get(waitName).renderResult(partial, { isPartial: true }, boxTheme);
-  assert.match(plain(boxed(waitView, 92).join("\n")), /Waiting… · 0\/1 ready[\s\S]*● bob.*running/);
+  assert.match(plain(boxed(waitView, 92).join("\n")), /Waiting… · 0\/1 ready \(execution\)[\s\S]*● bob.*Execution: running[\s\S]*Output: pending/);
   const { observed_at, ...waitData } = waitEnd.result.details;
   assert.equal(waitData.timed_out, true);
   assert.ok(Date.parse(observed_at) >= Date.parse(partial.details.observed_at));
@@ -3007,9 +3009,14 @@ export default function(pi) {
   sse(batchChildren.get("native batch child A")!, "profile", "wait-only result A");
   await waitFor(() => events.slice(batch).find(event => event.type === "agent_settled"));
   assert.deepEqual(nativeBatch(batch), independent.map(row => row.run_epoch).sort());
-  const cardEntry = events.slice(batch).find(event => event.type === "entry_appended" && event.entry.details?.result_text === "independent result B").entry;
-  assert.equal(cardEntry.display, true);
-  assert.match(nativeCard(tui, cardEntry).expanded, /Larva subagent success[\s\S]*independent result B/);
+  for (const letter of ["B", "C"]) {
+    const cardEntry = events.slice(batch).find(event => event.type === "entry_appended" && event.entry.details?.result_text === `independent result ${letter}`).entry;
+    assert.equal(cardEntry.display, true);
+    assert.match(nativeCard(tui, cardEntry).expanded, new RegExp(`Larva subagent success[\\s\\S]*independent result ${letter}`));
+  }
+  const waitResult = events.slice(batch).find(event => event.type === "tool_execution_end" && event.toolName === waitName).result;
+  const waitCard = nativeTool(tui, waitName, statusChecks[0].input, waitResult);
+  assert.match(waitCard.collapsed, /Ready · 1\/1 ready \(execution\)[\s\S]*Execution: success[\s\S]*Output: inline[\s\S]*wait-only result A/);
   const batchRequests = requestsFor(waitMarker);
   assert.equal(batchRequests.length, 2, "both independent callbacks use the natural wait continuation");
   for (const text of ["independent result B", "independent result C", "wait-only result A"]) {
@@ -3031,6 +3038,20 @@ export default function(pi) {
   assert.equal(recoveredRequests.length, 2, "one follow-up despite partial native draft application");
   assert.match(JSON.stringify(recoveredRequests[1].messages), /native recovery result [BC]/);
   assert.ok(["B", "C"].every(letter => JSON.stringify(recoveredRequests[1].messages).includes(`native recovery result ${letter}`)));
+  const [sessionFile] = await readdir(sessionDir);
+  const branch = SessionManager.open(join(sessionDir, sessionFile)).getBranch();
+  const waitContent = branch.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult"
+    && entry.message.toolName === waitName ? entry.message.content : []);
+  assert.deepEqual(waitContent.at(-1), waitResult.content[0]);
+  const outcomes = branch.flatMap(entry => {
+    if (entry.type !== "custom_message" || entry.customType !== "larva-subagent-result") return [];
+    assert.ok(isRecord(entry.details));
+    return [[entry.details.run_epoch, entry.details.result_text]];
+  });
+  assert.deepEqual(outcomes.filter(([epoch]) => [observed, ...independent, ...recoveryReceipts].some(row => row.run_epoch === epoch)).sort(), [
+    ...independent.map((row, i) => [row.run_epoch, `independent result ${i === 0 ? "B" : "C"}`]),
+    ...recoveryReceipts.map((row, i) => [row.run_epoch, `native recovery result ${i === 0 ? "B" : "C"}`]),
+  ].sort());
 
   const retiring = await command("spawn children to retire", "started");
   await waitFor(() => events.slice(retiring).find(event => event.type === "agent_settled"));
