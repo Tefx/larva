@@ -166948,7 +166948,7 @@ phases:
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
-    status: claimed
+    status: pending
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Independent FULL Convergence Gate on committed HEAD (read-only; emits `gate.report.v2`),\
       \ consuming `verify_runtime` and `verify_public_surface` evidence plus direct\
@@ -166993,5 +166993,3 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     agent: gate-reviewer
-    claimed_by: gate-reviewer
-    claimed_at: '2026-12-13T18:26:49.623099Z'
