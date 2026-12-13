@@ -166394,7 +166394,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.shared_mechanism
     name: 'Wave 1: Shared Wait/Output Settlement, Callback Obligations & Cross-Target
       Ask Mechanism ([R1]-[R3])'
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -166509,6 +166509,30 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-13T17:23:14.719439Z'
+    done_at: '2026-12-13T17:46:45.766372+00:00'
+    evidence: 'Committed on main at bf8b97504ea6d9e8e8c9acfb35cc2ffa676e09a5 (rebased
+      cleanly from 7392ce4f58b21412bb81416a985c8063013dfcd9; 0-byte non-plan diff).
+
+      Commands verified in isolated worktree prior to integration:
+
+      - npm run build:dist -> exit 0
+
+      - npm run typecheck -> exit 0
+
+      - node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      -> 73 passed, 0 failed, 0 skipped
+
+      - node scripts/build.mjs --check-only -> exit 0
+
+      - git diff --exit-code plugins/codex/ -> exit 0
+
+      Implemented [R1]-[R3] + shared seam types: unified positive-budget Pi/MCP wait
+      output-settlement criterion & ingress run_epoch binding, RunOutbox eviction
+      semantics preserved while decoupling callback snapshots, Fleet.callbacks single
+      queue & exact inFlightTotal with adoptReloadSource handover compatibility, branch-visible
+      wait-row substitution via childSettlementBarrier/CallbackHooks, and cross-target
+      sibling ask wait unblock. Gaps: Wave 2 must wire Pi toolCallId & root settlement
+      hooks; live upgrade from separately built predecessor binary not run.'
   - id: larva_0_9_wait_callback_settlement.pi_wake_and_tools
     name: 'Wave 2A: Pi Proactive Wake/Batch Flush, Slim Wait/Status Model Content
       & Inspector Parity ([P1], [P2])'
