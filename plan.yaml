@@ -167574,7 +167574,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.rebuild_wait_correlation
     name: 'Rebuild Wait Correlation: Per-Candidate Structured Wait Pairing (CLEAN_SLATE_REBUILD
       + PIVOT_PI_DOWN) ([R2], [P1])'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve DELTA Gate blocking finding `F1-RENAMED-WAIT-SWAP`\
       \ (`REPAIR_REGRESSION`, `[R2]`, `[P1]` at `91e17821`) per `software-architect`\
@@ -167650,3 +167650,41 @@ phases:
     agent: senior-engineer
     claimed_by: senior-engineer
     claimed_at: '2026-12-13T21:14:29.732234Z'
+    done_at: '2026-12-13T21:23:22.066444+00:00'
+    evidence: 'Committed on main at a64d412ab2be2f5c65b72e0f3df97ec1afb19230 (0-byte
+      diff vs worktree commit; plugins/codex/dist/pi-extension.js regenerated under
+      physical checkout-local node_modules/ with zero ../../../node_modules/yaml/
+      labels).
+
+      Implemented CLEAN_SLATE_REBUILD + PIVOT_PI_DOWN ruling (local:sig_3e9799e33dab4440b8d49e8370410662)
+      in src/pi-extension.ts:163-348:
+
+      - Deleted full-history positional waitIds zipping (waitBindings).
+
+      - Rebuilt per-candidate correlation anchoring on branch wait call, toolCallId/entryId,
+      complete result text, and schema-validated SubagentWaitToolInput via existing
+      admitToolInput/commonToolSchemas[waitName] + sameWait (ordered task_ids, return_when
+      defaulting to "all", timeout_ms).
+
+      - Preserves unambiguous direct exact-ID fallback without declarations, allows
+      reordered complete declaration+result pairs to settle cleanly, avoids global
+      vetoes from earlier same-arg history, and fails closed on swapped pairs (F1-RENAMED-WAIT-SWAP),
+      collisions (retaining fallback only for affected items), missing/conflicting
+      declarations, and moved bodies.
+
+      Verified in isolated worktree after commit:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build && git diff --exit-code plugins/codex/ -> exit 0
+
+      - node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts
+      -> 74 passed, 0 failed, 0 skipped
+
+      - PROBE_FIXTURE=$PWD node --test /tmp/larva-review/gate-91e17821-wait-pairing.mjs
+      -> 3 passed, 0 failed (renamed, moved-with-exact-anchors, reordered-renamed)
+
+      - PROBE_FIXTURE=$PWD node --test /tmp/larva-review/gate-a6602151-virtual-route.mjs
+      -> 3 passed, 0 failed
+
+      - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
