@@ -166901,7 +166901,7 @@ phases:
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
-    status: claimed
+    status: pending
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
       Deliver:\n- Mode A Clean-Room Black-Box Public-Surface Verification (read-only;\
       \ inspect ONLY public schemas, CLI/MCP/Pi entrypoints, `design/larva-0.9-architecture.md`,\
@@ -166948,8 +166948,6 @@ phases:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     agent: blind-tester
-    claimed_by: blind-tester
-    claimed_at: '2026-12-13T18:46:34.364784Z'
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
     status: claimed
