@@ -166854,7 +166854,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.verify_runtime
     name: 'Terminal Verification: Full Suite, Controlled Real-Pi Runtime & Clean-Package
       Smoke'
-    status: pending
+    status: claimed
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
       Deliver:\n- Full-Workspace Convergence & Clean-Package Runtime Verification\
       \ (read-only; emits `verifier.report.v2`):\n  - Execute `npm run typecheck`,\
@@ -166898,9 +166898,11 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     agent: integration-verifier
+    claimed_by: integration-verifier
+    claimed_at: '2026-12-13T18:26:49.621686Z'
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
-    status: pending
+    status: claimed
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
       Deliver:\n- Mode A Clean-Room Black-Box Public-Surface Verification (read-only;\
       \ inspect ONLY public schemas, CLI/MCP/Pi entrypoints, `design/larva-0.9-architecture.md`,\
@@ -166946,9 +166948,11 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     agent: blind-tester
+    claimed_by: blind-tester
+    claimed_at: '2026-12-13T18:26:49.622424Z'
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
-    status: pending
+    status: claimed
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Independent FULL Convergence Gate on committed HEAD (read-only; emits `gate.report.v2`),\
       \ consuming `verify_runtime` and `verify_public_surface` evidence plus direct\
@@ -166993,3 +166997,5 @@ phases:
     depends_on:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-13T18:26:49.623099Z'
