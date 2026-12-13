@@ -16,7 +16,8 @@ import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../core/spawn-p
 import type { LarvaConfig, LarvaRuntimeStateV1, RuntimeSubagentSummary, McpSubagentSendToolInput, McpSubagentSendToolOutput, McpSubagentToolOutput,
   SubagentInteraction, SubagentSendReceipt, McpSubagentToolInput, McpSubagentWaitOutput, ModelMapDoc, ParentUplinkMode, PersonaSpec, RunSnapshot, StartupFailureRecord,
   SubagentAcceptedReceipt, SubagentCancelOutput, SubagentCancelToolInput, SubagentStatusOutput, SubagentStatusToolInput,
-  SubagentTerminalStatus, SubagentWaitToolInput, SubagentWaitOutput, OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceResult, ToolSnapshot } from "../core/types.ts";
+  SubagentTerminalStatus, SubagentWaitToolInput, PiSubagentWaitOutput, PiWaitAskUnblock, PiWaitObservation, PiSelectedBranch, PiCallbackSettlement,
+  OutputSnapshot, RunEpochGuard, RunTextSliceQuery, RunTextSliceResult, ToolSnapshot } from "../core/types.ts";
 import { readArtifactSlice, readRunTextSlice, writeOutputSnapshot } from "../store/artifacts.ts";
 import * as capsule from "../store/capsule.ts";
 import { entryExists, readBoundedRegularText, readTextIfPresent } from "../store/bounded-read.ts";
@@ -26,9 +27,9 @@ import { captureProcessIdentity, probeProcessIdentity, type ProcessIdentity } fr
 import { canonicalPath, readDiskSession, readSessionHeader, resolveCanonicalSessionPath, scanDiskSessions } from "../store/session-index.ts";
 import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { boundedUsageIdentity, canonicalUsage, fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, sanitizeUsageNote, selectAssistantModel, type ChildRpcClient } from "./child-rpc-client.ts";
-import { classifyRun, completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, waitStatusMatches } from "./outbox.ts";
+import { classifyRun, completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, terminalOutputSettled, waitReady } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
-import { childSettlementBarrier, type CallbackKind, type FrameBridge } from "./settlement-barrier.ts";
+import { branchCallbackEvidence, childSettlementBarrier, equivalentWaitRow, type CallbackKind, type FrameBridge } from "./settlement-barrier.ts";
 
 type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   | { surface: "pi"; cwd: string; activePersona: Pick<PersonaSpec, "can_spawn"> | null; sessionKey: string }
@@ -39,16 +40,49 @@ type ParentUsageAttribution = { kind: "subagent"; provider: string; model: strin
 export type NativeBinding = {
   sessionKey: string;
   appendUsage?(record: ParentUsageAttribution): void;
+  /** Root Pi supplies its selected branch and calls settleCallbacks at native boundaries. */
+  branch?: PiSelectedBranch;
   /** Launched Pi supplies its preload bridge and actual current session/persona. */
-  childSession?: { bridge: FrameBridge; branch(): readonly unknown[]; activePersona(): string | null;
+  childSession?: { bridge: FrameBridge; branch: PiSelectedBranch; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
-  /** Route result/ask to the model and report/alert to observational entry delivery. */
-  steer(message: { customType: CallbackKind; details: Record<string, unknown> }): void | Promise<void>;
+  /** "deferred" means nothing was queued natively; flushCallbacks may try at the next boundary. */
+  steer(message: { customType: CallbackKind; details: Record<string, unknown> }): void | "deferred" | Promise<void | "deferred">;
 };
-type QueuedCallback = { key: string; message:
+type Scope = { key: string; sessionEpoch: number };
+type ScopedAsk = Scope & { request: PiWaitAskUnblock };
+type WaitCandidate = PiWaitObservation & { signal?: AbortSignal; branchTip?: string };
+type ResultCallback = Scope & {
+  kind: "result";
+  stage: "reserved" | "ready" | "sending" | "committed" | "redriven" | "substituted";
+  snapshot?: RunSnapshot;
+  waits?: Map<WaitCandidate, "active" | "returned">;
+};
+type NoticeCallback = Scope & { kind: "notice"; sending?: true; message:
   | { customType: "larva-subagent-uplink"; details: Record<string, unknown> & { mode: ParentUplinkMode } }
-  | { customType: Exclude<CallbackKind, "larva-subagent-uplink">; details: Record<string, unknown> }
+  | { customType: "larva-subagent-alert"; details: Record<string, unknown> }
 };
+// The predecessor driver only knows { key, message }. Keep that envelope
+// readable until its already-running children finish on this Fleet.
+type LegacyCallback = { key: string; sending?: true; message: { customType: CallbackKind; details: Record<string, unknown> } };
+type QueuedCallback = ResultCallback | NoticeCallback | LegacyCallback;
+type PredecessorBarrier = Pick<ReturnType<typeof childSettlementBarrier>, "bind" | "retire" | "unbind"> & {
+  delivery(id: string, state: string, kind?: CallbackKind): void;
+};
+function isPredecessorBarrier(value: unknown): value is PredecessorBarrier {
+  return isRecord(value) && !value.changed && typeof value.delivery === "function";
+}
+class HandoverCallbacks extends Map<string, QueuedCallback> {
+  published?: (cb: LegacyCallback) => void;
+  override set(id: string, cb: QueuedCallback): this {
+    super.set(id, cb);
+    if (!("kind" in cb)) this.published?.(cb);
+    return this;
+  }
+  // The old driver drains with for-of; routing now belongs to the new
+  // supervisor, which uses entries(). Both sets of drivers publish here.
+  override [Symbol.iterator]() { return new Map<string, QueuedCallback>().entries(); }
+}
+const selectedBranch = (binding: NativeBinding) => binding.branch?.() ?? binding.childSession?.branch();
 type Options = {
   home?: string; env?: NodeJS.ProcessEnv; piAgentDir?: string; extension?: string; preload?: string;
   nowMs?: () => number;
@@ -319,9 +353,10 @@ class Fleet {
   active = new Map<string, Run>();
   outbox = new RunOutbox();
   failures: StartupFailureRecord[] = [];
-  observers = new Set<() => void>();
-  settling = new Map<string, number>(); // Publications can outlive both process ownership and the outbox ring.
+  observers = new Set<(ask?: ScopedAsk) => void>();
   callbacks = new Map<string, QueuedCallback>();
+  settling = new Map<string, number>(); // Publications still owned by predecessor drivers during handover.
+  predecessorBarrier?: PredecessorBarrier;
   usageQueue: { sessionKey: string; record: ParentUsageAttribution }[] = [];
   activity = new WeakMap<RunSnapshot, number>();
   sequence = 0;
@@ -364,8 +399,14 @@ export function runtimeSubagents(supervisor?: SubagentSupervisor, key?: string, 
     }
     rows?.sort((a, b) => (fleet.activity.get(b) ?? 0) - (fleet.activity.get(a) ?? 0));
     for (const cb of fleet.callbacks.values()) if (cb.key === key) {
-      counts.pendingCallbacks++;
-      if (cb.message.customType === "larva-subagent-result") counts.pendingResultCallbacks++;
+      if (!("kind" in cb)) {
+        counts.pendingCallbacks++;
+        if (cb.message.customType === "larva-subagent-result") counts.pendingResultCallbacks++;
+      } else if (cb.sessionEpoch === fleet.sessionEpoch) {
+        if (cb.kind === "notice") counts.pendingCallbacks++;
+        else if (cb.stage === "ready" || cb.stage === "sending") { counts.pendingCallbacks++; counts.pendingResultCallbacks++; }
+        else if (cb.snapshot && isTerminal(cb.snapshot.status) && (cb.stage === "reserved" || cb.stage === "substituted")) counts.settling++;
+      }
     }
   }
   const activeRuns = rows?.map((s): RuntimeSubagentSummary => {
@@ -388,21 +429,19 @@ export class SubagentSupervisor {
   adoptReloadSource(source: SubagentSupervisor) {
     const fleet = source[reloadFleet](); // Use the source's method across module/private-field epochs.
     fleet.settling ??= new Map();
-    fleet.usageQueue ??= []; // Live fleets from before usage attribution lack the queue.
-    const legacy = fleet.barrier;
-    if (!legacy.deliveredAsk) {
-      // Old run drivers still call delivery(kind) on the shared barrier. Keep
-      // their reservations, but admit asks only through the mode-aware binding.
-      fleet.barrier = {
-        ...legacy,
-        delivery(id, state, kind = "larva-subagent-result") {
-          if (kind === "larva-subagent-result") legacy.delivery(id, state, kind);
+    fleet.usageQueue ??= [];
+    if (isPredecessorBarrier(fleet.barrier)) {
+      // The previous driver can still publish old-shaped records and settle
+      // its existing reservations, but can no longer drain the shared queue.
+      const previous = fleet.barrier;
+      const barrier = childSettlementBarrier();
+      fleet.callbacks = new HandoverCallbacks(fleet.callbacks.entries());
+      fleet.predecessorBarrier = previous;
+      fleet.barrier = Object.assign(barrier, {
+        delivery(id: string, state: string, kind: CallbackKind = "larva-subagent-result") {
+          if (kind === "larva-subagent-result") previous.delivery(id, state, kind);
         },
-        deliveredAsk(id) { legacy.delivery(id, "delivered", "larva-subagent-uplink"); },
-        bind(bridge, branch, ...args) {
-          legacy.bind(bridge, () => branch().filter(e => !isRecord(e) || e.type !== "custom"), ...args);
-        },
-      };
+      });
     }
     const outbox = new RunOutbox();
     for (const s of fleet.outbox.recent().reverse()) outbox.retain(s, fleet.outbox.prompt(s.run_epoch));
@@ -432,40 +471,77 @@ export class SubagentSupervisor {
     const fleet = this.#fleet;
     fleet.reloading = true; fleet.binding = undefined;
     this.barrier.unbind();
+    fleet.predecessorBarrier?.unbind();
   }
 
   rebind(binding: NativeBinding) {
     const fleet = this.#fleet;
     if (fleet.sessionKey !== undefined && fleet.sessionKey !== binding.sessionKey) {
       fleet.profile = "default"; fleet.map = undefined; ++fleet.generation; ++fleet.sessionEpoch;
+      fleet.callbacks.clear();
       fleet.settling.clear();
       this.barrier.retire();
+      fleet.predecessorBarrier?.retire();
       for (const run of fleet.active.values()) if (run.parent === fleet.sessionKey) {
         run.parent = undefined;
         this.#abort(run, "Parent session changed.");
       }
     }
     const epoch = fleet.sessionEpoch;
-    const bound: NativeBinding = { ...binding,
-      appendUsage: binding.appendUsage?.bind(binding),
-      steer(message) {
-        const id = message.details.callback_id;
-        const ask = message.customType === "larva-subagent-uplink" && message.details.mode === "ask";
-        const delivered = binding.steer(message);
-        if (!ask || typeof id !== "string") return delivered;
-        return Promise.resolve(delivered).then(() => {
-          if (!fleet.closing && epoch === fleet.sessionEpoch) fleet.barrier.deliveredAsk(id);
-        });
-      },
-    };
+    const bound: NativeBinding = { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: message => {
+      const sent = binding.steer(message);
+      const id = message.details.callback_id;
+      if (message.customType !== "larva-subagent-uplink" || message.details.mode !== "ask" || typeof id !== "string") return sent;
+      const wake = (value: void | "deferred") => {
+        if (value !== "deferred" && !fleet.closing && fleet.sessionEpoch === epoch) fleet.barrier.deliveredAsk(id);
+        return value;
+      };
+      return sent instanceof Promise ? sent.then(wake) : wake(sent);
+    } };
     fleet.sessionKey = binding.sessionKey;
     fleet.binding = bound; fleet.reloading = false;
+    if (fleet.predecessorBarrier && "published" in fleet.callbacks) {
+      // Also works on an already-adopted Fleet from another module epoch.
+      fleet.callbacks.published = (cb: LegacyCallback) => queueMicrotask(() => {
+        if (fleet.sessionEpoch !== epoch || fleet.closing) return;
+        const { details } = cb.message;
+        const run = typeof details.task_id === "string" ? fleet.active.get(details.task_id) : undefined;
+        if (cb.message.customType === "larva-subagent-uplink" && details.mode === "ask"
+            && run?.s.run_epoch === details.run_epoch && run?.s.pending_input && cb.key === fleet.sessionKey) {
+          const { task_id, run_epoch, persona_id, pending_input } = run.s;
+          this.#notify({ key: cb.key, sessionEpoch: epoch, request: { task_id, run_epoch, persona_id, pending_input } });
+        }
+        this.#deliver();
+      });
+    }
     const session = binding.childSession;
-    if (session) this.barrier.bind(session.bridge, () => session.branch(), () => session.activePersona(), session);
+    if (session) {
+      const { bridge } = session;
+      let predecessor: Parameters<FrameBridge["configure"]>[0] = frame => [frame];
+      fleet.predecessorBarrier?.bind({ configure: f => { predecessor = f; }, emit: frames => bridge.emit(frames) },
+        () => session.branch().filter(e => !isRecord(e) || e.type !== "custom"), undefined,
+        { isIdle: () => !this.barrier.suspended && session.isIdle(), triggerTurn: () => session.triggerTurn() });
+      this.barrier.bind({ configure: f => bridge.configure(frame => f(frame).flatMap(predecessor)),
+        emit: frames => bridge.emit(frames.flatMap(predecessor)) }, () => session.branch(), () => session.activePersona(), session, {
+        pending: () => epoch === fleet.sessionEpoch && [...fleet.callbacks.values()].some(cb => "kind" in cb && cb.kind === "result"),
+        takeWake: () => {
+          if (fleet.binding !== bound) return false;
+          let wake = false;
+          for (const cb of fleet.callbacks.values()) if ("kind" in cb && cb.kind === "result" && cb.stage === "committed") {
+            cb.stage = "redriven";
+            wake = true;
+          }
+          return wake;
+        },
+        settle: (outcome, branch) => { if (fleet.binding === bound) this.settleCallbacks(outcome, branch); },
+        resumed: () => { if (fleet.binding === bound) this.flushCallbacks(); },
+      });
+    } else this.barrier.unbind();
     for (const { sessionKey, record } of fleet.usageQueue.splice(0)) {
       if (!fleet.closing && fleet.binding === bound && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record);
     }
     this.#deliver();
+    this.#notify();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
   subscribe(onChange: () => void) {
@@ -473,32 +549,117 @@ export class SubagentSupervisor {
     observers.add(onChange);
     return () => observers.delete(onChange);
   }
-  #notify() {
+  #notify(ask?: ScopedAsk) {
     clearTimeout(this.#fleet.telemetryTimer);
     this.#fleet.telemetryTimer = undefined;
-    for (const f of [...this.#fleet.observers]) { try { f(); } catch { /* observers do not own the transition */ } }
+    for (const f of [...this.#fleet.observers]) { try { f(ask); } catch { /* observers do not own the transition */ } }
   }
   #touch(s: RunSnapshot) {
     s.updated_at = now();
     this.#fleet.activity.set(s, ++this.#fleet.sequence);
-  }
-  #deliver() {
-    const fleet = this.#fleet;
-    let drained = false;
-    for (const [id, { key, message }] of fleet.callbacks) {
-      if (fleet.reloading) break;
-      drained = true;
-      fleet.callbacks.delete(id); // Commit to this binding before invoking external code.
-      const epoch = fleet.sessionEpoch;
-      const settle = (state: "delivered" | "failed" | "stale") => {
-        if (message.customType === "larva-subagent-result") this.barrier.delivery(id, epoch === fleet.sessionEpoch ? state : "stale");
-      };
-      if (!fleet.binding || fleet.binding.sessionKey !== key) { settle("stale"); continue; }
-      try { void Promise.resolve(fleet.binding.steer({ ...message, details: { ...message.details, callback_id: id } }))
-        .then(() => settle("delivered"), () => settle("failed")); }
-      catch { settle("failed"); }
+    const cached = this.#fleet.outbox.lookup(s.task_id, s.run_epoch);
+    if (cached && cached !== s) {
+      cached.updated_at = s.updated_at;
+      if (s.cleanup_unconfirmed !== undefined) cached.cleanup_unconfirmed = s.cleanup_unconfirmed;
+      this.#fleet.activity.set(cached, this.#fleet.sequence);
     }
-    if (drained) this.#notify();
+  }
+  /** Reconcile only at a native assistant settlement, never at tool return or wake. */
+  settleCallbacks(outcome: PiCallbackSettlement, branch?: PiSelectedBranch) {
+    const { callbacks, binding } = this.#fleet;
+    if (!binding) return;
+    const results = [...callbacks.entries()].filter((entry): entry is [string, ResultCallback] => "kind" in entry[1] && entry[1].kind === "result");
+    if (!results.length) {
+      if (outcome === "normal") this.#deliver();
+      return;
+    }
+    const ids = new Set(results.flatMap(([, cb]) => [...(cb.waits ?? [])]
+      .flatMap(([call, state]) => state === "returned" && !call.signal?.aborted ? [call.toolCallId] : [])));
+    const evidence = outcome === "normal" ? branchCallbackEvidence(branch?.() ?? selectedBranch(binding) ?? [], ids,
+      new Set(results.map(([id]) => id))) : undefined;
+    for (const [id, cb] of results) {
+      const s = cb.snapshot;
+      if (!s) continue;
+      if (cb.stage === "sending" || cb.stage === "committed" || cb.stage === "redriven") {
+        const row = evidence?.callbacks.get(id);
+        if (row?.task_id === s.task_id && row.run_epoch === s.run_epoch) callbacks.delete(id);
+        continue;
+      }
+      for (const [call, state] of cb.waits ?? []) {
+        if (state === "active" && outcome === "normal") continue;
+        cb.waits?.delete(call);
+        const visible = evidence?.waits.get(call.toolCallId);
+        const anchor = call.branchTip === undefined ? -1 : evidence?.entryIndices.get(call.branchTip);
+        if (state !== "returned" || call.signal?.aborted || !visible || anchor === undefined || visible.index <= anchor
+            || !visible.rows.some(row => equivalentWaitRow(s, row) && (!s.cleanup_unconfirmed || (isRecord(row) && row.cleanup_unconfirmed === true)))) continue;
+        if (cb.stage === "reserved") cb.stage = "substituted"; // Cleanup still owns its independent final check.
+        else callbacks.delete(id);
+        break;
+      }
+    }
+    if (outcome === "normal") this.#deliver();
+    this.#notify();
+  }
+
+  flushCallbacks() { this.#deliver(); }
+
+  #deliver() {
+    const fleet = this.#fleet, binding = fleet.binding;
+    if (!binding || fleet.reloading || fleet.closing) return;
+    let changed = false;
+    for (const [id, cb] of fleet.callbacks.entries()) {
+      if (fleet.binding !== binding || fleet.reloading || fleet.closing) break;
+      if (cb.key !== binding.sessionKey) continue;
+      if (!("kind" in cb)) {
+        if (cb.sending || (this.barrier.suspended && (cb.message.customType === "larva-subagent-result" || cb.message.details.mode === "ask"))) continue;
+        changed = true;
+        cb.sending = true;
+        const finish = (settlement: void | "deferred" | "failed") => {
+          if (fleet.callbacks.get(id) !== cb) return;
+          if (settlement === "deferred") delete cb.sending;
+          else {
+            fleet.callbacks.delete(id);
+            if (cb.message.customType === "larva-subagent-result") fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
+          }
+        };
+        try {
+          const sent = binding.steer({ ...cb.message, details: { ...cb.message.details, callback_id: id } });
+          if (sent instanceof Promise) void sent.then(finish, () => finish("failed")).finally(() => this.#notify());
+          else finish(sent);
+        } catch { finish("failed"); }
+        continue;
+      }
+      if (cb.sessionEpoch !== fleet.sessionEpoch) continue;
+      if (cb.kind === "result" && (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended)) continue;
+      const ask = cb.kind === "notice" && cb.message.customType === "larva-subagent-uplink" && cb.message.details.mode === "ask";
+      if (cb.kind === "notice" && (cb.sending || (ask && this.barrier.suspended))) continue;
+      const message = cb.kind === "notice" ? cb.message : { customType: "larva-subagent-result" as const,
+        details: { ...terminalOutput(cb.snapshot!), ...(cb.snapshot!.cleanup_unconfirmed && { cleanup_unconfirmed: true }) } };
+      if (cb.kind === "result") cb.stage = "sending";
+      else cb.sending = true;
+      changed = true;
+      const finish = (sent: boolean, deferred = false) => {
+        if (fleet.closing || cb.sessionEpoch !== fleet.sessionEpoch) return;
+        if (cb.kind === "result" && fleet.callbacks.get(id) === cb && cb.stage === "sending") {
+          // A rejected transport may already have appended a native entry.
+          const recorded = !sent && (fleet.binding && selectedBranch(fleet.binding))?.some(e => isRecord(e)
+            && e.type === "custom_message" && e.customType === message.customType && isRecord(e.details) && e.details.callback_id === id);
+          if (!sent && !recorded) cb.stage = "ready";
+          else if (binding.childSession || binding.branch) cb.stage = "committed";
+          else fleet.callbacks.delete(id);
+        } else if (cb.kind === "notice" && fleet.callbacks.get(id) === cb) {
+          if (deferred || (ask && !sent)) delete cb.sending;
+          else fleet.callbacks.delete(id);
+        }
+      };
+      try {
+        const sent = binding.steer({ ...message, details: { ...message.details, callback_id: id } });
+        if (sent instanceof Promise) void sent.then(value => finish(value !== "deferred", value === "deferred"), () => finish(false))
+          .finally(() => { this.barrier.changed(); this.#notify(); });
+        else finish(sent !== "deferred", sent === "deferred");
+      } catch { finish(false); }
+    }
+    if (changed) { this.barrier.changed(); this.#notify(); }
   }
   #taskSyntax(id: unknown) {
     if (typeof id !== "string" || !isAbsolute(id) || resolve(id) !== id || id.includes("\0") || !id.endsWith(".jsonl")) bad("Expected a canonical .jsonl task_id.");
@@ -550,7 +711,9 @@ export class SubagentSupervisor {
       if (parentSession !== undefined && (fleet.sessionEpoch !== sessionEpoch
         || (fleet.sessionKey !== undefined && fleet.sessionKey !== parentSession))) throw cancelled("Parent session changed.");
     };
-    if (ctx.surface === "pi" && this.#env.LARVA_PI_LAUNCHED === "1") this.barrier.register("larva-subagent-result", epoch);
+    const callback: ResultCallback | undefined = parentSession === undefined || fleet.closing ? undefined
+      : { kind: "result", key: parentSession, sessionEpoch, stage: "reserved" };
+    if (callback) fleet.callbacks.set(epoch, callback);
     try {
       checkAdmission();
       keys(input, ["persona_id", "task", "task_id", "cwd", "no_progress_timeout_ms", "stall_alert_ms",
@@ -591,6 +754,7 @@ export class SubagentSupervisor {
         activeTools: new Map(), accepted: Promise.withResolvers(), cleaned: Promise.withResolvers(),
         prompted: false, prompt: input.task, parent: parentSession, sessionEpoch };
       owned = run;
+      if (callback) callback.snapshot = run.s;
       this.#touch(run.s);
       fleet.active.set(id, run); // No await between capacity check and reservation.
       // A pause and a descendant-triggered restart can share the initial prompt
@@ -604,7 +768,8 @@ export class SubagentSupervisor {
       return completion ? await completion : receipt;
     } catch (e) {
       if (accepted) throw e;
-      this.barrier.delivery(epoch, "suppressed");
+      if (fleet.callbacks.get(epoch) === callback) fleet.callbacks.delete(epoch);
+      this.barrier.changed();
       if (owned) throw e; // #drive records reserved startup failures before notifying observers.
       const failure = this.#recordStartupFailure(epoch, typeof input?.persona_id === "string" ? input.persona_id : "", e);
       this.#notify();
@@ -673,18 +838,31 @@ export class SubagentSupervisor {
       s.status = s.phase = "awaiting_input";
       s.pending_input = { uplink_id, message, created_at };
     }
-    if (run.parent !== undefined) {
-      const id = randomUUID();
-      this.#fleet.callbacks.set(id, { key: run.parent, message: { customType: "larva-subagent-uplink",
-        details: { task_id: s.task_id, run_epoch: s.run_epoch, persona_id: s.persona_id, mode, uplink_id, message, created_at } } });
-      this.#deliver();
+    this.#touch(s);
+    const fleet = this.#fleet;
+    if (run.parent === undefined || run.sessionEpoch !== fleet.sessionEpoch || fleet.closing) { this.#notify(); return; }
+    const scope = { key: run.parent, sessionEpoch: run.sessionEpoch };
+    const { task_id, run_epoch, persona_id, pending_input } = s;
+    fleet.callbacks.set(randomUUID(), { ...scope, kind: "notice", message: { customType: "larva-subagent-uplink",
+      details: { task_id, run_epoch, persona_id, mode, uplink_id, message, created_at, ...(mode === "ask" && { pending_input }) } } });
+    this.#notify(mode === "ask" && pending_input ? { ...scope, request: { task_id, run_epoch, persona_id, pending_input } } : undefined);
+    this.#deliver();
+  }
+
+  #clearAsk(run: Run) {
+    const pending = run.s.pending_input;
+    if (!pending) return;
+    for (const [id, cb] of this.#fleet.callbacks.entries()) {
+      if ("kind" in cb && cb.kind === "notice" && cb.message.customType === "larva-subagent-uplink"
+          && cb.message.details.mode === "ask" && cb.message.details.run_epoch === run.s.run_epoch
+          && cb.message.details.uplink_id === pending.uplink_id) this.#fleet.callbacks.delete(id);
     }
-    this.#touch(s); this.#notify();
+    run.s.pending_input = null;
   }
 
   #resume(run: Run) {
     if (run.s.status !== "awaiting_input") return;
-    run.s.pending_input = null;
+    this.#clearAsk(run);
     run.s.status = "running";
     run.progress?.();
   }
@@ -796,7 +974,7 @@ export class SubagentSupervisor {
         s.phase = "stall_suspected"; this.#touch(s);
         if (run.parent !== undefined && fleet.binding?.sessionKey === run.parent && !fleet.reloading) {
           const { task_id, run_epoch, persona_id, phase, status, updated_at } = s;
-          fleet.callbacks.set(randomUUID(), { key: run.parent, message: { customType: "larva-subagent-alert",
+          fleet.callbacks.set(randomUUID(), { key: run.parent, sessionEpoch: run.sessionEpoch, kind: "notice", message: { customType: "larva-subagent-alert",
             details: { task_id, run_epoch, persona_id, phase, status, updated_at } } });
           this.#deliver();
         }
@@ -921,6 +1099,7 @@ export class SubagentSupervisor {
       const confirmed = await settleOwnership();
       if (!confirmed) {
         s.cleanup_unconfirmed = true;
+        this.#touch(s);
         let checking: Promise<boolean> | undefined;
         let timer: NodeJS.Timeout | undefined;
         let interval = 250;
@@ -953,12 +1132,14 @@ export class SubagentSupervisor {
     clearLive(run);
     Object.assign(run.s, { status, phase: status }, error ? { error: toErrorEnvelope(error).error } : {});
     this.#touch(run.s);
-    run.s.pending_input = null;
+    this.#clearAsk(run);
     const fleet = this.#fleet;
-    if (!fleet.closing && run.parent !== undefined && run.sessionEpoch === fleet.sessionEpoch) {
-      fleet.settling.set(run.parent, (fleet.settling.get(run.parent) ?? 0) + 1);
-    }
-    fleet.outbox.retain(run.s, run.prompt); this.#notify();
+    // Cache eviction invalidates the cached row, never the live producer or
+    // the callback's reference to the epoch that produced the output.
+    const cached = structuredClone(run.s);
+    fleet.outbox.retain(cached, run.prompt);
+    fleet.activity.set(cached, fleet.activity.get(run.s) ?? fleet.sequence);
+    this.#notify();
   }
   async #publish(run: Run, text: string | undefined) {
     const fleet = this.#fleet, epoch = run.s.run_epoch;
@@ -967,20 +1148,24 @@ export class SubagentSupervisor {
       if (text === undefined) throw new Error();
       output = await (this.#opts.writeOutput ?? writeOutputSnapshot)(this.home, text);
     } catch { output = { output_state: "delivery_failed", output_diagnostic: { code: "LARVA_STORE_WRITE_FAILED", message: "Could not deliver child output." } }; }
-    fleet.outbox.publish(run.s, output); this.#notify();
-    if (run.parent !== undefined) {
-      await run.cleaned.promise;
-      if (fleet.closing || run.parent === undefined || run.sessionEpoch !== fleet.sessionEpoch) {
-        this.barrier.delivery(epoch, "stale"); return;
-      }
-      const remaining = fleet.settling.get(run.parent)! - 1;
-      if (remaining) fleet.settling.set(run.parent, remaining);
-      else fleet.settling.delete(run.parent);
-      fleet.callbacks.set(epoch, { key: run.parent, message: { customType: "larva-subagent-result",
-        details: terminalOutput(run.s, output) } });
-      this.#notify();
-      this.#deliver();
+    const cached = fleet.outbox.lookup(run.s.task_id, epoch);
+    Object.assign(run.s, output);
+    if (cached) fleet.outbox.publish(cached, output);
+    this.#notify();
+    const cb = fleet.callbacks.get(epoch);
+    if (!cb || !("kind" in cb) || cb.kind !== "result") return;
+    await run.cleaned.promise;
+    if (fleet.callbacks.get(epoch) !== cb) return; // Session replacement or shutdown retired the obligation.
+    fleet.callbacks.delete(epoch);
+    // If output was read before cleanup established a new warning, the wait
+    // did not convey that warning. Give the parent a normal callback for it.
+    if (cb.stage !== "substituted" || run.s.cleanup_unconfirmed) {
+      cb.stage = "ready";
+      fleet.callbacks.set(epoch, cb); // Delivery order is readiness order, not launch order.
     }
+    this.barrier.changed();
+    this.#notify();
+    this.#deliver();
   }
   #abort(run: Run, reason: string) {
     if (run.abort) return;
@@ -988,7 +1173,7 @@ export class SubagentSupervisor {
     void run.rpc?.stop(true);
     if (isTerminal(run.s.status)) return; // Execution settled; only interrupt output/ownership cleanup.
     clearTimers(run); clearLive(run);
-    run.s.pending_input = null; run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
+    this.#clearAsk(run); run.s.status = run.s.phase = "cancelling"; this.#touch(run.s);
     this.#notify();
   }
   #lookup(id: string, epoch?: string) {
@@ -1043,9 +1228,9 @@ export class SubagentSupervisor {
     } catch { /* Missing or unreadable inputs are not valid empty slices. */ }
     return unavailable;
   };
-  async #observe(done: () => boolean, deadline?: number, signal?: AbortSignal, onProgress?: () => void) {
+  async #observe(done: (ask?: ScopedAsk) => boolean, deadline?: number, signal?: AbortSignal, onProgress?: () => void) {
     if (signal?.aborted) throw cancelled("Subagent wait was aborted.");
-    if (done() || (deadline !== undefined && deadline <= performance.now())) return;
+    if ((deadline !== undefined && deadline <= performance.now()) || done()) return;
     let timer: NodeJS.Timeout | undefined;
     let settled = false;
     const result = Promise.withResolvers<void>();
@@ -1054,41 +1239,80 @@ export class SubagentSupervisor {
       settled = true;
       if (error) result.reject(error); else result.resolve();
     };
-    const notify = () => {
+    const notify = (ask?: ScopedAsk) => {
       if (settled) return;
       if (deadline !== undefined && deadline <= performance.now()) { finish(); return; }
-      if (done()) { finish(); return; }
+      if (done(ask)) { finish(); return; }
       try { onProgress?.(); } catch { /* observers do not own the wait */ }
     };
-    const unsubscribe = this.subscribe(notify);
+    const observers = this.#fleet.observers;
+    observers.add(notify);
     const abort = signal && addAbortListener(signal, () => finish(cancelled("Subagent wait was aborted.")));
     if (deadline !== undefined) timer = setTimeout(finish, Math.max(0, deadline - performance.now()));
     try {
       if (onProgress) notify();
       await result.promise;
-    } finally { clearTimeout(timer); unsubscribe(); abort?.[Symbol.dispose](); }
+    } finally { clearTimeout(timer); observers.delete(notify); abort?.[Symbol.dispose](); }
   }
   wait(input: SubagentWaitToolInput, surface?: "mcp", signal?: AbortSignal): Promise<McpSubagentWaitOutput>;
-  wait(input: SubagentWaitToolInput, surface: "pi", signal?: AbortSignal, onProgress?: (runs: RunSnapshot[]) => void): Promise<SubagentWaitOutput>;
-  async wait(input: SubagentWaitToolInput, surface: "mcp" | "pi" = "mcp", signal?: AbortSignal, onProgress?: (runs: RunSnapshot[]) => void) {
+  wait(input: SubagentWaitToolInput, surface: "pi", signal?: AbortSignal, onProgress?: (runs: RunSnapshot[]) => void,
+    observation?: PiWaitObservation): Promise<PiSubagentWaitOutput>;
+  async wait(input: SubagentWaitToolInput, surface: "mcp" | "pi" = "mcp", signal?: AbortSignal, onProgress?: (runs: RunSnapshot[]) => void,
+    observation?: PiWaitObservation) {
     const start = performance.now();
     keys(input, ["task_ids", "return_when", "timeout_ms"]); this.#ids(input.task_ids);
     const { return_when: mode = "all", timeout_ms: timeout = 10000 } = input;
     if (!["all", "any", "first_error"].includes(mode) || !Number.isInteger(timeout) || timeout < 0 || timeout > 86400000) bad("Invalid wait condition or timeout.");
-    const bound = input.task_ids.map(id => this.#lookup(id) ?? bad("No observed run for requested task_id."));
-    const matches = (s: RunSnapshot) => waitStatusMatches(s.status, mode);
-    let captured: RunSnapshot[] | undefined;
-    await this.#observe(() => {
-      const done = (s: RunSnapshot) => matches(s) && (surface === "pi" || s.output_state !== "pending");
-      const settled = (s: RunSnapshot) => isTerminal(s.status) && (surface === "pi" || s.output_state !== "pending");
-      if (!bound.some(s => s.status === "awaiting_input") && !(mode === "all" ? bound.every(done) : bound.some(done) || bound.every(settled))) return false;
-      captured = structuredClone(bound); return true;
-    }, start + timeout, signal, surface === "pi" && timeout !== 0 && onProgress ? () => onProgress(structuredClone(bound)) : undefined);
-    const runs = captured ?? structuredClone(bound);
-    const ready = mode === "all" ? runs.every(matches) : runs.some(matches);
-    const paused = runs.some(s => s.status === "awaiting_input");
-    const result = { runs, ready, timed_out: !captured, ...(paused && { awaiting_input: true }) };
-    return surface === "pi" ? result : mcpWaitOutput(result);
+    const fleet = this.#fleet, epoch = fleet.sessionEpoch;
+    const bound = input.task_ids.map(id => {
+      const s = this.#lookup(id) ?? bad("No observed run for requested task_id.");
+      const cb = timeout > 0 && fleet.callbacks.get(s.run_epoch);
+      return cb && "kind" in cb && cb.kind === "result" ? cb.snapshot ?? s : s;
+    });
+    if (signal?.aborted) throw cancelled("Subagent wait was aborted.");
+    const pending = (rows: readonly RunSnapshot[]) => rows.some(s => s.status === "awaiting_input");
+    const settled = () => pending(bound) || waitReady(bound, mode, true) || bound.every(terminalOutputSettled);
+    let candidate: WaitCandidate | undefined;
+    if (surface === "pi" && timeout > 0 && observation && fleet.binding) {
+      const branch = selectedBranch(fleet.binding), tip = branch?.at(-1);
+      // Do not use a historical tool result that happened to reuse the call ID
+      // before ingress or on a branch that diverged before this invocation.
+      if (branch?.length === 0 || (isRecord(tip) && typeof tip.id === "string")) {
+        candidate = { toolCallId: observation.toolCallId, signal, branchTip: isRecord(tip) && typeof tip.id === "string" ? tip.id : undefined };
+      }
+    }
+    const obligations = candidate ? bound.flatMap(s => {
+      const cb = fleet.callbacks.get(s.run_epoch);
+      if (!cb || !("kind" in cb) || cb.kind !== "result" || cb.key !== fleet.sessionKey || !cb.snapshot
+          || (cb.stage !== "reserved" && cb.stage !== "ready")) return [];
+      (cb.waits ??= new Map()).set(candidate, "active");
+      return [cb];
+    }) : [];
+    let captured: RunSnapshot[] | undefined, ask_unblock: PiWaitAskUnblock | undefined;
+    try {
+      if (timeout > 0) await this.#observe(ask => {
+        if (surface === "pi" && (fleet.closing || epoch !== fleet.sessionEpoch)) return true;
+        if (surface === "pi" && ask?.key === fleet.sessionKey && ask?.sessionEpoch === epoch && ask
+            && !bound.some(s => s.run_epoch === ask.request.run_epoch)) ask_unblock = structuredClone(ask.request);
+        if (!ask_unblock && !settled()) return false;
+        captured = structuredClone(bound); return true;
+      }, start + timeout, signal, surface === "pi" && onProgress ? () => onProgress(structuredClone(bound)) : undefined);
+      if (signal?.aborted || (surface === "pi" && (fleet.closing || epoch !== fleet.sessionEpoch))) throw cancelled("Subagent wait was aborted.");
+      const runs = captured ?? structuredClone(bound);
+      const timed_out = timeout === 0 ? !(pending(runs) || waitReady(runs, mode, surface === "mcp") || runs.every(terminalOutputSettled)) : !captured;
+      const result = { runs, ready: waitReady(runs, mode, timeout > 0 && !timed_out), timed_out,
+        ...((pending(runs) || ask_unblock) && { awaiting_input: true }), ...(ask_unblock && { ask_unblock }) };
+      if (candidate) for (const cb of obligations) {
+        const s = cb.snapshot!;
+        if (cb.waits?.has(candidate) && runs.some(row => terminalOutputSettled(row) && equivalentWaitRow(s, row))) cb.waits.set(candidate, "returned");
+      }
+      return surface === "pi" ? result : mcpWaitOutput(result);
+    } finally {
+      if (candidate) {
+        for (const cb of obligations) if (cb.waits?.get(candidate) === "active") cb.waits.delete(candidate);
+        if (!signal?.aborted && epoch === fleet.sessionEpoch) this.#deliver();
+      }
+    }
   }
   async cancel(input: SubagentCancelToolInput, capturePersona?: (taskId: string, personaId: string) => void): Promise<SubagentCancelOutput> {
     keys(input, ["task_ids", "reason", "expected_run_epochs"]); this.#ids(input.task_ids);
@@ -1136,7 +1360,7 @@ export class SubagentSupervisor {
     if (scope === "disk") return { runs: [], startup_failures: [], disk_sessions: (await scanDiskSessions(this.home, this.#leases)).slice(0, limit) };
     const { active: owned, activity, outbox, failures } = this.#fleet;
     const active = [...owned.values()].map(r => r.s);
-    const runs = scope === "active" ? active : [...new Set([...active, ...outbox.recent()])];
+    const runs = scope === "active" ? active : [...new Map([...outbox.recent(), ...active].map(s => [s.run_epoch, s])).values()];
     runs.sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0));
     return { runs: structuredClone(runs.slice(0, limit)), startup_failures: structuredClone(failures.slice(0, limit)) };
   }
@@ -1189,10 +1413,12 @@ export class SubagentSupervisor {
   /** EOF/signals are handled by the transport. Never terminate the host from a tool call. */
   async shutdown(): Promise<{ settled: boolean }> {
     this.#fleet.closing = true;
-    this.#fleet.settling.clear();
     this.#fleet.callbacks.clear();
+    this.#fleet.settling.clear();
     this.barrier.retire();
+    this.#fleet.predecessorBarrier?.retire();
     this.#fleet.usageQueue.length = 0;
+    this.#notify();
     const owned = [...this.#fleet.active.values()];
     const cleanup = owned.map(async run => {
       const wasClosingNormally = run.s.status === "success" && !run.abort;

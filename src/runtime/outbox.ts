@@ -21,6 +21,15 @@ export function waitStatusMatches(status: unknown, mode: SubagentWaitCondition):
   return mode === "first_error" ? status === "failed" || status === "cancelled" : isTerminal(status);
 }
 
+export function terminalOutputSettled(row: RunSnapshot): boolean {
+  return isTerminal(row.status) && row.output_state !== "pending";
+}
+
+export function waitReady(rows: readonly RunSnapshot[], mode: SubagentWaitCondition, requireOutput: boolean): boolean {
+  const matches = (row: RunSnapshot) => waitStatusMatches(row.status, mode) && (!requireOutput || terminalOutputSettled(row));
+  return mode === "all" ? rows.every(matches) : rows.some(matches);
+}
+
 /** A wait holds the snapshot object it observed at ingress, never a latest-by-task lookup. */
 export class RunOutbox {
   #completed = new Map<string, { snapshot: RunSnapshot; prompt?: string }>();
@@ -74,7 +83,7 @@ export function completionOutput(s: RunSnapshot, previousPause?: string): Subage
     return { status: "awaiting_input", phase: "awaiting_input", task_id: s.task_id, run_epoch: s.run_epoch,
       cwd: s.cwd, pending_input: { ...s.pending_input } };
   }
-  if (isTerminal(s.status) && s.output_state !== "pending") return terminalOutput(s);
+  if (terminalOutputSettled(s)) return terminalOutput(s);
 }
 
 export function terminalOutput(snapshot: RunSnapshot, output: OutputSnapshot = snapshot): SubagentTerminalOutput & Pick<RunSnapshot, "persona_id" | "phase"> {

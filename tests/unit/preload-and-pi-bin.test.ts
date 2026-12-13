@@ -694,13 +694,17 @@ test("childSettlementBarrier decouples clean ask pauses, coalesces nonterminal w
   const barrier = childSettlementBarrier();
   let transform!: (frame: Frame) => readonly Frame[];
   const emitted: Frame[] = [];
-  const branch: unknown[] = [];
-  let wakes = 0;
+  let wakes = 0, pending = false, consumeOnNormal = false;
+  const outcomes: string[] = [];
   barrier.bind(
     { configure(f) { transform = f; }, emit(lines) { emitted.push(...lines); } },
-    () => branch,
+    () => [],
     undefined,
     { isIdle: () => true, triggerTurn() { wakes++; } },
+    { pending: () => pending, takeWake: () => false, resumed() {}, settle(outcome) {
+      outcomes.push(outcome);
+      if (consumeOnNormal && outcome === "normal") pending = false;
+    } },
   );
   const askUi = (uplink_id: string, message: string) => ({
     type: "extension_ui_request", id: "ui", method: "setStatus", statusKey: PARENT_UPLINK_STATUS_KEY,
@@ -708,25 +712,27 @@ test("childSettlementBarrier decouples clean ask pauses, coalesces nonterminal w
   });
 
   // Non-terminal uplink & alert do not block settlement.
-  barrier.register("larva-subagent-uplink", "up-0");
-  barrier.register("larva-subagent-alert", "al-0");
-  assert.deepEqual(transform({ type: "agent_settled", aborted: false }), [{ type: "agent_settled", aborted: false }]);
+  const end = { type: "agent_settled", aborted: false };
+  assert.deepEqual(transform(end), [end]);
 
   // Clean ask pauses even with a live grandchild reservation, and failed grandchild does not release ask pause.
-  barrier.register("larva-subagent-result", "grandchild-1");
+  pending = true;
   assert.deepEqual(transform(askUi("ask-1", "need input")), []);
   assert.deepEqual(transform({ type: "agent_settled", aborted: false }), [
     { type: "larva_child_paused", uplink_id: "ask-1", message: "need input" },
   ]);
-  barrier.delivery("grandchild-1", "failed");
+  pending = false;
+  barrier.changed();
+  barrier.deliveredAsk("sibling-ask");
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(emitted, []);
+  assert.equal(wakes, 0, "a descendant cannot redrive an unanswered outbound ask");
+  assert.deepEqual(transform(end), [], "do not re-emit the pause while already parked");
 
   // Resuming via agent_start clears the ask pause. Only actionable deliveries can wake a parked child.
   assert.deepEqual(transform({ type: "agent_start" }), [{ type: "agent_start" }]);
-  barrier.register("larva-subagent-result", "grandchild-2");
-  assert.deepEqual(transform({ type: "agent_settled", aborted: false }), []);
-  barrier.delivery("report", "delivered", "larva-subagent-uplink");
-  barrier.delivery("alert", "delivered", "larva-subagent-alert");
+  pending = true;
+  assert.deepEqual(transform(end), []);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(wakes, 0);
   barrier.deliveredAsk("ask-1");
@@ -734,26 +740,20 @@ test("childSettlementBarrier decouples clean ask pauses, coalesces nonterminal w
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(wakes, 1);
 
-  // A later cycle can already be present on the live branch; only ordered
-  // stream evidence supersedes the ask. A consumed terminal callback must not wake it.
+  // Finishing a terminal obligation at the same boundary does not consume the ask.
   assert.deepEqual(transform({ type: "agent_start" }), [{ type: "agent_start" }]);
   transform(askUi("ask-branch", "q?"));
-  branch.push(
-    { type: "custom_message", customType: "larva-subagent-result", details: { callback_id: "grandchild-2" } },
-    { type: "message", message: { role: "toolResult", toolName: "larva_parent", isError: false, details: { uplink_id: "ask-branch" } } },
-    { type: "message", message: { role: "user" } },
-    { type: "message", message: { role: "assistant" } },
-  );
-  barrier.delivery("grandchild-2", "delivered");
-  assert.deepEqual(transform({ type: "agent_settled", aborted: false }), [{ type: "larva_child_paused", uplink_id: "ask-branch", message: "q?" }]);
+  consumeOnNormal = true;
+  assert.deepEqual(transform(end), [{ type: "larva_child_paused", uplink_id: "ask-branch", message: "q?" }]);
   await new Promise(resolve => setImmediate(resolve)); assert.equal(wakes, 1);
-  barrier.delivery("grandchild-2", "stale"); assert.deepEqual(emitted, []);
+  assert.deepEqual(emitted, []);
   transform({ type: "agent_start" });
 
   // Abnormal stopReason=error (preserved across agent_end lacking stopReason) passes immediately despite ask and reservation.
-  barrier.register("larva-subagent-result", "grandchild-3");
+  pending = true;
   transform(askUi("ask-2", "fail?"));
   transform({ type: "message_end", message: { role: "assistant", stopReason: "error" } });
   transform({ type: "agent_end", messages: [{ role: "assistant" }] });
-  assert.deepEqual(transform({ type: "agent_settled", aborted: false }), [{ type: "agent_settled", aborted: false }]);
+  assert.deepEqual(transform(end), [end]);
+  assert.equal(outcomes.at(-1), "abnormal");
 });

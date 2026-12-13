@@ -166,6 +166,7 @@ export type RunSnapshot = OutputSnapshot & {
   live_assistant_preview?: string;
   /** Monotonic lifetime count. */
   tool_call_count: number;
+  /** True keeps the run eligible for cleanup recovery; absence does not certify release. */
   cleanup_unconfirmed?: boolean;
   /** At most the 25 most recent tools. */
   tool_snapshots?: ReadonlyArray<ToolSnapshot>;
@@ -336,11 +337,28 @@ export type SubagentWaitOutput = {
   awaiting_input?: boolean;
   runs: RunSnapshot[];
 };
+/** A sibling's new ask can interrupt a wait without becoming a target or a match. */
+export type PiWaitAskUnblock = RunEpochGuard & { persona_id: string; pending_input: PendingInputRequest };
+export type PiSubagentWaitOutput = SubagentWaitOutput & { ask_unblock?: PiWaitAskUnblock };
+/** Internal Pi tool invocation identity; never a user-supplied wait argument. */
+export type PiWaitObservation = { toolCallId: string };
+/** Read the currently selected native Pi branch at settlement, not a cached transcript. */
+export type PiSelectedBranch = () => readonly unknown[];
+/** A verified native assistant settlement boundary, not a wake or a tool event. */
+export type PiCallbackSettlement = "normal" | "abnormal";
 export type McpSubagentWaitOutput = SubagentWaitOutput & { terminal_outputs: Record<string, SubagentTerminalOutput> };
 export type SubagentStatusScope = "active" | "recent" | "disk";
 export type SubagentStatusToolInput =
   | { task_id: string; scope?: never; limit?: never }
   | { task_id?: never; scope?: SubagentStatusScope; limit?: number };
+export type PiSubagentStatusToolInput = Extract<SubagentStatusToolInput, { task_id: string }> & { detail?: "full" }
+  | Exclude<SubagentStatusToolInput, { task_id: string }> & { detail?: never };
+export type PiSubagentModelRow = Omit<RunSnapshot, "tool_snapshots" | "interactions"> & {
+  latest_tool_error?: ToolSnapshot;
+  latest_report?: SubagentInteraction;
+};
+export type PiSubagentWaitModelOutput = Omit<PiSubagentWaitOutput, "runs"> & { runs: PiSubagentModelRow[] };
+export type PiSubagentStatusModelOutput = Omit<SubagentStatusOutput, "runs"> & { runs: PiSubagentModelRow[] };
 export type SubagentStatusOutput = {
   runs: RunSnapshot[];
   startup_failures: StartupFailureRecord[];
