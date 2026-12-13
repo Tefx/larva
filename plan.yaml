@@ -166854,7 +166854,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.verify_runtime
     name: 'Terminal Verification: Full Suite, Controlled Real-Pi Runtime & Clean-Package
       Smoke'
-    status: claimed
+    status: pending
     description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
       Deliver:\n- Full-Workspace Convergence & Clean-Package Runtime Verification\
       \ (read-only; emits `verifier.report.v2`):\n  - Execute `npm run typecheck`,\
@@ -166918,8 +166918,6 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     agent: integration-verifier
-    claimed_by: integration-verifier
-    claimed_at: '2026-12-13T19:46:29.228500Z'
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
     status: claimed
