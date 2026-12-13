@@ -244,7 +244,13 @@ test("standalone MCP serves both framings, closed tool schemas, byte-exact instr
       const schema = structuredClone(tool.inputSchema);
       if (tool.name === "larva_subagent" || tool.name === "larva_subagent_send") delete schema.properties.wait_for_completion;
       if (tool.name === "larva_subagent") delete schema.properties.parent_persona_id;
-      assert.deepEqual(schema, piSchemas.get(tool.name), tool.name);
+      if (tool.name === "larva_subagent_status") {
+        assert.equal(schema.properties.detail, undefined);
+        const validatePi = compile(piSchemas.get(tool.name)!);
+        assert.equal(validatePi.check({ task_id: "/example.jsonl", detail: "full" }), true);
+        assert.equal(validatePi.check({ detail: "full" }), false);
+        assert.equal(validatePi.check({ task_id: "/example.jsonl", detail: "full", scope: "recent" }), false);
+      } else assert.deepEqual(schema, piSchemas.get(tool.name), tool.name);
     }
     assert.deepEqual(tools[5].inputSchema.required, ["task_id"]);
     assert.equal(tools[5].inputSchema.properties.session_path, undefined);
@@ -721,7 +727,8 @@ test("MCP roots bridge uses the initiating framing and requires one usable works
     const validator = compile(schema);
     const { task_id } = terminal;
     const statusCases = [
-      [{ task_id, scope: "recent" }, false], [{ task_id, limit: 1 }, false], [{ task_id }, true], [{ scope: "recent", limit: 1 }, true],
+      [{ task_id, scope: "recent" }, false], [{ task_id, limit: 1 }, false], [{ task_id, detail: "full" }, false],
+      [{ task_id }, true], [{ scope: "recent", limit: 1 }, true],
     ] as const;
     for (const [args, valid] of statusCases) {
       assert.equal(validator.check(args), valid, JSON.stringify(args));

@@ -1,7 +1,7 @@
 import { LarvaError } from "../core/errors.ts";
 import { isPlainObject } from "../core/predicates.ts";
 
-type Required = { required: readonly string[] };
+type Required = { required: readonly string[]; not?: Schema };
 type ObjectSchema = {
   type: "object"; properties: Record<string, Schema>; required?: readonly string[];
   additionalProperties: false; not?: Schema;
@@ -20,7 +20,7 @@ const hasRequired = (value: object, keys: readonly string[]) => keys.every(key =
 
 function matches(schema: Schema, value: unknown): boolean {
   if ("anyOf" in schema) return schema.anyOf.some(option => matches(option, value));
-  if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required);
+  if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required) && (!schema.not || !matches(schema.not, value));
   switch (schema.type) {
     case "string": {
       if (typeof value !== "string" || !value.isWellFormed() || (schema.minLength && !value.length) || (schema.enum && !schema.enum.includes(value))) return false;
@@ -141,6 +141,14 @@ export const searchMentionsSchema = object({
 }, "query");
 
 const statusSchema = commonToolSchemas.larva_subagent_status;
+export const piSubagentStatusSchema = {
+  ...statusSchema,
+  properties: { ...statusSchema.properties, detail: described(choice("full"), "Include full snapshot history for an exact task_id. Use activity for recorded payloads.") },
+  not: { anyOf: [
+    ...statusSchema.not.anyOf,
+    { required: ["detail"], not: { required: ["task_id"] } },
+  ] },
+} satisfies Schema;
 const panelQueryKeys = [...Object.keys(statusSchema.properties), "cursor"];
 export const subagentPanelSchema = {
   ...statusSchema,

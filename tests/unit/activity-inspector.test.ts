@@ -436,9 +436,15 @@ test("an unterminated tail is incomplete until its newline is visible", () => fi
   const first = listing(await inspect(home, path));
   assert.equal(first.inspection_complete, false);
   assert.equal(first.items[0].result_state, "incomplete");
-  assert.equal((await inspect(home, path, { tool_call_id: "pending" })).status, "partial");
+  const piPartial = await inspectPiSubagentActivity(home, { task_id: path, tool_call_id: "pending" });
+  assert.equal(piPartial.isError, true);
+  assert.equal(piPartial.content[0].text, JSON.stringify(await inspect(home, path, { tool_call_id: "pending" })));
+  assert.equal(piPartial.details.status, "partial");
   await appendFile(path, "\n");
   const next = listing(await inspect(home, path, { cursor: first.cursor }));
   assert.deepEqual(next.items.map(x => x.call_id), ["pending"]);
   assert.equal(next.inspection_complete, undefined);
+  const piPending = await inspectPiSubagentActivity(home, { task_id: path, tool_call_id: "pending" });
+  assert.equal(piPending.isError, false);
+  assert.equal(JSON.parse(piPending.content[0].text).call.result_state, "not_observed");
 }));
