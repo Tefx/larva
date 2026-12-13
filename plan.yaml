@@ -166970,7 +166970,7 @@ phases:
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
-    status: claimed
+    status: pending
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Independent FULL Convergence Gate on committed HEAD (read-only; emits `gate.report.v2`),\
       \ consuming `verify_runtime` and `verify_public_surface` evidence plus direct\
@@ -167037,8 +167037,6 @@ phases:
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     agent: gate-reviewer
-    claimed_by: gate-reviewer
-    claimed_at: '2026-12-13T19:46:29.229860Z'
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
     status: done
