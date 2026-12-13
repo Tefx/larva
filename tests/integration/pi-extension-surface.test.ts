@@ -1449,29 +1449,38 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
   const user = (...content: object[]) => ({ role: "user", content });
   const google = (name: string, output: string, id?: string) => ({ functionResponse: { name, id, response: { output } } });
   const decoys = (format: string, body: string, id: string, waiting: boolean) => {
+    const source = waiting ? { role: "toolResult", toolName: wait, toolCallId: id, isError: false, content: [text(body)] } : user(text(body));
+    const context = { messages: [source] };
+    if (format === "mixed-messages") return { context, messages: [source] };
+    if (format === "mixed-input") return { context, input: [waiting ? { type: "function_call_output", call_id: id, output: body } : source] };
+    if (format === "mixed-contents") return { context, contents: [{ role: "user", parts: [waiting ? google(wait, body, id) : { text: body }] }] };
     if (format === "input") return { input: [{ type: "function_call_output", call_id: "other", output: body },
       { role: "assistant", content: [{ type: "output_text", text: body }] }] };
     if (format === "parts") return { contents: [{ role: "user", parts: [google("other", body), google(wait, body, "other")] },
       { role: "model", parts: [{ text: body }] }] };
     if (format === "blocks") return { messages: [], input: [user(text(body)), { type: "function_call_output", call_id: id, output: body }] };
-    return {
-      metadata: { content: body }, prediction: { type: "content", content: body }, headers: { text: body },
-      messages: [...["system", "assistant", "developer"].map(role => ({ role, content: body })),
-        { role: "tool", tool_call_id: "other", content: body }, { role: "tool", name: "other", tool_call_id: id, content: body },
-        { role: "tool", tool_call_id: id, toolCallId: "other", content: body },
-        { role: "toolResult", toolName: "other", toolCallId: id, content: [text(body)] },
-        { role: "custom", customType: result, details: { callback_id: "other" }, content: body },
-        { role: "custom", customType: "other", details: { callback_id: id }, content: body },
-        user({ type: "tool_result", tool_use_id: "other", content: [text(body)] }, { toolResult: { toolUseId: "other", content: [{ text: body }] } }),
-        user(text(waiting ? body : `${body} changed`))],
-    };
+    const copies = { metadata: { content: body }, prediction: { type: "content", content: body }, headers: { text: body } };
+    const messages = [...["system", "assistant", "developer"].map(role => ({ role, content: body })),
+      { role: "tool", tool_call_id: "other", content: body }, { role: "tool", name: "other", tool_call_id: id, content: body },
+      { role: "tool", tool_call_id: id, toolCallId: "other", content: body },
+      { role: "toolResult", toolName: "other", toolCallId: id, content: [text(body)] },
+      { role: "custom", customType: result, details: { callback_id: "other" }, content: body },
+      { role: "custom", customType: "other", details: { callback_id: id }, content: body },
+      user({ type: "tool_result", tool_use_id: "other", content: [text(body)] }, { toolResult: { toolUseId: "other", content: [{ text: body }] } }),
+      user(text(waiting ? body : `${body} changed`))];
+    if (format === "pi-user") return { ...copies, context: { systemPrompt: body, tools: [source], messages: [...messages,
+      { role: "toolResult", toolName: wait, toolCallId: "other", isError: false, content: [text(body)] },
+      { role: "toolResult", toolName: wait, toolCallId: id, isError: true, content: [text(body)] },
+      { role: "tool", tool_call_id: id, content: body }, user({ type: "tool_result", tool_use_id: id, content: body }),
+      { ...source, content: [{ type: "input_text", text: body }, { text: body }] }] } };
+    return { ...copies, messages };
   };
   try {
     const { default: extension } = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href);
     extension(host.pi);
     await host.emit("session_start", { reason: "startup" });
-    for (const format of ["chat", "mistral", "responses", "anthropic", "bedrock", "google", "native",
-        "user", "blocks", "input", "parts", "custom"]) {
+    for (const format of ["chat", "mistral", "responses", "anthropic", "bedrock", "google", "native", "pi-wait",
+        "user", "blocks", "input", "parts", "custom", "pi-user", "mixed-messages", "mixed-input", "mixed-contents"]) {
       const task = `Test delivery in ${format}`;
       const { details } = await execute("larva_subagent", format, { persona_id: "worker", task });
       assert.equal(details.status, "accepted", JSON.stringify(details));
@@ -1499,6 +1508,7 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
         bedrock: { messages: [user({ toolResult: { toolUseId: toolCallId, content: [{ text: body }] } })] },
         google: { contents: [{ role: "user", parts: [google(wait, body)] }] },
         native: { messages: [message] },
+        "pi-wait": { context: { messages: [message] } },
       };
       if (waits[format]) {
         assert.equal(await consume(message, waits[format]), undefined, format);
@@ -1510,15 +1520,17 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
         append(row);
         const callback = { ...row, role: "custom" };
         assert.equal(await consume(callback, decoys(format, row.content, details.run_epoch, false)), undefined);
-        assert.equal(total(), 1, "non-user copies cannot discharge a callback");
+        assert.equal(total(), 1, `decoys cannot discharge a callback: ${format}`);
         const callbacks: Record<string, object> = {
           user: { messages: [{ role: "user", content: row.content }] },
           blocks: { messages: [user(text(row.content))] },
           input: { input: [user({ type: "input_text", text: row.content })] },
           parts: { contents: [{ role: "user", parts: [{ text: row.content }] }] },
           custom: { messages: [callback] },
+          "pi-user": { context: { messages: [user(text(row.content))] } },
         };
-        assert.equal(await consume(callback, callbacks[format]), undefined, format);
+        const recovery = format.startsWith("mixed-") ? { context: { messages: [callback] } } : callbacks[format];
+        assert.equal(await consume(callback, recovery), undefined, format);
       }
       assert.equal(total(), 0, format);
     }

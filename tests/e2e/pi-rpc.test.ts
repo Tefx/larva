@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { on, once } from "node:events";
 import { access, appendFile, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import type { Context, PiMessagesEvent, ToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../../src/core/predicates.ts";
 import { fixture, tool } from "./fixture.ts";
@@ -187,6 +190,94 @@ const observeFleet = `
 
 const userTexts = (messages: { role: string; content: unknown }[]) => messages.filter(m => m.role === "user")
   .flatMap(m => Array.isArray(m.content) ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : [m.content]);
+
+for (const delivery of ["wait", "callback"]) {
+  test(`Pi RPC pi-messages settles a single ${delivery} delivery`, { timeout: 20_000 }, () => fixture(async f => {
+    let count = 0;
+    const server = createServer((_, res) => { if (++count > 4) res.writeHead(400).end(); });
+    const requests = on(server, "request", { signal: AbortSignal.timeout(15_000) });
+    const next = async () => {
+      const [req, res] = (await requests.next()).value ?? [];
+      assert.ok(req instanceof IncomingMessage && res instanceof ServerResponse);
+      assert.deepEqual([req.method, req.url], ["POST", "/messages"]);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { model, context }: { model: string; context: Context } = JSON.parse(Buffer.concat(chunks).toString());
+      return { model, messages: context.messages, reply(answer: string | ToolCall) {
+        const events: PiMessagesEvent[] = [{ type: "start" }];
+        if (typeof answer === "string") events.push({ type: "text_start", contentIndex: 0 },
+          { type: "text_delta", contentIndex: 0, delta: answer }, { type: "text_end", contentIndex: 0, content: answer });
+        else events.push({ type: "toolcall_start", contentIndex: 0, id: answer.id, toolName: answer.name },
+          { type: "toolcall_end", contentIndex: 0, toolCall: answer });
+        events.push({ type: "done", reason: typeof answer === "string" ? "stop" : "toolUse", usage: {
+          input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+        res.writeHead(200, { "Content-Type": "text/event-stream" }).end(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join(""));
+      } };
+    };
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));
+      Object.assign(catalog.providers.fixture, { api: "pi-messages", baseUrl: `http://127.0.0.1:${address.port}` });
+      await writeFile(f.modelCatalog, JSON.stringify(catalog));
+      // Observe only Larva's public state bus, with no Pi lifecycle, context or provider hooks.
+      const observer = join(f.cwd, "observe.mjs");
+      await writeFile(observer, `export default pi => pi.registerCommand('watch-fleet', { handler: (_, ctx) => {
+        pi.events.on('larva:runtime-state-changed:v1', ({ subagents }) => ctx.ui.setStatus('fixture-fleet', JSON.stringify(subagents)));
+      } });`);
+      const pi = f.pi(["-e", observer, "--larva-persona", "parent"]);
+      await pi.prompt("/watch-fleet", "handled");
+      const counts = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
+      const spawn = "larva_subagent", wait = "larva_subagent_wait", output = `Native ${delivery} output`;
+      const from = await pi.prompt("Launch one worker");
+      (await next()).reply({ type: "toolCall", id: "spawn", name: spawn, arguments: { persona_id: "worker", task: "Resolve dependency" } });
+      const { task_id, run_epoch } = await pi.toolResult(from, spawn);
+      const pair = [await next(), await next()];
+      const parent = pair.find(r => r.model === "parent"), worker = pair.find(r => r.model === "worker");
+      assert.ok(parent && worker);
+      if (delivery === "wait") {
+        parent.reply({ type: "toolCall", id: "wait", name: wait, arguments: { task_ids: [task_id], timeout_ms: 5000 } });
+        await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
+      }
+      worker.reply(output);
+      await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 1);
+      if (delivery === "callback") parent.reply("Parent reaches the callback boundary");
+      const follow = await next();
+      assert.equal(follow.model, "parent");
+      const copies = follow.messages.filter(m => JSON.stringify(m.content).includes(output));
+      assert.deepEqual(copies.map(m => m.role), [delivery === "wait" ? "toolResult" : "user"]);
+      if (delivery === "wait") {
+        const { result } = await pi.frame(from, "tool_execution_end", e => e.toolName === wait);
+        const m = copies[0];
+        assert.ok(m.role === "toolResult" && !m.isError && m.toolName === wait && m.toolCallId === "wait");
+        assert.deepEqual(m.content, result.content);
+        const { ready, timed_out, runs } = JSON.parse(result.content[0].text);
+        assert.deepEqual([ready, timed_out, runs[0].task_id, runs[0].run_epoch, runs[0].result_text], [true, false, task_id, run_epoch, output]);
+      }
+      assert.equal(counts().inFlightTotal, 1);
+      follow.reply("Consumed the result");
+      await pi.settled(from);
+      assert.equal(counts().inFlightTotal, 0);
+      const { sessionFile } = await pi.rpc("get_state");
+      const callbacks = SessionManager.open(sessionFile).getBranch().flatMap(e => {
+        if (e.type !== "custom_message" || e.customType !== "larva-subagent-result") return [];
+        assert.ok(isRecord(e.details));
+        assert.deepEqual(userTexts(follow.messages).filter(text => text === e.content), [e.content]);
+        return [[e.details.task_id, e.details.callback_id, e.details.result_text]];
+      });
+      assert.deepEqual(callbacks, delivery === "wait" ? [] : [[task_id, run_epoch, output]]);
+      assert.equal(count, 4, "one launch, one worker, one accepted receipt and one consuming request");
+      assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+    } finally {
+      await requests.return?.();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, { modelsOnly: true }));
+}
 
 for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edited-callback", "hook-omitted-callback",
     "metadata-wait", "prediction-wait", "metadata-callback", "prediction-callback",

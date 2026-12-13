@@ -200,6 +200,10 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
     const messages = payload[key];
     return Array.isArray(messages) ? [{ key, messages }] : [];
   });
+  // pi-messages sends Pi's native transcript, not a provider's chat blocks.
+  if (isRecord(payload.context) && Array.isArray(payload.context.messages)) {
+    containers.push({ key: "context.messages", messages: payload.context.messages });
+  }
   if (containers.length !== 1) return matched;
   const [{ key, messages }] = containers;
   const byText = Map.groupBy(projected, source => source.text);
@@ -211,7 +215,7 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
     if (!Array.isArray(content)) return text(content);
     for (const part of content) {
       if (!isRecord(part) || "toolResult" in part || "functionResponse" in part) continue;
-      if (part.type === undefined || part.type === "text" || part.type === "input_text") text(part.text);
+      if (part.type === "text" || (key !== "context.messages" && (part.type === undefined || part.type === "input_text"))) text(part.text);
     }
   }
   const wait = (id: unknown) => (source: ProjectedBody) => "toolCallId" in source && source.toolCallId === id;
@@ -226,7 +230,7 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
       if (m.toolCallId === undefined || m.tool_call_id === undefined || m.toolCallId === m.tool_call_id) {
         match(m.content, wait(m.tool_call_id ?? m.toolCallId));
       }
-    } else if (key === "messages" && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
+    } else if ((key === "messages" || key === "context.messages") && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
       match(m.content, wait(m.toolCallId));
     } else if (key === "input" && m.type === "function_call_output" && m.role === undefined) {
       // Pi's Responses toolCallId is call_id|item_id; output carries only call_id.
@@ -234,7 +238,7 @@ function requestBodies(payload: unknown, projected: ProjectedBody[]) {
     } else if (m.role === "user" && (m.type === undefined || m.type === "message")) {
       const content = key === "contents" ? m.parts : m.content;
       match(content, source => "callbackId" in source);
-      if (!Array.isArray(content)) continue;
+      if (key === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {
         if (!isRecord(part)) continue;
         if (key === "messages" && part.type === "tool_result" && !part.is_error) {

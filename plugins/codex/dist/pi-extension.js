@@ -15578,6 +15578,9 @@ function requestBodies(payload, projected) {
     const messages2 = payload[key3];
     return Array.isArray(messages2) ? [{ key: key3, messages: messages2 }] : [];
   });
+  if (isRecord(payload.context) && Array.isArray(payload.context.messages)) {
+    containers.push({ key: "context.messages", messages: payload.context.messages });
+  }
   if (containers.length !== 1) return matched;
   const [{ key: key2, messages }] = containers;
   const byText = Map.groupBy(projected, (source) => source.text);
@@ -15589,7 +15592,7 @@ function requestBodies(payload, projected) {
     if (!Array.isArray(content)) return text2(content);
     for (const part of content) {
       if (!isRecord(part) || "toolResult" in part || "functionResponse" in part) continue;
-      if (part.type === void 0 || part.type === "text" || part.type === "input_text") text2(part.text);
+      if (part.type === "text" || key2 !== "context.messages" && (part.type === void 0 || part.type === "input_text")) text2(part.text);
     }
   }
   const wait = (id) => (source) => "toolCallId" in source && source.toolCallId === id;
@@ -15603,14 +15606,14 @@ function requestBodies(payload, projected) {
       if (m.toolCallId === void 0 || m.tool_call_id === void 0 || m.toolCallId === m.tool_call_id) {
         match(m.content, wait(m.tool_call_id ?? m.toolCallId));
       }
-    } else if (key2 === "messages" && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
+    } else if ((key2 === "messages" || key2 === "context.messages") && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
       match(m.content, wait(m.toolCallId));
     } else if (key2 === "input" && m.type === "function_call_output" && m.role === void 0) {
       match(m.output, (source) => "toolCallId" in source && source.toolCallId.split("|", 1)[0] === m.call_id);
     } else if (m.role === "user" && (m.type === void 0 || m.type === "message")) {
       const content = key2 === "contents" ? m.parts : m.content;
       match(content, (source) => "callbackId" in source);
-      if (!Array.isArray(content)) continue;
+      if (key2 === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {
         if (!isRecord(part)) continue;
         if (key2 === "messages" && part.type === "tool_result" && !part.is_error) {
