@@ -14,6 +14,7 @@ import { getCurrentSystemPrompt, type SystemMessage } from "@earendil-works/pi-a
 import { Box, CombinedAutocompleteProvider, CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { CustomMessageComponent, initTheme, keyHint, keyText, SessionManager, Theme, ToolExecutionComponent, type EntryRenderer, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import larvaExtension, { formatSubagentMessage } from "../../src/pi-extension.ts";
+import { fixture as providerFixture } from "../e2e/fixture.ts";
 import { LarvaError } from "../../src/core/errors.ts";
 import { isRecord } from "../../src/core/predicates.ts";
 import { SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
@@ -1414,6 +1415,121 @@ test("provider fence requires a coherent transcript projection and never rewrite
     await f.emit("session_shutdown", { reason: "quit" });
   }
 });
+
+test("Pi credits only source-correlated provider conversation slots", { timeout: 25_000 }, () => providerFixture(async f => {
+  // Real children and native tool output; vary only the parent provider's serialization.
+  await f.config({ default_persona: "parent" });
+  const host = tuiHost(f.cwd);
+  host.setIdle(false);
+  const env = { HOME: dirname(f.home), PI_CODING_AGENT_DIR: dirname(f.modelCatalog), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1",
+    LARVA_PI_CLI_SCRIPT: await realpath(join(root, "node_modules", ".bin", "pi")) };
+  const restore = isolateLarvaHome(f.home);
+  const previous = Object.keys(env).map(name => [name, process.env[name]] as const);
+  Object.assign(process.env, env);
+  const wait = "larva_subagent_wait", result = "larva-subagent-result";
+  const execute = (name: string, id: string, input: object) => host.tools.get(name).execute(id, input, undefined, undefined, host.ctx);
+  const total = () => runtimeQuery(host.pi).subagents.inFlightTotal;
+  const append = (entry: object) => {
+    const id = `entry-${host.entries.length}`;
+    host.entries.push({ ...entry, id });
+    return id;
+  };
+  const consume = async (message: object, payload: object) => {
+    await host.emit("context_with_system", { messages: [message] });
+    await host.emit("before_provider_request", { payload });
+    assert.equal(host.aborts(), 0);
+    const messageEntryId = append({ type: "message", message: { role: "assistant", stopReason: "stop" } });
+    await host.emit("turn_end", { type: "turn_end", outcome: "completed", messageEntryId, toolResults: [], entries: [] });
+    const draft = await host.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] });
+    assert.equal(total(), 1, "preview never retires a result");
+    if (!draft) await host.emit("agent_settled", { aborted: false });
+    return draft;
+  };
+  const text = (text: string) => ({ type: "text", text });
+  const user = (...content: object[]) => ({ role: "user", content });
+  const google = (name: string, output: string, id?: string) => ({ functionResponse: { name, id, response: { output } } });
+  const decoys = (format: string, body: string, id: string, waiting: boolean) => {
+    if (format === "input") return { input: [{ type: "function_call_output", call_id: "other", output: body },
+      { role: "assistant", content: [{ type: "output_text", text: body }] }] };
+    if (format === "parts") return { contents: [{ role: "user", parts: [google("other", body), google(wait, body, "other")] },
+      { role: "model", parts: [{ text: body }] }] };
+    if (format === "blocks") return { messages: [], input: [user(text(body)), { type: "function_call_output", call_id: id, output: body }] };
+    return {
+      metadata: { content: body }, prediction: { type: "content", content: body }, headers: { text: body },
+      messages: [...["system", "assistant", "developer"].map(role => ({ role, content: body })),
+        { role: "tool", tool_call_id: "other", content: body }, { role: "tool", name: "other", tool_call_id: id, content: body },
+        { role: "tool", tool_call_id: id, toolCallId: "other", content: body },
+        { role: "toolResult", toolName: "other", toolCallId: id, content: [text(body)] },
+        { role: "custom", customType: result, details: { callback_id: "other" }, content: body },
+        { role: "custom", customType: "other", details: { callback_id: id }, content: body },
+        user({ type: "tool_result", tool_use_id: "other", content: [text(body)] }, { toolResult: { toolUseId: "other", content: [{ text: body }] } }),
+        user(text(waiting ? body : `${body} changed`))],
+    };
+  };
+  try {
+    const { default: extension } = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href);
+    extension(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    for (const format of ["chat", "mistral", "responses", "anthropic", "bedrock", "google", "native",
+        "user", "blocks", "input", "parts", "custom"]) {
+      const task = `Test delivery in ${format}`;
+      const { details } = await execute("larva_subagent", format, { persona_id: "worker", task });
+      assert.equal(details.status, "accepted", JSON.stringify(details));
+      const toolCallId = format === "responses" ? "call|fc_item" : `wait-${format}`;
+      append({ type: "message", message: { role: "assistant", stopReason: "toolUse" } });
+      const ready = Promise.withResolvers<void>();
+      const onState = (state: LarvaRuntimeStateV1) => {
+        if (state.subagents.pendingResultCallbacks === 1) ready.resolve();
+      };
+      host.events.on(changed, onState);
+      const pending = execute(wait, toolCallId, { task_ids: [details.task_id], timeout_ms: 5000 });
+      (await f.provider(0, task)).reply(`Output for ${format}`);
+      const { content, isError } = await pending;
+      const body = content[0].text;
+      assert.equal(JSON.parse(body).runs[0].result_text, `Output for ${format}`);
+      const message = { role: "toolResult", toolName: wait, toolCallId, isError, content };
+      append({ type: "message", message });
+      await ready.promise;
+      host.events.off(changed, onState);
+      const waits: Record<string, object> = {
+        chat: { messages: [{ role: "tool", tool_call_id: toolCallId, content: body }] },
+        mistral: { messages: [{ role: "tool", toolCallId, name: wait, content }] },
+        responses: { input: [{ type: "function_call_output", call_id: "call", output: body }] },
+        anthropic: { messages: [user({ type: "tool_result", tool_use_id: toolCallId, content })] },
+        bedrock: { messages: [user({ toolResult: { toolUseId: toolCallId, content: [{ text: body }] } })] },
+        google: { contents: [{ role: "user", parts: [google(wait, body)] }] },
+        native: { messages: [message] },
+      };
+      if (waits[format]) {
+        assert.equal(await consume(message, waits[format]), undefined, format);
+      } else {
+        const draft = await consume(message, decoys(format, body, toolCallId, true));
+        assert.ok(isRecord(draft) && Array.isArray(draft.entries) && draft.entries.length === 1);
+        const [row] = draft.entries;
+        assert.equal(row.details.callback_id, details.run_epoch);
+        append(row);
+        const callback = { ...row, role: "custom" };
+        assert.equal(await consume(callback, decoys(format, row.content, details.run_epoch, false)), undefined);
+        assert.equal(total(), 1, "non-user copies cannot discharge a callback");
+        const callbacks: Record<string, object> = {
+          user: { messages: [{ role: "user", content: row.content }] },
+          blocks: { messages: [user(text(row.content))] },
+          input: { input: [user({ type: "input_text", text: row.content })] },
+          parts: { contents: [{ role: "user", parts: [{ text: row.content }] }] },
+          custom: { messages: [callback] },
+        };
+        assert.equal(await consume(callback, callbacks[format]), undefined, format);
+      }
+      assert.equal(total(), 0, format);
+    }
+  } finally {
+    try { await host.emit("session_shutdown", { reason: "quit" }); }
+    finally {
+      for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      restore();
+    }
+  }
+}, { modelsOnly: true }));
 
 test("structured prompt projection preserves native section replay and a single trailing persona", async t => {
   const { home, workspace } = await fixture(t);

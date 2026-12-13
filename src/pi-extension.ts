@@ -158,8 +158,9 @@ function wakeSubagentTurn(pi: ExtensionAPI) {
     { triggerTurn: true });
 }
 
-// Retain only correlated bodies until turn_end, then only entry IDs until
-// agent_settled. No request history or second callback queue survives a run.
+// A provider may render a callback as plain user text, but a wait must
+// remain a tool result. Keep the branch identity through both projections.
+type ProjectedBody = { entryId: string; text: string } & ({ toolCallId: string } | { callbackId: string });
 function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext) {
   const waits = new Map<string, string>(), results = new Map<string, string>();
   for (const message of messages) {
@@ -171,33 +172,85 @@ function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: Exte
       waits.set(message.toolCallId, message.content[0].text);
     }
   }
-  const sources = new Map<string, string>();
+  const sources: ProjectedBody[] = [];
   if (!waits.size && !results.size) return sources;
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details)
         && typeof entry.details.callback_id === "string" && typeof entry.content === "string"
-        && results.get(entry.details.callback_id) === entry.content) sources.set(entry.id, entry.content);
+        && results.get(entry.details.callback_id) === entry.content) {
+      sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
+    }
     if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "larva_subagent_wait") continue;
     const { content, toolCallId } = entry.message;
-    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) sources.set(entry.id, content[0].text);
+    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) {
+      sources.push({ entryId: entry.id, toolCallId, text: content[0].text });
+    }
   }
   return sources;
 }
 
-// Later context_with_system handlers can return a different array. Corroborate
-// whole text fields at the public payload boundary, not substring previews.
-function requestBodies(payload: unknown, projected: Map<string, string>) {
-  const missing = new Set(projected.values());
-  function visit(value: unknown) {
-    if (!missing.size) return;
-    if (Array.isArray(value)) value.forEach(visit);
-    else if (isRecord(value)) for (const [key, field] of Object.entries(value)) {
-      if (typeof field === "string" && (key === "content" || key === "text" || key === "output")) missing.delete(field);
-      else if (typeof field === "object") visit(field);
+// Inspect only conversation slots at our public request hook. An exact copy
+// in metadata, predicted output or another tool's result is not a receipt.
+function requestBodies(payload: unknown, projected: ProjectedBody[]) {
+  const matched = new Set<string>();
+  if (!projected.length || !isRecord(payload)) return matched;
+  // Each serializer has one conversation container. Do not let a second,
+  // unrelated array corroborate an otherwise missing source.
+  const containers = ["messages", "input", "contents"].flatMap(key => {
+    const messages = payload[key];
+    return Array.isArray(messages) ? [{ key, messages }] : [];
+  });
+  if (containers.length !== 1) return matched;
+  const [{ key, messages }] = containers;
+  const byText = Map.groupBy(projected, source => source.text);
+  function match(content: unknown, accepts: (source: ProjectedBody) => boolean) {
+    const text = (value: unknown) => {
+      if (typeof value !== "string") return;
+      for (const source of byText.get(value) ?? []) if (accepts(source)) matched.add(source.entryId);
+    };
+    if (!Array.isArray(content)) return text(content);
+    for (const part of content) {
+      if (!isRecord(part) || "toolResult" in part || "functionResponse" in part) continue;
+      if (part.type === undefined || part.type === "text" || part.type === "input_text") text(part.text);
     }
   }
-  visit(payload);
-  for (const [id, body] of projected) if (missing.has(body)) projected.delete(id);
+  const wait = (id: unknown) => (source: ProjectedBody) => "toolCallId" in source && source.toolCallId === id;
+  const waitName = "larva_subagent_wait";
+  for (const m of messages) {
+    if (!isRecord(m)) continue;
+    if (m.role === "custom" && m.customType === "larva-subagent-result" && isRecord(m.details)) {
+      const id = m.details.callback_id;
+      match(m.content, source => "callbackId" in source && source.callbackId === id);
+    } else if (key === "messages" && m.role === "tool" && (m.name === undefined || m.name === waitName)) {
+      // Mistral exposes camelCase before converting to the Chat wire spelling.
+      if (m.toolCallId === undefined || m.tool_call_id === undefined || m.toolCallId === m.tool_call_id) {
+        match(m.content, wait(m.tool_call_id ?? m.toolCallId));
+      }
+    } else if (key === "messages" && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
+      match(m.content, wait(m.toolCallId));
+    } else if (key === "input" && m.type === "function_call_output" && m.role === undefined) {
+      // Pi's Responses toolCallId is call_id|item_id; output carries only call_id.
+      match(m.output, source => "toolCallId" in source && source.toolCallId.split("|", 1)[0] === m.call_id);
+    } else if (m.role === "user" && (m.type === undefined || m.type === "message")) {
+      const content = key === "contents" ? m.parts : m.content;
+      match(content, source => "callbackId" in source);
+      if (!Array.isArray(content)) continue;
+      for (const part of content) {
+        if (!isRecord(part)) continue;
+        if (key === "messages" && part.type === "tool_result" && !part.is_error) {
+          match(part.content, wait(part.tool_use_id));
+        } else if (key === "messages" && isRecord(part.toolResult) && part.toolResult.status !== "error") {
+          match(part.toolResult.content, wait(part.toolResult.toolUseId));
+        } else if (key === "contents" && isRecord(part.functionResponse)) {
+          const { name, id, response } = part.functionResponse;
+          // Gemini omits IDs on some models; the name and exact body remain.
+          if (name === waitName && isRecord(response)) match(response.output,
+            source => "toolCallId" in source && (id === undefined || source.toolCallId === id));
+        }
+      }
+    }
+  }
+  return matched;
 }
 
 function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean, isCurrent: () => boolean) {
@@ -258,8 +311,8 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
   }
   return {
     branch, flush, projection,
-    complete(assistant: string, bodies: Map<string, string>) {
-      for (const id of bodies.keys()) if (!receipts.has(id)) receipts.set(id, assistant);
+    complete(assistant: string, entries: Set<string>) {
+      for (const id of entries) if (!receipts.has(id)) receipts.set(id, assistant);
     },
     steer(message: ActionableCallback): void | "deferred" {
       const draft = () => ({ ...message, content: formatSubagentMessage(message), display: true });
@@ -309,7 +362,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   let dispose: (() => void) | undefined;
   let selectingRoute = false;
   let uncertainModelEntry: string | undefined;
-  let projection: { managed: string; tools: Set<string>; bodies: Map<string, string> } | undefined;
+  let projection: { managed: string; tools: Set<string>; bodies: ProjectedBody[]; requested?: Set<string> } | undefined;
   const lastModelEntry = (ctx: ExtensionContext) => ctx.sessionManager.getBranch().findLast(entry => entry.type === "model_change");
   const reconcileRecordedModel = async (state: NonNullable<typeof live>, ctx: ExtensionContext) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -776,7 +829,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const allowed = allowedTools(state, rules);
       if (state === live && prior === projection && !state.session.routeUncertain &&
           prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every(name => allowed.has(name))) {
-        requestBodies(payload, prior.bodies);
+        prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
     } catch { /* Unverified authority must not reach the provider. */ }
@@ -797,8 +850,9 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const state = live;
     if (!state) return;
     if (projection) {
-      if (event.outcome === "completed") state.callbacks.complete(event.messageEntryId, projection.bodies);
-      projection.bodies.clear();
+      if (event.outcome === "completed" && projection.requested) state.callbacks.complete(event.messageEntryId, projection.requested);
+      projection.bodies = [];
+      projection.requested = undefined;
     }
     state.session.endContinuationTurn();
     // Native tools can change launch authority before Pi prepares the next request.
@@ -836,7 +890,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
           state.supervisor.settleCallbacks(abnormal ? "abnormal" : "normal");
           if (abnormal && !child) state.supervisor.flushCallbacks();
         } finally {
-          projection?.bodies.clear();
+          if (projection) { projection.bodies = []; projection.requested = undefined; }
           state.callbacks.projection.receipts.clear();
         }
       }

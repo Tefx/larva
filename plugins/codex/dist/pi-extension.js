@@ -15557,28 +15557,77 @@ function projectedBodies(messages, ctx) {
       waits.set(message2.toolCallId, message2.content[0].text);
     }
   }
-  const sources = /* @__PURE__ */ new Map();
+  const sources = [];
   if (!waits.size && !results.size) return sources;
   for (const entry of ctx.sessionManager.getBranch()) {
-    if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && typeof entry.content === "string" && results.get(entry.details.callback_id) === entry.content) sources.set(entry.id, entry.content);
+    if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && typeof entry.content === "string" && results.get(entry.details.callback_id) === entry.content) {
+      sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
+    }
     if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "larva_subagent_wait") continue;
     const { content, toolCallId } = entry.message;
-    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) sources.set(entry.id, content[0].text);
+    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) {
+      sources.push({ entryId: entry.id, toolCallId, text: content[0].text });
+    }
   }
   return sources;
 }
 function requestBodies(payload, projected) {
-  const missing = new Set(projected.values());
-  function visit2(value) {
-    if (!missing.size) return;
-    if (Array.isArray(value)) value.forEach(visit2);
-    else if (isRecord(value)) for (const [key2, field2] of Object.entries(value)) {
-      if (typeof field2 === "string" && (key2 === "content" || key2 === "text" || key2 === "output")) missing.delete(field2);
-      else if (typeof field2 === "object") visit2(field2);
+  const matched = /* @__PURE__ */ new Set();
+  if (!projected.length || !isRecord(payload)) return matched;
+  const containers = ["messages", "input", "contents"].flatMap((key3) => {
+    const messages2 = payload[key3];
+    return Array.isArray(messages2) ? [{ key: key3, messages: messages2 }] : [];
+  });
+  if (containers.length !== 1) return matched;
+  const [{ key: key2, messages }] = containers;
+  const byText = Map.groupBy(projected, (source) => source.text);
+  function match(content, accepts) {
+    const text2 = (value) => {
+      if (typeof value !== "string") return;
+      for (const source of byText.get(value) ?? []) if (accepts(source)) matched.add(source.entryId);
+    };
+    if (!Array.isArray(content)) return text2(content);
+    for (const part of content) {
+      if (!isRecord(part) || "toolResult" in part || "functionResponse" in part) continue;
+      if (part.type === void 0 || part.type === "text" || part.type === "input_text") text2(part.text);
     }
   }
-  visit2(payload);
-  for (const [id, body] of projected) if (missing.has(body)) projected.delete(id);
+  const wait = (id) => (source) => "toolCallId" in source && source.toolCallId === id;
+  const waitName = "larva_subagent_wait";
+  for (const m of messages) {
+    if (!isRecord(m)) continue;
+    if (m.role === "custom" && m.customType === "larva-subagent-result" && isRecord(m.details)) {
+      const id = m.details.callback_id;
+      match(m.content, (source) => "callbackId" in source && source.callbackId === id);
+    } else if (key2 === "messages" && m.role === "tool" && (m.name === void 0 || m.name === waitName)) {
+      if (m.toolCallId === void 0 || m.tool_call_id === void 0 || m.toolCallId === m.tool_call_id) {
+        match(m.content, wait(m.tool_call_id ?? m.toolCallId));
+      }
+    } else if (key2 === "messages" && m.role === "toolResult" && m.toolName === waitName && !m.isError) {
+      match(m.content, wait(m.toolCallId));
+    } else if (key2 === "input" && m.type === "function_call_output" && m.role === void 0) {
+      match(m.output, (source) => "toolCallId" in source && source.toolCallId.split("|", 1)[0] === m.call_id);
+    } else if (m.role === "user" && (m.type === void 0 || m.type === "message")) {
+      const content = key2 === "contents" ? m.parts : m.content;
+      match(content, (source) => "callbackId" in source);
+      if (!Array.isArray(content)) continue;
+      for (const part of content) {
+        if (!isRecord(part)) continue;
+        if (key2 === "messages" && part.type === "tool_result" && !part.is_error) {
+          match(part.content, wait(part.tool_use_id));
+        } else if (key2 === "messages" && isRecord(part.toolResult) && part.toolResult.status !== "error") {
+          match(part.toolResult.content, wait(part.toolResult.toolUseId));
+        } else if (key2 === "contents" && isRecord(part.functionResponse)) {
+          const { name, id, response } = part.functionResponse;
+          if (name === waitName && isRecord(response)) match(
+            response.output,
+            (source) => "toolCallId" in source && (id === void 0 || source.toolCallId === id)
+          );
+        }
+      }
+    }
+  }
+  return matched;
 }
 function nativeCallbacks(pi, ctx, child, isCurrent) {
   let stage;
@@ -15633,8 +15682,8 @@ function nativeCallbacks(pi, ctx, child, isCurrent) {
     branch,
     flush,
     projection,
-    complete(assistant, bodies) {
-      for (const id of bodies.keys()) if (!receipts.has(id)) receipts.set(id, assistant);
+    complete(assistant, entries) {
+      for (const id of entries) if (!receipts.has(id)) receipts.set(id, assistant);
     },
     steer(message2) {
       const draft = () => ({ ...message2, content: formatSubagentMessage(message2), display: true });
@@ -16244,7 +16293,7 @@ function larvaExtension(pi) {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
       if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every((name) => allowed.has(name))) {
-        requestBodies(payload, prior.bodies);
+        prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
     } catch {
@@ -16267,8 +16316,9 @@ function larvaExtension(pi) {
     const state = live;
     if (!state) return;
     if (projection) {
-      if (event.outcome === "completed") state.callbacks.complete(event.messageEntryId, projection.bodies);
-      projection.bodies.clear();
+      if (event.outcome === "completed" && projection.requested) state.callbacks.complete(event.messageEntryId, projection.requested);
+      projection.bodies = [];
+      projection.requested = void 0;
     }
     state.session.endContinuationTurn();
     await refreshTools(state);
@@ -16301,7 +16351,10 @@ function larvaExtension(pi) {
           state.supervisor.settleCallbacks(abnormal ? "abnormal" : "normal");
           if (abnormal && !child) state.supervisor.flushCallbacks();
         } finally {
-          projection?.bodies.clear();
+          if (projection) {
+            projection.bodies = [];
+            projection.requested = void 0;
+          }
           state.callbacks.projection.receipts.clear();
         }
       }

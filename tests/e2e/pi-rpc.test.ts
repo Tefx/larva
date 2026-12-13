@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, appendFile, readFile, unlink, writeFile } from "node:fs/promises";
+import { access, appendFile, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -175,7 +175,21 @@ test("Pi RPC preserves a positive wait callback when the consuming assistant tur
     || entry.message.stopReason === "aborted"));
 }));
 
+const observeFleet = `
+  let ui;
+  const report = state => ui?.setStatus('fixture-fleet', JSON.stringify(state.subagents));
+  pi.on('session_start', (_, ctx) => { ui = ctx.ui; });
+  pi.events.on('larva:runtime-state-changed:v1', report);
+  pi.on('agent_before_settle', () => pi.events.emit('larva:get-runtime-state:v1', {
+    reply: state => ui.setStatus('fixture-preview', String(state.subagents.inFlightTotal)),
+  }));
+  pi.on('agent_settled', () => pi.events.emit('larva:get-runtime-state:v1', { reply: report }));`;
+
+const userTexts = (messages: { role: string; content: unknown }[]) => messages.filter(m => m.role === "user")
+  .flatMap(m => Array.isArray(m.content) ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : [m.content]);
+
 for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edited-callback", "hook-omitted-callback",
+    "metadata-wait", "prediction-wait", "metadata-callback", "prediction-callback",
     "persisted-callback", "before-settle-abort", "callback-abort", "normal"] as const) {
   test(`Pi RPC verifies exact consumption at final settlement: ${variant}`, { timeout: 20_000 }, () => fixture(async f => {
     const driver = join(f.cwd, "delivery.mjs");
@@ -183,12 +197,33 @@ for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edite
     const output = `Exact dependency output for ${variant}`;
     const replacement = "Provider received a replacement";
     const wait = "larva_subagent_wait", result = "larva-subagent-result";
+    const field = variant.startsWith("metadata-") ? "metadata" : variant.startsWith("prediction-") ? "prediction" : undefined;
+    if (field) {
+      // The fixture loads its provider before Larva. Keep child registration
+      // unchanged and install the request transform only in the parent.
+      const provider = join(dirname(f.modelCatalog), "provider.mjs");
+      const original = join(dirname(f.modelCatalog), "original.mjs");
+      await rename(provider, original);
+      await f.config({ subagent: { extension_sources: [original] } });
+      await writeFile(provider, `import register from './original.mjs';
+        export default pi => {
+          register(pi);
+          let masked = false;
+          pi.on('before_provider_request', ({ payload }) => {
+            if (masked) return;
+            const bodyOf = m => typeof m.content === 'string' ? m.content : m.content?.find(p => p.type === 'text')?.text;
+            const target = payload.messages.find(m => m.role === '${callback ? "user" : "tool"}' && bodyOf(m)?.includes(${JSON.stringify(output)}));
+            if (!target) return;
+            // Leave the wait masked even on recovery: only the fallback callback can qualify.
+            masked = ${callback};
+            return { ...payload, ${field}: { ${field === "prediction" ? "type: 'content'," : ""} content: bodyOf(target) },
+              messages: payload.messages.map(m => m === target ? { ...m, content: '${replacement}' } : m) };
+          });
+        };`);
+    }
     await writeFile(driver, `export default pi => {
-      let edited = false, ui;
-      const report = state => ui?.setStatus('fixture-fleet', JSON.stringify(state.subagents));
-      pi.on('session_start', (_, ctx) => { ui = ctx.ui; });
-      pi.events.on('larva:runtime-state-changed:v1', report);
-      pi.on('agent_settled', () => pi.events.emit('larva:get-runtime-state:v1', { reply: report }));
+      ${observeFleet}
+      let edited = false;
       const variant = ${JSON.stringify(variant)};
       if (variant === 'context-edited-wait') pi.on('turn_end', event => {
         const index = event.toolResults.findIndex(m => m.toolName === '${wait}');
@@ -239,6 +274,12 @@ for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edite
     assert.equal(hasOutput(first), abort || variant === "normal");
     if (!abort && variant !== "normal" && variant !== "hook-omitted-callback") assert.ok(first.last.includes(replacement));
     assert.equal(counts().inFlightTotal, 1);
+    const payload: Record<string, unknown> = first.payload;
+    const relocated = field && payload[field];
+    if (field) {
+      assert.ok(isRecord(relocated) && typeof relocated.content === "string" && relocated.content.includes(output));
+      assert.equal(first.payload.messages.at(-1)?.role, callback ? "user" : "tool");
+    }
     first.reply("Finish first consuming turn");
     if ((callback && !persisted) || abort || variant === "normal") {
       assert.equal((await pi.frame(from, "agent_settled")).aborted, abort);
@@ -268,16 +309,67 @@ for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edite
       assert.ok(row.type === "custom_message" && isRecord(row.details));
       assert.deepEqual([row.details.task_id, row.details.run_epoch, row.details.callback_id, row.details.result_text], [task_id, run_epoch, run_epoch, output]);
       assert.ok(f.requests[4].payload.messages.some(m => JSON.stringify(m.content).includes(`\\n${output}\\n`)));
+      if (field) {
+        if (callback) assert.ok(isRecord(relocated) && relocated.content === row.content);
+        assert.equal(userTexts(f.requests[4].payload.messages).filter(text => text === row.content).length, 1);
+        assert.equal(pi.frames.findLast(e => e.statusKey === "fixture-preview").statusText, "1");
+        assert.deepEqual(pi.frames.slice(from).filter(e => e.type === "agent_settled").map(e => e.aborted), callback ? [false, false] : [false]);
+      }
     }
     if (!callback) {
       const row = branch.find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === wait);
       assert.ok(row?.type === "message" && row.message.role === "toolResult" && JSON.stringify(row.message.content).includes(output));
       assert.equal(branch.some(e => e.type === "context_edit" && e.targetId === row.id), variant === "context-edited-wait");
+      if (field) {
+        assert.ok(isRecord(relocated));
+        assert.deepEqual(row.message.content, [{ type: "text", text: relocated.content }]);
+        assert.ok(f.requests[4].payload.messages.some(m => m.role === "tool" && m.content === replacement));
+      }
     }
     assert.equal(f.requests.length, variant === "normal" ? 4 : 5);
     assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
   }));
 }
+
+test("Pi RPC batches two independent callbacks on the natural wait continuation", { timeout: 20_000 }, () => fixture(async f => {
+  const driver = join(f.cwd, "batch.mjs");
+  await writeFile(driver, `export default pi => { ${observeFleet} };`);
+  const pi = f.pi(["-e", driver, "--larva-persona", "parent"]);
+  const from = await pi.prompt("Batch on the wait continuation");
+  const tasks = ["Wait target", "Independent A", "Independent B"];
+  (await f.provider(0, "Batch on the wait continuation")).reply(tasks.map(task => tool("larva_subagent", { persona_id: "worker", task })));
+  const parent = await f.provider(1, '"status":"accepted"');
+  const receipts = parent.payload.messages.filter(m => m.role === "tool").map(m => JSON.parse(String(m.content)));
+  assert.equal(receipts.length, 3);
+  const wait = "larva_subagent_wait";
+  parent.reply([tool(wait, { task_ids: [receipts[0].task_id], timeout_ms: 5000 })]);
+  await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
+  for (const task of tasks.slice(1)) (await f.provider(1, task)).reply(`Result for ${task}`);
+  await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 2);
+  (await f.provider(1, tasks[0])).reply(`Result for ${tasks[0]}`);
+  const next = await f.provider(5, "");
+  await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 3);
+  const count = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText).inFlightTotal;
+  assert.equal(count(), 3);
+  next.reply("Consume all three results");
+  await pi.settled(from);
+  assert.equal(pi.frames.findLast(e => e.statusKey === "fixture-preview").statusText, "3");
+  assert.equal(count(), 0);
+  assert.equal(f.requests.length, 6);
+  const { sessionFile } = await pi.rpc("get_state");
+  const branch = SessionManager.open(sessionFile).getBranch();
+  const rows = branch.flatMap(e => {
+    if (e.type !== "custom_message" || e.customType !== "larva-subagent-result") return [];
+    assert.ok(isRecord(e.details));
+    assert.equal(userTexts(next.payload.messages).filter(body => body === e.content).length, 1);
+    return [[e.details.run_epoch, e.details.result_text]];
+  });
+  assert.deepEqual(rows.sort(), receipts.slice(1).map((r, i) => [r.run_epoch, `Result for ${tasks[i + 1]}`]).sort());
+  const { result } = await pi.frame(from, "tool_execution_end", e => e.toolName === wait);
+  assert.ok(next.payload.messages.some(m => m.role === "tool" && m.content === result.content[0].text));
+  assert.equal(JSON.parse(result.content[0].text).runs[0].run_epoch, receipts[0].run_epoch);
+  assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+}));
 
 test("Pi RPC startup: explicit flags, restored branch, config, and fail-closed identity", { timeout: 30_000 }, () => fixture(async f => {
   await f.config({ default_persona: "parent", switch_mode: "manual" });
