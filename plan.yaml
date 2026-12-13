@@ -167096,7 +167096,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
     name: 'Repair F1: Delivered-Context Settlement Evidence, Final agent_settled Discharge
       & Exact inFlightTotal ([R2], [P1])'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking FULL gate finding `F1` (`R2`,\
       \ `P1`: `DISPROVEN` in `/tmp/larva-review/gate.report.json`, bound to `git:f85d21b870220898dcc571b8ddef75f5d662078d`)\
@@ -167183,3 +167183,36 @@ phases:
     agent: senior-engineer
     claimed_by: senior-engineer
     claimed_at: '2026-12-13T19:11:59.953820Z'
+    done_at: '2026-12-13T19:30:46.771199+00:00'
+    evidence: 'Committed on main at a64caa2ea31c7eddc0283db1a6bf81d6476abfb4 (0-byte
+      diff vs worktree commit; plugins/codex/dist/ regenerated under physical checkout-local
+      node_modules/ with zero ../../../node_modules/yaml/ labels).
+
+      Implemented F1 closure across src/runtime/settlement-barrier.ts, src/runtime/supervisor.ts,
+      and src/pi-extension.ts:
+
+      - branchCallbackEvidence applies persisted context_edit entries (targetId, replacement)
+      and correlates consuming assistant entry IDs with actual projected + before_provider_request
+      bodies (catching context / context_with_system mutations while preserving offline
+      branch test compatibility).
+
+      - agent_before_settle runs settleCallbacks("preview") (releasing only failed
+      waits without retiring/substituting obligations); final normal agent_settled
+      retires obligations; abnormal agent_settled preserves obligations; runtimeSubagents
+      counts committed/redriven terminal result callbacks in settling/inFlightTotal;
+      childSettlementBarrier skips raw-history double reconciliation when bound.projection
+      is active.
+
+      Verified in isolated worktree after commit:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build && git diff --exit-code plugins/codex/ -> exit 0 (physical checkout-local
+      node_modules/)
+
+      - Full suite -> 388 passed, 0 failed, 3 skipped (optional Chromium tests)
+
+      - Real Pi 1.8.0 RPC regressions (context-edited-wait, hook-edited-wait, context-edited-callback,
+      hook-omitted-callback, before-settle-abort, callback-abort, normal settlement
+      & recovery), bundled middle-hop recovery, and tagged v0.9.0 predecessor reload
+      all passed.'
