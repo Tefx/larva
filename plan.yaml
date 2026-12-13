@@ -167260,7 +167260,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_f1_observation_point
     name: 'Repair F1-OBSERVATION-POINT: Correlate requestBodies Strictly Against Model-Facing
       Conversation Slots ([R2], [P1])'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking DELTA gate finding `F1-OBSERVATION-POINT`\
       \ (`R2`, `P1`: `DISPROVEN` in `/tmp/larva-review/gate.report.json`, bound to\
@@ -167337,3 +167337,33 @@ phases:
     agent: senior-engineer
     claimed_by: senior-engineer
     claimed_at: '2026-12-13T20:01:05.819750Z'
+    done_at: '2026-12-13T20:13:59.982044+00:00'
+    evidence: 'Committed on main at c00ff3dd178af0308a2ee8d8032c49001dbd8951 (0-byte
+      diff vs worktree commit; plugins/codex/dist/pi-extension.js regenerated under
+      physical checkout-local node_modules/ with zero ../../../node_modules/yaml/
+      labels).
+
+      Implemented F1-OBSERVATION-POINT closure in src/pi-extension.ts:163-254:
+
+      - projectedBodies / requestBodies now retain source kind and correlation identity
+      (toolCallId vs callbackId) and inspect strictly the single top-level conversation
+      container (messages, input, or contents) matching wait entries by toolCallId
+      across Chat/Responses/Anthropic/Bedrock/Google/Pi-native slots and result callbacks
+      by user/custom conversation slots—rejecting metadata, prediction, system, assistant,
+      and mismatched tool slots.
+
+      Verified in isolated worktree after commit:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build && git diff --exit-code plugins/codex/ -> exit 0 (physical checkout-local
+      node_modules/)
+
+      - node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts
+      tests/unit/supervisor.test.ts tests/e2e/codex-mcp.test.ts -> 129 passed, 0 failed,
+      2 optional Chromium skips (covering multi-format slots, negative decoys, metadata.content
+      & prediction.content real-Pi 1.8.0 RPC regressions + recovery + zero-extra-turn
+      controls).
+
+      - Note: Pi''s pi-messages serializer uses nested payload.context.messages and
+      fails closed without unsupported delivery credit.'
