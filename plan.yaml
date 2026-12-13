@@ -166376,3 +166376,525 @@ phases:
       - npm registry readback (`npm view pi-larva@0.9.1 version`): `0.9.1`
 
       - Gaps: none'
+- id: larva_0_9_wait_callback_settlement
+  name: Larva 0.9 Wait/Callback Output Settlement, Proactive Wake & Pi Surface Simplification
+  status: pending
+  gate: 'All Tier 2 P0 binding requirements [R1]-[R3] and [P1]-[P3] verified on committed
+    HEAD: npm run typecheck, full node --test suite, npm run build, git diff --exit-code
+    plugins/codex/, clean-package smoke test, pure src/core/** and zero @earendil-works/pi-tui
+    in core/store/runtime/activity or .mjs bundles, real-Pi local controlled provider
+    replays across TUI/RPC/print(pi -p)/JSON + MCP parity asserting provider requests,
+    session branch JSONL records, and per-item output content with required metrics
+    and UNPROVEN token/cost honesty, zero prohibited mechanisms or out-of-scope mutations,
+    and peer terminal verification + independent FULL gate PASS.'
+  depends_on:
+  - larva_0_9_1_uplink_telemetry_and_watchdog
+  steps:
+  - id: larva_0_9_wait_callback_settlement.shared_mechanism
+    name: 'Wave 1: Shared Wait/Output Settlement, Callback Obligations & Cross-Target
+      Ask Mechanism ([R1]-[R3])'
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [R1] src/runtime/supervisor.ts (wait, lines 881-890, 951-984, 1046-1094) &
+      src/runtime/outbox.ts (lines 20-88): Positive-budget Pi `wait` shares MCP''s
+      exact output-settlement criterion (`all`/`any`/`first_error`; triggers on `failed`/`cancelled`;
+      if all bound runs succeed and all outputs settle, immediately returns `ready:
+      false, timed_out: false`), exact ingress `run_epoch` binding, and single overall
+      call `deadline`. Return truthful partial progress on timeout or `ask` unblock;
+      distinguish execution `status`, `output_state`, evidence retrieval, and cleanup
+      (never treat `success` + `output_state: "pending"` as clean output receipt).
+      Keep `timeout_ms: 0` pure observation; aborting `wait` neither cancels children
+      nor resets watchdogs. Output settlement never blocks on `cleaned` (`cleanup_unconfirmed`),
+      while post-settlement callbacks still verify/reconcile cleanup and never equate
+      text retrieval with lease release. Preserve 36,000 Unicode code points threshold,
+      valid `""`, full `full_output_artifact`, truthful `delivery_failed` diagnostics;
+      `evicted` never swallows undeliverable/pending callbacks; decouple the 25-entry
+      terminal cache from pending callback delivery queues.
+
+      - [R2] src/runtime/supervisor.ts (Fleet/#deliver/#publish/rebind) & src/runtime/settlement-barrier.ts
+      (lines 27-165): Unify per-item callback delivery obligations bound to parent
+      session lifecycle, active selected branch, `task_id`/`run_epoch`, and `wait`
+      `toolCallId`. Only an actually model-visible equivalent terminal row from a
+      positive-budget successful `wait` (including already-delivered rows from partial-timeout
+      or `any` waits) may substitute for an uncommitted callback; otherwise preserve
+      the obligation until a subsequent normal assistant processing opportunity. Never
+      treat initiating `wait`, `status`, `0ms` wait, `activity`, `progress`, `details`,
+      truncated/preview-only output, off-branch entries, `error`/`abort`, or bare
+      `wake` as consumption. Artifacts require complete `full_output_artifact` references
+      without claiming the file was read. Overlapping `wait`s, `resume`, 26+ burst
+      completions, committed irreversibility, compaction, `/reload`, tree branch switches,
+      session replacement (`/new`/`/resume`/`/fork`), and reversed publish-vs-cleanup
+      order never cross-contaminate epochs or lose results; keep `Fleet.callbacks`
+      the single authoritative queue and `inFlightTotal` exact. Middle-hop `settlement-barrier.ts`
+      requires branch evidence -> subsequent assistant -> normal settlement for both
+      `wait` and per-item callbacks, never prematurely suppressing or permanently
+      parking obligations, and never hanging on abnormal exits.
+
+      - [R3] src/runtime/supervisor.ts (#uplink/wait) & src/runtime/settlement-barrier.ts:
+      Keep `ask` uplinks independent and immediate with full `pending_input`/uplink
+      identity; a newly emitted actionable `ask` from an unwaited child of the same
+      parent promptly unblocks a long Pi `wait` without expanding the `wait` target
+      set, impersonating a hit, repeatedly waking, or swallowing suspension via middle-hop
+      forced continuation. Keep `report` and `alert` strictly observational; never
+      preempt parent LLM mid-turn or normal tools.
+
+      - Seam Types src/core/types.ts: Export compiled shared types for Wave 2 consumers
+      (Pi `status` optional `detail?: "full"` input, slimmed Pi `wait`/`status` model-facing
+      row types, wait-observation/callback substitution metadata) while keeping `src/core/**`
+      pure and existing callers compiling cleanly.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep any new `SubagentSupervisor` / `NativeBinding` / `wait` parameters optional
+      or backward-compatible so `src/pi-extension.ts` and `src/surfaces/pi-tools.ts`
+      continue to pass `npm run typecheck` at Wave 1 exit without cross-wave edits.
+
+      - Include at least one minimal unstubbed `Consumer(Producer(x))` tracer test
+      in `tests/unit/supervisor.test.ts` proving positive-budget `wait` output settlement,
+      cross-target `ask` unblock, and unified callback obligation substitution across
+      the real `Fleet`/`RunOutbox`/`childSettlementBarrier` seam.
+
+
+      Boundary:
+
+      - Owner: software-engineer. Repo: /Users/tefx/Projects/larva only.
+
+      - scope.allowed_paths: ["src/runtime/supervisor.ts", "src/runtime/outbox.ts",
+      "src/runtime/settlement-barrier.ts", "src/core/types.ts", "src/child-rpc-preload.ts",
+      "tests/unit/supervisor.test.ts", "tests/unit/preload-and-pi-bin.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/**"]
+
+      - Constraints: Keep `src/core/**` pure (no side-effect I/O), zero runtime npm
+      deps, zero `@earendil-works/pi-tui` references in `src/{core,store,runtime,activity}/**`,
+      hermetic temporary `LARVA_HOME`/`PI_CODING_AGENT_DIR` fixtures only. No global
+      Pi edits, no publish/push.
+
+
+      Admit:
+
+      - `npm run typecheck`, `node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts`,
+      and `node scripts/build.mjs --check-only` pass with deterministic unit coverage
+      for [R1]-[R3] and counterexamples (26+ burst completions, reversed publish-vs-cleanup,
+      `cleanup_unconfirmed`, `first_error` all-settled non-match, cross-target `ask`,
+      3-hop barrier settlement & abnormal exit).
+
+
+      Recovery:
+
+      - Revert or fix within worktree before commit; escalate if a shared contract
+      contradicts `design/larva-0.9-architecture.md`.'
+    verification: npm run typecheck && node --test tests/unit/supervisor.test.ts tests/unit/preload-and-pi-bin.test.ts
+      && node scripts/build.mjs --check-only
+    evidence_template: Commands run (`npm run typecheck`, targeted `node --test`,
+      `node scripts/build.mjs --check-only`), pass/fail counts, key [R1]-[R3] & tracer
+      test receipts, and any open gaps.
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/runtime/supervisor.ts
+    - src/runtime/outbox.ts
+    - src/runtime/settlement-barrier.ts
+    - src/core/types.ts
+    - tests/unit/supervisor.test.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    agent: software-engineer
+  - id: larva_0_9_wait_callback_settlement.pi_wake_and_tools
+    name: 'Wave 2A: Pi Proactive Wake/Batch Flush, Slim Wait/Status Model Content
+      & Inspector Parity ([P1], [P2])'
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [P1] src/pi-extension.ts (lines 121-145, 469-495, 646-671): Wake proactively
+      without waiting for `idle`; when busy, flush independent `custom_message`s in
+      the same batch at native `turn_end` / `agent_before_settle` boundaries (preserving
+      per-epoch `callback_id`, explicit `run_epoch`, non-instruction fence, error
+      handling, and TUI cards); allow at most one necessary follow-up request when
+      batchable, and zero extra turns when a natural continuation turn is already
+      occurring. Handle final drain, idle/rebind, send failure/partial persistence;
+      treat draft state as non-proof of commit and prioritize guaranteed delivery
+      before deduplication. Preserve persona continuation and single-counted usage
+      attribution (`pi.appendUsage`). Strictly forbidden: modifying global steering,
+      synchronous spawn, ACK protocols, model read-caches, shadow messaging systems,
+      or private hooks.
+
+      - [P2] src/surfaces/pi-tools.ts (lines 21-48, 137-161), src/surfaces/tool-schemas.ts,
+      src/activity/inspector.ts: Simplify ONLY Pi''s full-lifecycle `wait` / `status`
+      model-facing `content`: omit `tool_snapshots` / `interactions` history arrays
+      by default without faking empty arrays (`[]`). Retain identity, timing, phase,
+      tool count plus locatable active tool ID, latest tool error and latest active
+      `report`, full pending `ask` question / error / cleanup state, and terminal
+      output text or full `full_output_artifact` reference. Preserve internal snapshots
+      and TUI `details`; allow exact Pi `status(task_id, detail="full")` to optionally
+      retain full snapshots without expanding `detail` to `scope` / `limit` / MCP
+      / `larva_subagent_panel`; ensure old vs. new epochs are never misidentified.
+      Ensure `larva_subagent_activity` inspects recorded transcript on demand while
+      preserving ambiguity, incomplete, unobserved, and segmented slice diagnostics.
+      Preserve authorization boundaries and MCP / Codex contracts.
+
+      - [P3 Tool Descriptions/Guidance] src/surfaces/pi-tools.ts & src/surfaces/tool-schemas.ts:
+      Clarify in Pi tool descriptions/guidance that no secondary callback is needed
+      for model-visible terminal rows returned by positive-budget `wait`, push-first
+      without busy-polling, and `pi -p` / JSON mode must obtain dependent results
+      before exit without promising post-exit delivery or unbounded blocking.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Bind Pi `larva_subagent_wait` `toolCallId` and actually emitted model-facing
+      terminal rows through the Wave 1 `SubagentSupervisor` / `NativeBinding` seam
+      so branch-visible substitution only discharges uncommitted callbacks when equivalent
+      terminal content reached the selected branch.
+
+      - Keep `src/surfaces/tool-schemas.ts` `commonToolSchemas.larva_subagent_status`
+      MCP-clean (expose `detail?: "full"` strictly on Pi''s `larva_subagent_status`
+      schema with mutual exclusion against `scope` and `limit`, never on MCP `larva_subagent_status`
+      or `larva_subagent_panel`).
+
+      - Leave `src/ui/pi-message-views.ts` and `docs/**` untouched in this step so
+      Wave 2B (`pi_ui_and_docs`) merges conflict-free; mark any UI-rendering assertion
+      updates in `tests/integration/pi-extension-surface.test.ts` that depend on Wave
+      2B with `[DEFER_TO_CONSOLIDATE]` if needed.
+
+
+      Boundary:
+
+      - Owner: software-engineer. Repo: /Users/tefx/Projects/larva only.
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "src/surfaces/pi-tools.ts", "src/surfaces/tool-schemas.ts",
+      "src/activity/inspector.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/integration/mcp-server-surface.test.ts", "tests/unit/activity-inspector.test.ts",
+      "tests/unit/core-routing-policy.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "tsconfig.json", "plugins/codex/**"]
+
+      - Constraints: Zero `@earendil-works/pi-tui` references in `src/activity/**`;
+      hermetic temp `LARVA_HOME` & `PI_CODING_AGENT_DIR` fixtures; no global Pi config
+      changes; no publish/push.
+
+
+      Admit:
+
+      - `npm run typecheck`, targeted `node --test` suites for Pi extension surface,
+      MCP server surface, activity inspector, and routing policy, plus `node scripts/build.mjs
+      --check-only` pass.
+
+
+      Recovery:
+
+      - Fix within worktree before commit; escalate if a Pi extension lifecycle hook
+      contract conflicts with the installed Pi runtime semantics.'
+    verification: npm run typecheck && node --test tests/unit/activity-inspector.test.ts
+      tests/unit/core-routing-policy.test.ts tests/integration/mcp-server-surface.test.ts
+      tests/integration/pi-extension-surface.test.ts && node scripts/build.mjs --check-only
+    evidence_template: Commands run (`npm run typecheck`, targeted `node --test`,
+      `node scripts/build.mjs --check-only`), pass/fail counts, [P1]-[P2] behavior
+      receipts, and any [DEFER_TO_CONSOLIDATE] notes.
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - src/surfaces/pi-tools.ts
+    - src/surfaces/tool-schemas.ts
+    - src/activity/inspector.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    - tests/unit/activity-inspector.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.shared_mechanism
+    agent: software-engineer
+  - id: larva_0_9_wait_callback_settlement.pi_ui_and_docs
+    name: 'Wave 2B: Pi Wait TUI Execution/Output Views & Architecture/Guide Documentation
+      ([P3])'
+    status: pending
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
+      Deliver:\n- [P3 UI] src/ui/pi-message-views.ts (lines 149-182, 286) & src/ui/pi-subagent-console-tui.ts\
+      \ (preserve workbench): Update Pi `wait` TUI rendering to explicitly distinguish\
+      \ execution `status` vs. `output_state` (`pending`/`inline`/`artifactized`/`delivery_failed`/`evicted`),\
+      \ support expandable terminal results (preserving L0/L1/L2 progressive disclosure,\
+      \ width-wrapping, host-keybinding expand notice, and zero full SGR resets `ESC\
+      \ [ 0 m` / `ESC [ m` inside Pi's default tool Box), surface explicit `full_output_artifact`\
+      \ entrypoint and diagnostics (`error`, `output_diagnostic`, `cleanup_unconfirmed`,\
+      \ `awaiting_input`), and preserve the 5-tab console workbench (`src/ui/pi-subagent-console-tui.ts`).\n\
+      - [P3 Docs & Spec] design/larva-0.9-architecture.md (lines 163-174, 208 and\
+      \ affected sections) & docs/ (`docs/reference/INTERFACES.md`, `docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md`,\
+      \ `docs/guides/USAGE.md`, `docs/guides/USER_GUIDE.md`, `README.md` if applicable):\n\
+      \  - Document unified positive-budget Pi/MCP `wait` output settlement, branch-visible\
+      \ wait-row substitution (clarifying no secondary callback is needed when `wait`\
+      \ already delivered the terminal row), push-first guidance without busy-polling,\
+      \ proactive non-idle batch flush at native `turn_end`/`agent_before_settle`,\
+      \ and cross-target `ask` unblock.\n  - Clarify that `pi -p` / JSON mode must\
+      \ obtain dependent results before exit without promising post-exit delivery\
+      \ or unbounded blocking.\n  - Document Pi's slimmed default `wait`/`status`\
+      \ model-facing `content` (omitting `tool_snapshots`/`interactions` without fake\
+      \ `[]`), preserved TUI `details`, Pi-only exact `status(task_id, detail=\"full\"\
+      )` exclusion from `scope`/MCP/`larva_subagent_panel`, and on-demand `larva_subagent_activity`\
+      \ diagnostics.\n  - Document RSI epoch-aware reconciliation across `wait` +\
+      \ callback batches (absence of an independent callback does not imply loss;\
+      \ usage is not double-counted).\n  - Keep all changes strictly within `/Users/tefx/Projects/larva`\
+      \ and conforming to `design/larva-0.9-architecture.md` and `contracts/persona_spec.schema.json`.\n\
+      \nImplementation Notes (Non-Binding):\n- Add focused unit rendering tests for\
+      \ `larva_subagent_wait` execution-vs-output state display, expandable result\
+      \ text, artifact entrypoint, and diagnostics in `tests/unit/codex-ui-and-plugin.test.ts`\
+      \ (avoid editing `tests/integration/pi-extension-surface.test.ts` here so Wave\
+      \ 2A and Wave 2B remain 100% file-disjoint; integration rendering assertions\
+      \ reconcile in Wave 3).\n\nBoundary:\n- Owner: frontend-engineer. Repo: /Users/tefx/Projects/larva\
+      \ only.\n- scope.allowed_paths: [\"src/ui/pi-message-views.ts\", \"src/ui/pi-subagent-console-tui.ts\"\
+      , \"design/larva-0.9-architecture.md\", \"docs/reference/INTERFACES.md\", \"\
+      docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md\", \"docs/guides/USAGE.md\",\
+      \ \"docs/guides/USER_GUIDE.md\", \"README.md\", \"tests/unit/codex-ui-and-plugin.test.ts\"\
+      ]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      , \"plugins/codex/**\"]\n- Constraints: Only Pi TUI/extension modules may reference\
+      \ `@earendil-works/pi-tui`; no `.mjs` bundle impact; English UI text and docs;\
+      \ generic examples only; no changes outside `/Users/tefx/Projects/larva`.\n\n\
+      Admit:\n- `npm run typecheck`, `node --test tests/unit/codex-ui-and-plugin.test.ts`,\
+      \ and `node scripts/build.mjs --check-only` pass.\n\nRecovery:\n- Fix within\
+      \ worktree before commit; escalate only if a spec requirement contradicts `design/larva-0.9-architecture.md`\
+      \ or `contracts/persona_spec.schema.json`."
+    verification: npm run typecheck && node --test tests/unit/codex-ui-and-plugin.test.ts
+      && node scripts/build.mjs --check-only
+    evidence_template: Commands run (`npm run typecheck`, `node --test tests/unit/codex-ui-and-plugin.test.ts`,
+      `node scripts/build.mjs --check-only`), UI rendering and doc parity summary,
+      and any gaps.
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/ui/pi-message-views.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - docs/guides/USAGE.md
+    - tests/unit/codex-ui-and-plugin.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.shared_mechanism
+    agent: frontend-engineer
+  - id: larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    name: 'Wave 3: Cross-Branch Consolidation, Real-Pi Replay E2E Suite & Build/Codex
+      Parity'
+    status: pending
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
+      Deliver:\n- Cross-Branch Seam Consolidation: Reconcile Wave 2A (`pi_wake_and_tools`)\
+      \ and Wave 2B (`pi_ui_and_docs`) across `waitWithProgress` details -> `pi-message-views.ts`\
+      \ rendering, tool descriptions <-> docs wording, and any `[DEFER_TO_CONSOLIDATE]`\
+      \ integration assertions in `tests/integration/pi-extension-surface.test.ts`.\n\
+      - Real-Pi Local-Controlled-Provider E2E & Replay Suite (`tests/e2e/pi-subagents.test.ts`,\
+      \ `tests/e2e/pi-rpc.test.ts`, `tests/e2e/codex-mcp.test.ts`, `tests/integration/pi-extension-surface.test.ts`,\
+      \ `tests/integration/mcp-server-surface.test.ts`):\n  - Exercise real Pi with\
+      \ a local controlled provider across TUI / RPC / `print` (`pi -p`) / JSON modes\
+      \ plus MCP parity, using strictly hermetic temporary `LARVA_HOME` and `PI_CODING_AGENT_DIR`\
+      \ fixtures (never touching `~/.larva`, `~/.pi/agent/settings.json`, or private\
+      \ session files).\n  - Assert actual provider requests, persisted session branch\
+      \ JSONL records, and per-item output content (not just mocks or `send` call\
+      \ counts).\n  - Cover all required replay scenarios & [R1]-[P3] counterexamples:\
+      \ (1) long tool + `wait`, (2) 6 concurrent / late completions + 26+ burst completions,\
+      \ (3) non-idle proactive wake & batch flush at `turn_end`/`agent_before_settle`\
+      \ with single follow-up / zero extra turns on natural continuation, (4) multi-epoch\
+      \ same `task_id` (`resume`, overlapping waits, epoch-isolated status/wait),\
+      \ (5) cross-target `ask` unblocking long Pi `wait` without target expansion\
+      \ or repeat wakes, (6) 3-hop hierarchy (`settlement-barrier.ts` wait + callback\
+      \ settlement & abnormal exit), (7) cancellation / `/reload` / tree branch switch\
+      \ / compaction / `/new`-`/resume`-`/fork` / reversed publish-vs-cleanup / `cleanup_unconfirmed`\
+      \ / `delivery_failed` / send failure boundary failures, and (8) Pi-only `status(task_id,\
+      \ detail=\"full\")` vs default slim `content` & MCP/`larva_subagent_panel` parity.\n\
+      \  - Record objective test-harness measurements for: zero-new-evidence wakes,\
+      \ follow-up inspections, settlement-to-processable latency, and identical-payload\
+      \ model content bytes (marking any unverified token/cost claims `UNPROVEN`).\n\
+      - Build & Codex Artifact Parity: Run `npm run typecheck`, targeted + affected\
+      \ `node --test` suites, and `npm run build`; commit refreshed `plugins/codex/dist/**`\
+      \ build outputs so `npm run build && git diff --exit-code plugins/codex/` exits\
+      \ 0 on the committed tree with zero `@earendil-works/pi-tui` references in `src/{core,store,runtime,activity}/**`\
+      \ or `.mjs` bundles.\n\nImplementation Notes (Non-Binding):\n- Extend the existing\
+      \ authoritative test suites (`tests/integration/pi-extension-surface.test.ts`,\
+      \ `tests/e2e/pi-subagents.test.ts`, `tests/e2e/pi-rpc.test.ts`, `tests/e2e/codex-mcp.test.ts`)\
+      \ rather than creating patch-named grab-bag test files.\n- Do NOT bump `package.json`\
+      \ version, publish npm packages, or push git branches.\n\nBoundary:\n- Owner:\
+      \ software-engineer. Repo: /Users/tefx/Projects/larva only.\n- scope.allowed_paths:\
+      \ [\"src/runtime/supervisor.ts\", \"src/runtime/outbox.ts\", \"src/runtime/settlement-barrier.ts\"\
+      , \"src/core/types.ts\", \"src/child-rpc-preload.ts\", \"src/pi-extension.ts\"\
+      , \"src/surfaces/pi-tools.ts\", \"src/surfaces/tool-schemas.ts\", \"src/activity/inspector.ts\"\
+      , \"src/ui/pi-message-views.ts\", \"src/ui/pi-subagent-console-tui.ts\", \"\
+      design/larva-0.9-architecture.md\", \"docs/**\", \"README.md\", \"plugins/codex/dist/**\"\
+      , \"tests/unit/*.test.ts\", \"tests/integration/*.test.ts\", \"tests/e2e/*.test.ts\"\
+      ]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ]\n- Constraints: Strictly hermetic fixtures; no paid LLM calls; no version\
+      \ bump/publish/push; no global Pi config changes; never copy private session\
+      \ files.\n\nAdmit:\n- `npm run typecheck`, `npm run build`, `git diff --exit-code\
+      \ plugins/codex/` (on committed tree), and affected unit/integration/e2e `node\
+      \ --test` suites pass with real-Pi replay assertions and recorded metrics.\n\
+      \nRecovery:\n- Fix cross-branch defects and re-verify within worktree before\
+      \ commit; stop and report if any binding requirement conflicts with Pi runtime\
+      \ behavior."
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node --test tests/integration/pi-extension-surface.test.ts tests/integration/mcp-server-surface.test.ts
+      tests/e2e/pi-subagents.test.ts tests/e2e/pi-rpc.test.ts tests/e2e/codex-mcp.test.ts
+    evidence_template: Commands run (`npm run typecheck`, `npm run build`, `git diff
+      --exit-code plugins/codex/`, `node --test` suites), replay scenario matrix with
+      provider-request/JSONL/output assertions, measured metrics (with unverified
+      token/cost marked UNPROVEN), and any open gaps.
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    - tests/e2e/pi-subagents.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    - tests/e2e/codex-mcp.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.pi_wake_and_tools
+    - larva_0_9_wait_callback_settlement.pi_ui_and_docs
+    agent: software-engineer
+  - id: larva_0_9_wait_callback_settlement.verify_runtime
+    name: 'Terminal Verification: Full Suite, Real-Pi Replay Matrix & Clean-Package
+      Smoke'
+    status: pending
+    description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
+      Deliver:\n- Full-Workspace Convergence & Clean-Package Runtime Verification\
+      \ (read-only; emits `verifier.report.v2`):\n  - Execute `npm run typecheck`,\
+      \ full workspace `npm test` (`tests/unit/*.test.ts`, `tests/integration/*.test.ts`,\
+      \ `tests/e2e/*.test.ts`), `npm run build`, and `git diff --exit-code plugins/codex/`\
+      \ on the committed tree (leaving the working tree clean).\n  - Execute a clean-package\
+      \ smoke test (`npm pack` into a temporary staging directory, install/extract\
+      \ in an isolated temp workspace with isolated `LARVA_HOME` and `PI_CODING_AGENT_DIR`,\
+      \ verify CLI `larva --help` / `larva doctor --json`, headless MCP `initialize`\
+      \ + `tools/list`, and zero runtime npm dependencies / zero `@earendil-works/pi-tui`\
+      \ in `.mjs` bundles; delete temp staging afterward).\n  - Verify real Pi with\
+      \ a local controlled provider across TUI / RPC / `print` (`pi -p`) / JSON modes\
+      \ plus MCP parity, inspecting actual provider requests, persisted session branch\
+      \ JSONL records, and per-item output content (not just mocks or `send` call\
+      \ counts).\n  - Confirm all required replay scenarios & counterexamples: long\
+      \ tool + `wait`, 6 concurrent / late completions, non-idle proactive wake, multi-epoch\
+      \ same `task_id`, cross-target `ask`, 3-hop hierarchy, cancellation / `/reload`\
+      \ / boundary failures, and [R1]-[P3] counterexamples.\n  - Report measured observations\
+      \ for: zero-new-evidence wakes, follow-up inspections, settlement-to-processable\
+      \ latency, and identical-payload model content bytes; explicitly mark unverified\
+      \ token/cost claims `UNPROVEN` (advisory 2-sample trial calculation is context\
+      \ only, not a hard threshold; never copy private session files).\n\nBoundary:\n\
+      - Owner: integration-verifier. Repo: /Users/tefx/Projects/larva (read-only;\
+      \ zero repo edits, zero host `~/.larva` or `~/.pi/agent/settings.json` mutation,\
+      \ zero paid LLM calls, zero publish/push).\n- scope.allowed_paths: []\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\"\
+      , \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n- Reproducible command receipts,\
+      \ exit codes, clean-package smoke transcript, real-Pi replay evidence (provider\
+      \ requests, branch JSONL, per-item output), and metric table reported in `verifier.report.v2`.\n\
+      \nRecovery:\n- Report any failing invariant with minimal counterexample and\
+      \ exact command/transcript evidence without modifying repo files."
+    verification: npm run typecheck && npm test && npm run build && git diff --exit-code
+      plugins/codex/
+    evidence_template: '`verifier.report.v2` with exact command receipts (`typecheck`,
+      full `npm test`, `npm run build`, `git diff --exit-code plugins/codex/`, clean-package
+      smoke), real-Pi TUI/RPC/print/JSON + MCP parity observations, replay matrix,
+      and measured metrics (unverified token/cost marked UNPROVEN).'
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - package.json
+    - scripts/build.mjs
+    depends_on:
+    - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    agent: integration-verifier
+  - id: larva_0_9_wait_callback_settlement.verify_public_surface
+    name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
+    status: pending
+    description: "step_type: verification\nrepo_change_policy: no_repo_change\n\n\
+      Deliver:\n- Mode A Clean-Room Black-Box Public-Surface Verification (read-only;\
+      \ inspect ONLY public schemas, CLI/MCP/Pi entrypoints, `design/larva-0.9-architecture.md`,\
+      \ `contracts/persona_spec.schema.json`, and `docs/**` — do NOT read `src/**`\
+      \ implementation internals):\n  - Falsify Pi vs. MCP `larva_subagent_wait` public\
+      \ contract parity: `all`/`any`/`first_error` (all-settled non-error immediately\
+      \ returns `ready: false, timed_out: false`), `timeout_ms: 0` pure observation,\
+      \ output settlement vs. `cleanup_unconfirmed`, partial progress on timeout/`ask`\
+      \ unblock, `full_output_artifact` references, `delivery_failed` diagnostics,\
+      \ and cross-target `ask` unblock without expanding wait targets.\n  - Falsify\
+      \ Pi vs. MCP `larva_subagent_status` & `larva_subagent_panel` public contracts:\
+      \ Pi default `wait`/`status` model-facing `content` omits `tool_snapshots`/`interactions`\
+      \ without faking `[]` while preserving identity, timing, phase, tool count +\
+      \ locatable active tool ID, latest tool error, latest active `report`, full\
+      \ pending `ask` / error / cleanup state, and terminal output or artifact reference;\
+      \ Pi exact `status(task_id, detail=\"full\")` retains full snapshots while rejecting\
+      \ `detail` combined with `scope`/`limit` and ensuring `detail` is NOT exposed\
+      \ or accepted on MCP `larva_subagent_status` or `larva_subagent_panel`.\n  -\
+      \ Falsify `larva_subagent_activity` public diagnostics (ambiguity, incomplete,\
+      \ unobserved, segmented slice), `pi -p` / JSON mode public behavior (dependent\
+      \ results obtained before exit without promising post-exit delivery or unbounded\
+      \ blocking), and tool descriptions / docs accuracy.\n\nBoundary:\n- Owner: blind-tester\
+      \ (Mode A). Repo: /Users/tefx/Projects/larva (read-only; strictly isolated temp\
+      \ `LARVA_HOME` and `PI_CODING_AGENT_DIR`; zero `src/**` white-box reading; zero\
+      \ repo edits; zero paid LLM calls).\n- scope.allowed_paths: []\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\"\
+      , \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n- Black-box test transcript\
+      \ and pass/fail findings covering Pi tools, MCP tools, CLI, and docs against\
+      \ `design/larva-0.9-architecture.md` and `contracts/persona_spec.schema.json`.\n\
+      \nRecovery:\n- Report every contract discrepancy or discoverability/schema defect\
+      \ with exact black-box input/output reproduction without modifying repo files."
+    verification: Black-box probes against built dist/ and public Pi/MCP/CLI surfaces
+      in isolated LARVA_HOME & PI_CODING_AGENT_DIR without inspecting src/**
+    evidence_template: Black-box verification report covering Pi vs. MCP wait/status/panel/activity
+      schemas and behavior, `detail="full"` boundary checks, `pi -p`/JSON mode behavior,
+      and doc/tool-description parity.
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - docs/guides/USAGE.md
+    depends_on:
+    - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    agent: blind-tester
+  - id: larva_0_9_wait_callback_settlement.gate
+    name: Independent FULL Convergence Gate
+    status: pending
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Independent FULL Convergence Gate on committed HEAD (read-only; emits `gate.report.v2`),\
+      \ consuming `verify_runtime` and `verify_public_surface` evidence plus direct\
+      \ diff and contract inspection from baseline `94eb6600e3a22a5486741baf11a05a1c99b8ef66..HEAD`:\n\
+      \  - Verify complete end-to-end conformance to all binding requirements [R1],\
+      \ [R2], [R3], [P1], [P2], [P3] and their counterexamples (including single authoritative\
+      \ `Fleet.callbacks`, exact `inFlightTotal`, 25-entry cache decoupled from callback\
+      \ delivery queue, branch-visible wait-row substitution rules, 3-hop `settlement-barrier.ts`,\
+      \ cross-target `ask` unblock, proactive non-idle batch flush, single-counted\
+      \ `pi.appendUsage`, Pi-only slim content & `detail=\"full\"`, TUI execution-vs-output\
+      \ views, and RSI epoch-aware reconciliation docs).\n  - Verify `AGENTS.md` invariants:\
+      \ `src/core/**` purity (no side-effect I/O), zero runtime npm dependencies,\
+      \ zero `@earendil-works/pi-tui` references in `src/{core,store,runtime,activity}/**`\
+      \ or `.mjs` bundles, clean committed `git diff --exit-code plugins/codex/`,\
+      \ and strictly hermetic tests.\n  - Verify hard non-goals & Law II simplicity:\
+      \ no global steering edits, no synchronous spawn, no ACK protocol, no model\
+      \ read-cache, no shadow messaging system, no private hooks, no publish/deploy/release/version\
+      \ bump/git push/global Pi edits/private session copies.\n  - Verify evidence\
+      \ rigor: actual provider requests, session branch JSONL records, and per-item\
+      \ output content asserted across TUI/RPC/`pi -p`/JSON/MCP + clean-package smoke;\
+      \ required metrics reported truthfully with unverified token/cost claims marked\
+      \ `UNPROVEN`.\n\nBoundary:\n- Owner: gate-reviewer. Repo: /Users/tefx/Projects/larva\
+      \ (read-only; zero repo edits).\n- scope.allowed_paths: []\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"src/**\", \"tests/**\", \"docs/**\", \"design/**\", \"plugins/**\"\
+      , \"package.json\", \"tsconfig.json\"]\n\nAdmit:\n- `gate.report.v2` verdict\
+      \ (`PASS` or `FAIL` with exact file:line blocking findings) anchored to the\
+      \ same committed `HEAD` as `verify_runtime` and `verify_public_surface`.\n\n\
+      Recovery:\n- On `FAIL`, orchestrator defers all peer terminal steps (`verify_runtime`,\
+      \ `verify_public_surface`, `gate`) together back to `PENDING` and schedules\
+      \ bounded repair step(s) ahead of them without reopening completed `DONE` steps."
+    verification: Direct diff audit of 94eb6600e3a22a5486741baf11a05a1c99b8ef66..HEAD
+      + peer verify_runtime and verify_public_surface receipts against [R1]-[P3],
+      [Gate], and AGENTS.md invariants
+    evidence_template: '`gate.report.v2` verdict anchored to committed HEAD, auditing
+      `94eb6600e3a22a5486741baf11a05a1c99b8ef66..HEAD` plus `verify_runtime` and `verify_public_surface`
+      receipts across [R1]-[P3], AGENTS.md invariants, and hard exclusions.'
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - package.json
+    depends_on:
+    - larva_0_9_wait_callback_settlement.consolidate_and_e2e
+    agent: gate-reviewer
