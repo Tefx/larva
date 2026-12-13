@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { writeSync } from "node:fs";
-import type { AgentBeforeSettleEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentBeforeSettleEvent, ContextWithSystemEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { registerSubagentMessageRenderers } from "./ui/pi-message-views.ts";
 import { loadLarvaConfig } from "./core/config.ts";
 import { LarvaError, toErrorEnvelope } from "./core/errors.ts";
@@ -158,22 +158,74 @@ function wakeSubagentTurn(pi: ExtensionAPI) {
     { triggerTurn: true });
 }
 
+// Retain only correlated bodies until turn_end, then only entry IDs until
+// agent_settled. No request history or second callback queue survives a run.
+function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext) {
+  const waits = new Map<string, string>(), results = new Map<string, string>();
+  for (const message of messages) {
+    if (message.role === "custom" && message.customType === "larva-subagent-result" && isRecord(message.details)
+        && typeof message.details.callback_id === "string" && typeof message.content === "string") {
+      results.set(message.details.callback_id, message.content);
+    } else if (message.role === "toolResult" && message.toolName === "larva_subagent_wait" && !message.isError
+        && message.content.length === 1 && message.content[0].type === "text") {
+      waits.set(message.toolCallId, message.content[0].text);
+    }
+  }
+  const sources = new Map<string, string>();
+  if (!waits.size && !results.size) return sources;
+  for (const entry of ctx.sessionManager.getBranch()) {
+    if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details)
+        && typeof entry.details.callback_id === "string" && typeof entry.content === "string"
+        && results.get(entry.details.callback_id) === entry.content) sources.set(entry.id, entry.content);
+    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "larva_subagent_wait") continue;
+    const { content, toolCallId } = entry.message;
+    if (content.length === 1 && content[0].type === "text" && waits.get(toolCallId) === content[0].text) sources.set(entry.id, content[0].text);
+  }
+  return sources;
+}
+
+// Later context_with_system handlers can return a different array. Corroborate
+// whole text fields at the public payload boundary, not substring previews.
+function requestBodies(payload: unknown, projected: Map<string, string>) {
+  const missing = new Set(projected.values());
+  function visit(value: unknown) {
+    if (!missing.size) return;
+    if (Array.isArray(value)) value.forEach(visit);
+    else if (isRecord(value)) for (const [key, field] of Object.entries(value)) {
+      if (typeof field === "string" && (key === "content" || key === "text" || key === "output")) missing.delete(field);
+      else if (typeof field === "object") visit(field);
+    }
+  }
+  visit(payload);
+  for (const [id, body] of projected) if (missing.has(body)) projected.delete(id);
+}
+
 function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean, isCurrent: () => boolean) {
   let stage: ((message: ActionableCallback) => void | "deferred") | undefined;
   let waking = false;
   const branch = () => ctx.sessionManager.getBranch();
   const isCallback = (entry: ReturnType<typeof branch>[number], { customType, details }: ActionableCallback) =>
     entry.type === "custom_message" && entry.customType === customType && sameCallback(entry.details, details);
+  const receipts = new Map<string, string>();
+  const projection = { receipts, matchesResult: (details: Record<string, unknown>, content: unknown) =>
+    content === formatSubagentMessage({ customType: "larva-subagent-result", details }) };
   function branchReceipts(selected: ReturnType<typeof branch>) {
-    const resultIds = new Set(selected.flatMap(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-result"
-      && isRecord(entry.details) && typeof entry.details.callback_id === "string" ? [entry.details.callback_id] : []));
-    const { callbacks } = branchCallbackEvidence(selected, new Set(), resultIds);
+    const { callbacks, recorded } = branchCallbackEvidence(selected, new Set(), undefined, projection);
     const assistant = selected.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant"
       && entry.message.stopReason !== "error" && entry.message.stopReason !== "aborted");
+    const last = selected.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant");
     return (message: ActionableCallback) => {
       const id = message.details.callback_id;
-      return typeof id === "string" && (message.customType === "larva-subagent-result" ? sameCallback(callbacks.get(id), message.details)
-        : selected.some((entry, index) => index < assistant && isCallback(entry, message)));
+      if (message.customType === "larva-subagent-result" && typeof id === "string") {
+        const row = recorded.get(id);
+        // A filtered request must not cause another automatic continuation.
+        // The exact recorded body can be consumed on a later eligible turn.
+        if (sameCallback(callbacks.get(id), message.details)) return "attempted";
+        if (!row || !sameCallback(row.details, message.details)) return "missing";
+        return row.index < last ? "attempted" : "recorded";
+      }
+      const index = selected.findLastIndex(entry => isCallback(entry, message));
+      return index < 0 ? "missing" : index < assistant ? "received" : index < last ? "attempted" : "recorded";
     };
   }
   function flush(supervisor: SubagentSupervisor, event: CallbackBoundary) {
@@ -184,27 +236,31 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
     let received: ReturnType<typeof branchReceipts> | undefined;
     stage = message => {
       const { customType, details } = message;
-      if ((received ??= branchReceipts(getSelected()))(message)) return;
+      const status = (received ??= branchReceipts(getSelected()))(message);
+      if (status === "received") return;
+      if (status === "attempted") return "deferred";
       if (entries.has(details.callback_id)) return "deferred";
       // Reuse an already runnable callback if a previous boundary persisted it
       // without continuing. A native preview can schedule a turn, never prove delivery.
-      const runnable = event.context?.canContinue && event.context.contextMessages.some(entry =>
-        entry.role === "custom" && entry.customType === customType && sameCallback(entry.details, details));
-      if (!runnable) entries.set(details.callback_id, { type: "custom_message", customType, details, display: true,
-        content: formatSubagentMessage(message) });
+      const content = formatSubagentMessage(message);
+      const runnable = status === "recorded" && event.context?.canContinue && event.context.contextMessages.some(entry =>
+        entry.role === "custom" && entry.customType === customType && sameCallback(entry.details, details) && entry.content === content);
+      if (!runnable) entries.set(details.callback_id, { type: "custom_message", customType, details, display: true, content });
       continueForCallback = true;
       return "deferred";
     };
     try {
-      supervisor.flushCallbacks();
-      // turn_end may have just written a wait row. Do not release its reservation
-      // before the natural continuation gets a chance to consume it.
-      if (event.type === "agent_before_settle") supervisor.settleCallbacks("normal", getSelected);
+      // A just-written wait gets its natural continuation before reconciliation.
+      if (event.type === "agent_before_settle") supervisor.settleCallbacks("preview", getSelected);
+      else supervisor.flushCallbacks();
     } finally { stage = undefined; }
     if (continueForCallback) return { ...(entries.size && { entries: [...event.entries, ...entries.values()] }), continue: true as const };
   }
   return {
-    branch, flush,
+    branch, flush, projection,
+    complete(assistant: string, bodies: Map<string, string>) {
+      for (const id of bodies.keys()) if (!receipts.has(id)) receipts.set(id, assistant);
+    },
     steer(message: ActionableCallback): void | "deferred" {
       const draft = () => ({ ...message, content: formatSubagentMessage(message), display: true });
       // Parked middle hops use the existing child-barrier ask wake. It observes
@@ -215,18 +271,13 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
       }
       if (stage) return stage(message);
       if (!ctx.isIdle()) return "deferred";
-      const selected = branch();
-      if (branchReceipts(selected)(message)) return;
-      const recorded = selected.some(entry => isCallback(entry, message));
-      const last = selected.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
-      // A failed consumer leaves the result in the transcript. Do not start an
-      // automatic retry loop; a later healthy turn can consume it.
-      if (recorded && last?.type === "message" && last.message.role === "assistant"
-          && (last.message.stopReason === "error" || last.message.stopReason === "aborted")) return "deferred";
+      const status = branchReceipts(branch())(message);
+      if (status === "received") return;
+      if (status === "attempted") return "deferred";
       // Record idle callbacks independently of wake success. All callbacks in
       // this flush enter the native context before one scheduled wake. If the
       // append fails, the next boundary still owns the missing callback.
-      try { if (!recorded) pi.sendMessage(draft(), { triggerTurn: false }); }
+      try { if (status === "missing") pi.sendMessage(draft(), { triggerTurn: false }); }
       finally {
         if (!waking) {
           waking = true;
@@ -258,7 +309,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   let dispose: (() => void) | undefined;
   let selectingRoute = false;
   let uncertainModelEntry: string | undefined;
-  let projection: { managed: string; tools: Set<string> } | undefined;
+  let projection: { managed: string; tools: Set<string>; bodies: Map<string, string> } | undefined;
   const lastModelEntry = (ctx: ExtensionContext) => ctx.sessionManager.getBranch().findLast(entry => entry.type === "model_change");
   const reconcileRecordedModel = async (state: NonNullable<typeof live>, ctx: ExtensionContext) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -571,7 +622,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       installAutocomplete(ctx);
       const binding: NativeBinding = {
         sessionKey: key,
-        branch: callbacks.branch,
+        branch: callbacks.branch, projection: callbacks.projection,
         appendUsage(record) {
           if (live === state && typeof pi.appendUsage === "function") pi.appendUsage(record);
         },
@@ -713,18 +764,21 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const managed = state.session.composeSystemPrompt("");
       const visible = new Set(state.visible);
       const messages = projectTranscript(event, managed, name => visible.has(name));
-      projection = { managed, tools };
+      projection = { managed, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
       return messages && { messages };
     } catch { ctx.abort(); }
   });
-  pi.on("before_provider_request", async (_event, ctx) => {
+  pi.on("before_provider_request", async ({ payload }, ctx) => {
     const state = live, prior = projection;
     if (!state || !prior) { ctx.abort(); return; }
     try {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
       if (state === live && prior === projection && !state.session.routeUncertain &&
-          prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every(name => allowed.has(name))) return;
+          prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every(name => allowed.has(name))) {
+        requestBodies(payload, prior.bodies);
+        return;
+      }
     } catch { /* Unverified authority must not reach the provider. */ }
     if (projection === prior) projection = undefined;
     ctx.abort();
@@ -742,6 +796,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   pi.on("turn_end", async event => {
     const state = live;
     if (!state) return;
+    if (projection) {
+      if (event.outcome === "completed") state.callbacks.complete(event.messageEntryId, projection.bodies);
+      projection.bodies.clear();
+    }
     state.session.endContinuationTurn();
     // Native tools can change launch authority before Pi prepares the next request.
     await refreshTools(state);
@@ -773,10 +831,14 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       if (state === live) {
         const last = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
         const stop = last?.type === "message" && last.message.role === "assistant" ? last.message.stopReason : undefined;
-        if (event.aborted || stop === "error" || stop === "aborted") {
-          state.supervisor.settleCallbacks("abnormal");
-          state.supervisor.flushCallbacks();
-        } else state.supervisor.settleCallbacks("normal");
+        const abnormal = event.aborted || stop === "error" || stop === "aborted";
+        try {
+          state.supervisor.settleCallbacks(abnormal ? "abnormal" : "normal");
+          if (abnormal && !child) state.supervisor.flushCallbacks();
+        } finally {
+          projection?.bodies.clear();
+          state.callbacks.projection.receipts.clear();
+        }
       }
     }
   });

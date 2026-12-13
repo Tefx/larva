@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, readFile, unlink, writeFile } from "node:fs/promises";
+import { access, appendFile, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -174,6 +174,110 @@ test("Pi RPC preserves a positive wait callback when the consuming assistant tur
   assert.ok(branch.slice(waitIndex + 1, callbackIndex).every(entry => entry.type !== "message" || entry.message.role !== "assistant"
     || entry.message.stopReason === "aborted"));
 }));
+
+for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edited-callback", "hook-omitted-callback",
+    "persisted-callback", "before-settle-abort", "callback-abort", "normal"] as const) {
+  test(`Pi RPC verifies exact consumption at final settlement: ${variant}`, { timeout: 20_000 }, () => fixture(async f => {
+    const driver = join(f.cwd, "delivery.mjs");
+    const callback = variant.includes("callback"), abort = variant.includes("abort"), persisted = variant === "persisted-callback";
+    const output = `Exact dependency output for ${variant}`;
+    const replacement = "Provider received a replacement";
+    const wait = "larva_subagent_wait", result = "larva-subagent-result";
+    await writeFile(driver, `export default pi => {
+      let edited = false, ui;
+      const report = state => ui?.setStatus('fixture-fleet', JSON.stringify(state.subagents));
+      pi.on('session_start', (_, ctx) => { ui = ctx.ui; });
+      pi.events.on('larva:runtime-state-changed:v1', report);
+      pi.on('agent_settled', () => pi.events.emit('larva:get-runtime-state:v1', { reply: report }));
+      const variant = ${JSON.stringify(variant)};
+      if (variant === 'context-edited-wait') pi.on('turn_end', event => {
+        const index = event.toolResults.findIndex(m => m.toolName === '${wait}');
+        if (index >= 0) return { entries: [...event.entries, { type: 'context_edit', targetId: event.toolResultEntryIds[index],
+          replacement: { content: '${replacement}' } }] };
+      });
+      if (variant === 'persisted-callback') {
+        pi.on('turn_end', event => {
+          if (!edited && event.entries.some(e => e.customType === '${result}')) return { continue: false };
+        });
+        pi.on('agent_before_settle', (event, ctx) => {
+          const target = ctx.sessionManager.getBranch().find(e => e.customType === '${result}');
+          if (!target || edited) return;
+          edited = true;
+          return { entries: [...event.entries, { type: 'context_edit', targetId: target.id, replacement: { content: '${replacement}' } }], continue: true };
+        });
+      }
+      if (variant === 'context-edited-callback' || variant.startsWith('hook-')) {
+        pi.on(variant === 'context-edited-callback' ? 'context' : 'context_with_system', ({ messages }) => {
+          if (edited) return;
+          const target = messages.find(m => ${callback ? `m.customType === '${result}'` : `m.toolName === '${wait}'`});
+          if (!target) return;
+          edited = true;
+          return { messages: messages.flatMap(m => m !== target ? [m] : variant === 'hook-omitted-callback' ? [] :
+            [{ ...m, content: [{ type: 'text', text: '${replacement}' }] }]) };
+        });
+      }
+      if (variant.includes('abort')) pi.on('agent_before_settle', (_, ctx) => {
+        if (!edited) { edited = true; ctx.abort(); }
+      });
+    };`);
+    const pi = f.pi(["-e", driver, "--larva-persona", "parent"]);
+    const from = await pi.prompt("Verify native settlement evidence");
+    const counts = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
+    (await f.provider(0, "Verify native settlement evidence")).reply([tool("larva_subagent", { persona_id: "worker", task: "Resolve dependency" })]);
+    const { task_id, run_epoch } = await pi.toolResult(from, "larva_subagent");
+    const worker = await f.provider(1, "Resolve dependency"), parent = await f.provider(1, '"status":"accepted"');
+    if (!callback) {
+      parent.reply([tool(wait, { task_ids: [task_id], timeout_ms: 5_000 })]);
+      await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
+    }
+    worker.reply(output);
+    await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 1);
+    await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
+    if (callback) parent.reply("Parent is busy until this boundary");
+    const first = await f.provider(3, "");
+    const hasOutput = (request: typeof first) => request.payload.messages.some(m => JSON.stringify(m.content).includes(output));
+    assert.equal(hasOutput(first), abort || variant === "normal");
+    if (!abort && variant !== "normal" && variant !== "hook-omitted-callback") assert.ok(first.last.includes(replacement));
+    assert.equal(counts().inFlightTotal, 1);
+    first.reply("Finish first consuming turn");
+    if ((callback && !persisted) || abort || variant === "normal") {
+      assert.equal((await pi.frame(from, "agent_settled")).aborted, abort);
+      assert.equal(counts().inFlightTotal, variant === "normal" ? 0 : 1);
+    }
+    if (variant !== "normal") {
+      const recovery = callback && !persisted ? await pi.prompt("Eligible recovery turn")
+        : abort ? pi.frames.findIndex(e => e.type === "agent_settled") + 1 : from;
+      const retry = await f.provider(4, "");
+      assert.ok(hasOutput(retry));
+      assert.equal(counts().inFlightTotal, 1);
+      retry.reply("Parent consumed exact callback");
+      await pi.settled(recovery);
+      assert.equal(counts().inFlightTotal, 0);
+    }
+    const { sessionFile } = await pi.rpc("get_state");
+    const manager = SessionManager.open(sessionFile), branch = manager.getBranch();
+    const results = branch.filter(e => e.type === "custom_message" && e.customType === result);
+    assert.equal(results.length, variant === "normal" ? 0 : persisted ? 2 : 1);
+    if (persisted) {
+      assert.ok(branch.some(e => e.type === "context_edit" && e.targetId === results[0].id));
+      const bodies = manager.buildSessionContext().messages.flatMap(m => m.role === "custom" && m.customType === result ? [m.content] : []);
+      assert.deepEqual(bodies.map(body => String(body).includes(output)), [false, true]);
+    }
+    if (variant !== "normal") {
+      const row = results[0];
+      assert.ok(row.type === "custom_message" && isRecord(row.details));
+      assert.deepEqual([row.details.task_id, row.details.run_epoch, row.details.callback_id, row.details.result_text], [task_id, run_epoch, run_epoch, output]);
+      assert.ok(f.requests[4].payload.messages.some(m => JSON.stringify(m.content).includes(`\\n${output}\\n`)));
+    }
+    if (!callback) {
+      const row = branch.find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === wait);
+      assert.ok(row?.type === "message" && row.message.role === "toolResult" && JSON.stringify(row.message.content).includes(output));
+      assert.equal(branch.some(e => e.type === "context_edit" && e.targetId === row.id), variant === "context-edited-wait");
+    }
+    assert.equal(f.requests.length, variant === "normal" ? 4 : 5);
+    assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+  }));
+}
 
 test("Pi RPC startup: explicit flags, restored branch, config, and fail-closed identity", { timeout: 30_000 }, () => fixture(async f => {
   await f.config({ default_persona: "parent", switch_mode: "manual" });

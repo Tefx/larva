@@ -401,6 +401,44 @@ export default pi => {
   assert.equal((await page([...output].length - 20, 4000, first.source_version)).text, [...output].slice(-20).join(""));
   await client.ok(cancel, { task_ids: [task_id], reason: "Join child cleanup" });
 }));
+test("bundled middle hop parks a projected-out leaf callback until the bounded wake consumes it", { timeout: 20_000 }, () => fixture(async f => {
+  const hook = join(f.cwd, "project-leaf.mjs");
+  await writeFile(hook, `export default pi => {
+    let hidden = false;
+    pi.on('context', ({ messages }) => {
+      if (hidden) return;
+      const target = messages.find(m => m.customType === 'larva-subagent-result');
+      if (!target) return;
+      hidden = true;
+      return { messages: messages.map(m => m === target ? { ...m, content: 'Leaf hidden on first request' } : m) };
+    });
+  };`);
+  await f.config({ subagent: { extension_sources: [join(dirname(f.modelCatalog), "provider.mjs"), hook] } });
+  const client = f.mcp();
+  await client.initialize();
+  const task = "Middle launches a leaf", output = "Exact output from the leaf";
+  const { task_id } = await client.ok(spawn, { ...worker, task, cwd: f.cwd });
+  (await f.provider(0, task)).reply([tool(spawn, { persona_id: "leaf", task: "Finish the leaf" })]);
+  const leaf = await f.provider(1, "Finish the leaf"), middle = await f.provider(1, '"status":"accepted"');
+  const { run_epoch } = JSON.parse(middle.last);
+  middle.reply("Pending dependency");
+  leaf.reply(output);
+  const hidden = await f.provider(3, "");
+  assert.match(JSON.stringify(hidden.payload.messages), /Leaf hidden on first request/);
+  assert.ok(!JSON.stringify(hidden.payload.messages).includes(output));
+  hidden.reply("Cannot settle from a filtered request");
+  const eligible = await f.provider(4, "Continue with the recorded Larva subagent result");
+  assert.ok(JSON.stringify(eligible.payload.messages).includes(output));
+  assert.equal((await client.ok(wait, { task_ids: [task_id], timeout_ms: 0 })).ready, false);
+  eligible.reply("Settled with exact evidence");
+  const final = await client.ok(wait, { task_ids: [task_id] });
+  assert.equal(final.terminal_outputs[task_id].result_text, "Settled with exact evidence");
+  const callbacks = SessionManager.open(task_id).getBranch().flatMap(e => e.type === "custom_message" && e.customType === "larva-subagent-result" ? [e.details] : []);
+  assert.equal(callbacks.length, 1);
+  assert.partialDeepStrictEqual(callbacks[0], { callback_id: run_epoch, run_epoch, result_text: output });
+  assert.equal(f.requests.length, 5);
+}));
+
 const lease = async (id: string) => JSON.parse(await readFile(`${id}.lock/lease.json`, "utf8"));
 const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "fixture", cwd })}\n`;
 const age = async (path: string) => {

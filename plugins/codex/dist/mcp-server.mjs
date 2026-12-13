@@ -10105,35 +10105,44 @@ function visibleWaitRows(content) {
   }
   if (isRecord(data) && typeof data.ready === "boolean" && typeof data.timed_out === "boolean" && Array.isArray(data.runs)) return data.runs;
 }
-function branchCallbackEvidence(entries, waitIds, callbackIds) {
+function branchCallbackEvidence(entries, waitIds, callbackIds, projection) {
   const callbacks = /* @__PURE__ */ new Map();
   const waits = /* @__PURE__ */ new Map();
-  const queuedCallbacks = /* @__PURE__ */ new Map();
+  const recorded = /* @__PURE__ */ new Map();
   const queuedWaits = /* @__PURE__ */ new Map();
   const entryIndices = /* @__PURE__ */ new Map();
+  const edits = /* @__PURE__ */ new Map();
+  const consumers = projection && new Set(projection.receipts.values());
+  const visible = (row) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
+  const consumed = (row, assistant) => visible(row) && (!projection || typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant);
   for (const [index, entry] of entries.entries()) {
     if (!isRecord(entry)) continue;
     if (typeof entry.id === "string") entryIndices.set(entry.id, index);
-    if (entry.type === "compaction") {
+    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
+      const target = entryIndices.get(entry.targetId);
+      if (target !== void 0) edits.set(target, isRecord(entry.replacement) ? entry.replacement.content : null);
+    } else if (entry.type === "compaction") {
       const first = typeof entry.firstKeptEntryId === "string" ? entryIndices.get(entry.firstKeptEntryId) ?? index : index;
-      for (const [id, row] of queuedCallbacks) if (row.index < first) queuedCallbacks.delete(id);
+      for (const [id, row] of recorded) if (row.index < first) recorded.delete(id);
       for (const [id, row] of queuedWaits) if (row.index < first) queuedWaits.delete(id);
-    } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && callbackIds.has(entry.details.callback_id)) {
-      queuedCallbacks.set(entry.details.callback_id, { index, details: entry.details });
+    } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id)) && (!projection || projection.matchesResult(entry.details, entry.content))) {
+      recorded.set(entry.details.callback_id, { index, id: entry.id, content: entry.content, details: entry.details });
     } else if (entry.type === "message" && isRecord(entry.message)) {
       const { role, stopReason, toolName, toolCallId, content, isError } = entry.message;
-      if (role === "toolResult" && toolName === "larva_subagent_wait" && isError === false && typeof toolCallId === "string" && waitIds.has(toolCallId)) queuedWaits.set(toolCallId, { index, content });
+      if (role === "toolResult" && toolName === "larva_subagent_wait" && isError === false && typeof toolCallId === "string" && waitIds.has(toolCallId)) queuedWaits.set(toolCallId, { index, id: entry.id, content });
       if (role !== "assistant" || typeof stopReason !== "string" || stopReason === "error" || stopReason === "aborted") continue;
-      for (const [id, row] of queuedCallbacks) callbacks.set(id, row.details);
+      if (consumers && (typeof entry.id !== "string" || !consumers.has(entry.id))) continue;
+      for (const [id, row] of recorded) if (consumed(row, entry.id)) callbacks.set(id, row.details);
       for (const [id, row] of queuedWaits) {
+        if (!consumed(row, entry.id)) continue;
         const rows = visibleWaitRows(row.content);
         if (rows) waits.set(id, { index: row.index, rows });
+        queuedWaits.delete(id);
       }
-      queuedCallbacks.clear();
-      queuedWaits.clear();
     }
   }
-  return { callbacks, waits, entryIndices };
+  for (const [id, row] of recorded) if (!visible(row)) recorded.delete(id);
+  return { callbacks, recorded, waits, entryIndices };
 }
 function childSettlementBarrier() {
   let continuation;
@@ -10690,7 +10699,7 @@ var SubagentSupervisor = class {
         configure: (f) => bridge.configure((frame) => f(frame).flatMap(predecessor)),
         emit: (frames) => bridge.emit(frames.flatMap(predecessor))
       }, () => session.branch(), () => session.activePersona(), session, {
-        pending: () => epoch === fleet.sessionEpoch && [...fleet.callbacks.values()].some((cb) => "kind" in cb && cb.kind === "result"),
+        pending: () => epoch === fleet.sessionEpoch && [...fleet.callbacks.values()].some((cb) => "kind" in cb ? cb.kind === "result" : cb.message.customType === "larva-subagent-result"),
         takeWake: () => {
           if (fleet.binding !== bound) return false;
           let wake = false;
@@ -10700,8 +10709,10 @@ var SubagentSupervisor = class {
           }
           return wake;
         },
+        // Native Pi runs the extension's agent_settled handler before emitting
+        // this RPC frame. Never reconcile a second time against raw history.
         settle: (outcome, branch) => {
-          if (fleet.binding === bound) this.settleCallbacks(outcome, branch);
+          if (fleet.binding === bound && !bound.projection) this.settleCallbacks(outcome, branch);
         },
         resumed: () => {
           if (fleet.binding === bound) this.flushCallbacks();
@@ -10740,41 +10751,53 @@ var SubagentSupervisor = class {
       this.#fleet.activity.set(cached, this.#fleet.sequence);
     }
   }
-  /** Reconcile only at a native assistant settlement, never at tool return or wake. */
+  /** A preview may release failed waits, but only final normal settlement retires results. */
   settleCallbacks(outcome, branch) {
     const { callbacks, binding } = this.#fleet;
     if (!binding) return;
-    const results = [...callbacks.entries()].filter((entry) => "kind" in entry[1] && entry[1].kind === "result");
-    if (!results.length) {
-      if (outcome === "normal") this.#deliver();
-      return;
+    const ids = /* @__PURE__ */ new Set();
+    for (const cb of callbacks.values()) if ("kind" in cb && cb.kind === "result") {
+      for (const [call, state] of cb.waits ?? []) if (state === "returned" && !call.signal?.aborted) ids.add(call.toolCallId);
     }
-    const ids = new Set(results.flatMap(([, cb]) => [...cb.waits ?? []].flatMap(([call, state]) => state === "returned" && !call.signal?.aborted ? [call.toolCallId] : [])));
-    const evidence = outcome === "normal" ? branchCallbackEvidence(
+    const evidence = outcome !== "abnormal" && callbacks.size ? branchCallbackEvidence(
       branch?.() ?? selectedBranch(binding) ?? [],
       ids,
-      new Set(results.map(([id]) => id))
+      new Set(callbacks.keys()),
+      binding.projection
     ) : void 0;
-    for (const [id, cb] of results) {
-      const s = cb.snapshot;
-      if (!s) continue;
-      if (cb.stage === "sending" || cb.stage === "committed" || cb.stage === "redriven") {
-        const row = evidence?.callbacks.get(id);
-        if (row?.task_id === s.task_id && row.run_epoch === s.run_epoch) callbacks.delete(id);
+    for (const [id, cb] of callbacks.entries()) {
+      const row = evidence?.callbacks.get(id);
+      if (!("kind" in cb)) {
+        const { customType, details } = cb.message;
+        if (outcome === "normal" && customType === "larva-subagent-result" && row && row.task_id === details.task_id && row.run_epoch === details.run_epoch) {
+          callbacks.delete(id);
+          this.#fleet.predecessorBarrier?.delivery(id, "delivered");
+        }
         continue;
       }
+      if (cb.kind !== "result" || !cb.snapshot) continue;
+      const s = cb.snapshot;
+      if (outcome === "normal" && row?.task_id === s.task_id && row.run_epoch === s.run_epoch) {
+        callbacks.delete(id);
+        continue;
+      }
+      if (evidence && binding.projection && (cb.stage === "committed" || cb.stage === "redriven") && !evidence.recorded.has(id)) cb.stage = "ready";
       for (const [call, state] of cb.waits ?? []) {
-        if (state === "active" && outcome === "normal") continue;
-        cb.waits?.delete(call);
+        if (state === "active" && outcome !== "abnormal") continue;
         const visible = evidence?.waits.get(call.toolCallId);
         const anchor = call.branchTip === void 0 ? -1 : evidence?.entryIndices.get(call.branchTip);
-        if (state !== "returned" || call.signal?.aborted || !visible || anchor === void 0 || visible.index <= anchor || !visible.rows.some((row) => equivalentWaitRow(s, row) && (!s.cleanup_unconfirmed || isRecord(row) && row.cleanup_unconfirmed === true))) continue;
+        if (state !== "returned" || call.signal?.aborted || !visible || anchor === void 0 || visible.index <= anchor || !visible.rows.some((row2) => equivalentWaitRow(s, row2) && (!s.cleanup_unconfirmed || isRecord(row2) && row2.cleanup_unconfirmed === true))) {
+          cb.waits?.delete(call);
+          continue;
+        }
+        if (outcome !== "normal") continue;
+        cb.waits?.clear();
         if (cb.stage === "reserved") cb.stage = "substituted";
         else callbacks.delete(id);
         break;
       }
     }
-    if (outcome === "normal") this.#deliver();
+    if (outcome !== "abnormal") this.#deliver();
     this.#notify();
   }
   flushCallbacks() {
@@ -10793,7 +10816,7 @@ var SubagentSupervisor = class {
         cb.sending = true;
         const finish2 = (settlement) => {
           if (fleet.callbacks.get(id) !== cb) return;
-          if (settlement === "deferred") delete cb.sending;
+          if (settlement === "deferred" || binding.projection && cb.message.customType === "larva-subagent-result") delete cb.sending;
           else {
             fleet.callbacks.delete(id);
             if (cb.message.customType === "larva-subagent-result") fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
@@ -10822,7 +10845,12 @@ var SubagentSupervisor = class {
       const finish = (sent, deferred = false) => {
         if (fleet.closing || cb.sessionEpoch !== fleet.sessionEpoch) return;
         if (cb.kind === "result" && fleet.callbacks.get(id) === cb && cb.stage === "sending") {
-          const recorded = !sent && (fleet.binding && selectedBranch(fleet.binding))?.some((e) => isRecord(e) && e.type === "custom_message" && e.customType === message.customType && isRecord(e.details) && e.details.callback_id === id);
+          const recorded = !sent && fleet.binding && branchCallbackEvidence(
+            selectedBranch(fleet.binding) ?? [],
+            /* @__PURE__ */ new Set(),
+            /* @__PURE__ */ new Set([id]),
+            fleet.binding.projection
+          ).recorded.has(id);
           if (!sent && !recorded) cb.stage = "ready";
           else if (binding.childSession || binding.branch) cb.stage = "committed";
           else fleet.callbacks.delete(id);

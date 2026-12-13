@@ -50,38 +50,57 @@ function visibleWaitRows(content: unknown): unknown[] | undefined {
   if (isRecord(data) && typeof data.ready === "boolean" && typeof data.timed_out === "boolean" && Array.isArray(data.runs)) return data.runs;
 }
 
-/** Only normal assistant messages after evidence on the selected branch count. */
-export function branchCallbackEvidence(entries: readonly unknown[], waitIds: ReadonlySet<string>, callbackIds: ReadonlySet<string>) {
+/** Native requests prove source entry -> consuming assistant within one settlement. */
+export type CallbackProjection = {
+  receipts: ReadonlyMap<string, string>;
+  matchesResult(details: Frame, content: unknown): boolean;
+};
+
+/** Edits and compaction affect future requests, never an earlier consumption. */
+export function branchCallbackEvidence(entries: readonly unknown[], waitIds: ReadonlySet<string>, callbackIds?: ReadonlySet<string>,
+    projection?: CallbackProjection) {
   const callbacks = new Map<string, Frame>();
   const waits = new Map<string, { index: number; rows: unknown[] }>();
-  const queuedCallbacks = new Map<string, { index: number; details: Frame }>();
-  const queuedWaits = new Map<string, { index: number; content: unknown }>();
+  type Source = { index: number; content: unknown; id: unknown };
+  const recorded = new Map<string, Source & { details: Frame }>();
+  const queuedWaits = new Map<string, Source>();
   const entryIndices = new Map<string, number>();
+  const edits = new Map<number, unknown>();
+  const consumers = projection && new Set(projection.receipts.values());
+  const visible = (row: Source) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
+  const consumed = (row: Source, assistant: unknown) => visible(row) && (!projection ||
+    (typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant));
   for (const [index, entry] of entries.entries()) {
     if (!isRecord(entry)) continue;
     if (typeof entry.id === "string") entryIndices.set(entry.id, index);
-    if (entry.type === "compaction") {
+    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
+      const target = entryIndices.get(entry.targetId);
+      if (target !== undefined) edits.set(target, isRecord(entry.replacement) ? entry.replacement.content : null);
+    } else if (entry.type === "compaction") {
       const first = typeof entry.firstKeptEntryId === "string" ? entryIndices.get(entry.firstKeptEntryId) ?? index : index;
-      for (const [id, row] of queuedCallbacks) if (row.index < first) queuedCallbacks.delete(id);
+      for (const [id, row] of recorded) if (row.index < first) recorded.delete(id);
       for (const [id, row] of queuedWaits) if (row.index < first) queuedWaits.delete(id);
     } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details)
-        && typeof entry.details.callback_id === "string" && callbackIds.has(entry.details.callback_id)) {
-      queuedCallbacks.set(entry.details.callback_id, { index, details: entry.details });
+        && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id))
+        && (!projection || projection.matchesResult(entry.details, entry.content))) {
+      recorded.set(entry.details.callback_id, { index, id: entry.id, content: entry.content, details: entry.details });
     } else if (entry.type === "message" && isRecord(entry.message)) {
       const { role, stopReason, toolName, toolCallId, content, isError } = entry.message;
       if (role === "toolResult" && toolName === "larva_subagent_wait" && isError === false
-          && typeof toolCallId === "string" && waitIds.has(toolCallId)) queuedWaits.set(toolCallId, { index, content });
+          && typeof toolCallId === "string" && waitIds.has(toolCallId)) queuedWaits.set(toolCallId, { index, id: entry.id, content });
       if (role !== "assistant" || typeof stopReason !== "string" || stopReason === "error" || stopReason === "aborted") continue;
-      for (const [id, row] of queuedCallbacks) callbacks.set(id, row.details);
+      if (consumers && (typeof entry.id !== "string" || !consumers.has(entry.id))) continue;
+      for (const [id, row] of recorded) if (consumed(row, entry.id)) callbacks.set(id, row.details);
       for (const [id, row] of queuedWaits) {
+        if (!consumed(row, entry.id)) continue;
         const rows = visibleWaitRows(row.content);
         if (rows) waits.set(id, { index: row.index, rows });
+        queuedWaits.delete(id);
       }
-      queuedCallbacks.clear();
-      queuedWaits.clear();
     }
   }
-  return { callbacks, waits, entryIndices };
+  for (const [id, row] of recorded) if (!visible(row)) recorded.delete(id);
+  return { callbacks, recorded, waits, entryIndices };
 }
 
 /** Child-side transport adapter. The Fleet owns obligations, not the transport. */

@@ -627,7 +627,7 @@ test("warm asks unblock spawn and wait, stop watchdogs, and send waits for a dis
 
 test("branch proof distinguishes native entries, compaction, and a subsequent successful assistant", () => {
   const details = { callback_id: "one" };
-  const result = { id: "result", type: "custom_message", customType: "larva-subagent-result", details };
+  const result = { id: "result", type: "custom_message", customType: "larva-subagent-result", details, content: "exact result" };
   const wake = { type: "custom_message", customType: "larva-subagent-wake", details };
   const assistant = { id: "assistant", type: "message", message: { role: "assistant", stopReason: "stop" } };
   const error = { type: "message", message: { role: "assistant", stopReason: "error" } };
@@ -638,7 +638,45 @@ test("branch proof distinguishes native entries, compaction, and a subsequent su
   assert.equal(evidence(result, { type: "compaction", id: "compact", firstKeptEntryId: "compact" }, assistant), undefined);
   assert.equal(evidence(result, { type: "compaction", id: "compact", firstKeptEntryId: "result" }, assistant), details);
   assert.equal(evidence(result, assistant), details);
+  const wait = { type: "message", id: "wait", message: { role: "toolResult", toolName: "larva_subagent_wait", toolCallId: "call",
+    isError: false, content: [{ type: "text", text: JSON.stringify({ ready: true, timed_out: false, runs: [details] }) }] } };
+  const edit = (targetId: string, content: unknown) => ({ type: "context_edit", targetId, replacement: content === null ? null : { content } });
+  const proof = (...entries: unknown[]) => branchCallbackEvidence([result, wait, ...entries], new Set(["call"]), new Set(["one"]));
+  for (const replacement of [null, "different output"]) {
+    const hidden = proof(edit("result", replacement), edit("wait", replacement), assistant);
+    assert.deepEqual([hidden.callbacks.size, hidden.recorded.size, hidden.waits.size], [0, 0, 0]);
+    const after = proof(assistant, edit("result", replacement), edit("wait", replacement));
+    assert.deepEqual([after.callbacks.get("one"), after.recorded.size, after.waits.get("call")?.rows], [details, 0, [details]]);
+    const restored = proof(edit("result", replacement), edit("wait", replacement), assistant,
+      edit("result", result.content), edit("wait", wait.message.content), { ...assistant, id: "later" });
+    assert.deepEqual([restored.callbacks.get("one"), restored.waits.get("call")?.rows], [details, [details]]);
+  }
 });
+
+test("preview cannot substitute a wait before lease cleanup and a late abort", { timeout: 5000 }, () => fixture(async f => {
+  const s = f.make({ writeOutput: async (_, text) => ({ output_state: "inline", result_text: text }) });
+  const sessionKey = "parent", branch: Frame[] = [], delivered: Parameters<NativeBinding["steer"]>[0][] = [];
+  s.rebind({ sessionKey, branch: () => branch, steer(message) { delivered.push(message); } });
+  const { task_id, run_epoch } = await s.spawn(input, { surface: "pi", sessionKey, cwd: f.work, activePersona: { can_spawn: true } });
+  const waiting = s.wait({ task_ids: [task_id] }, "pi", undefined, undefined, { toolCallId: "dependency" });
+  f.peers[0].emit({ type: "agent_settled", aborted: false });
+  const content = [{ type: "text", text: JSON.stringify(await waiting) }];
+  const assistant = { role: "assistant", stopReason: "stop" };
+  branch.push({ id: "output", type: "message", message: { role: "toolResult", toolName: "larva_subagent_wait", toolCallId: "dependency", content, isError: false } },
+    { id: "response", type: "message", message: assistant });
+  assert.equal(s.ownedRun(task_id)?.run_epoch, run_epoch);
+  s.settleCallbacks("preview");
+  assert.equal(runtimeSubagents(s, sessionKey).settling, 1);
+  s.settleCallbacks("abnormal");
+  await s.cancel({ task_ids: [task_id], reason: "Join cleanup after abort" });
+  await assert.rejects(access(`${task_id}.lock`), err("ENOENT"));
+  assert.deepEqual(delivered.map(m => m.details.callback_id), [run_epoch]);
+  assert.equal(runtimeSubagents(s, sessionKey).inFlightTotal, 1);
+  branch.push({ id: "callback", type: "custom_message", ...delivered[0] }, { id: "later", type: "message", message: assistant });
+  s.settleCallbacks("normal");
+  assert.equal(runtimeSubagents(s, sessionKey).inFlightTotal, 0);
+  assert.equal(delivered.length, 1);
+}));
 
 test("outbox evicts exactly the 26th-oldest epoch; a late write cannot resurrect it", () => {
   const out = new RunOutbox(); const epochs: RunSnapshot[] = [];
@@ -1283,6 +1321,8 @@ test("three-hop wait settlement substitutes exact branch output, but a sibling a
     assert.deepEqual(innerUi.frame(end), [], "callback at the tip has no subsequent assistant");
     await turn();
     assert.equal(innerUi.wakes, 1);
+    const redriven = runtimeSubagents(inner, "inner");
+    assert.deepEqual([redriven.settling, redriven.pendingResultCallbacks, redriven.inFlightTotal], [1, 0, 1]);
     assert.deepEqual(innerUi.frame(end), [], "wake is not proof of consumption");
     await turn();
     assert.equal(innerUi.wakes, 1);
@@ -1708,7 +1748,9 @@ test("reloaded fleets route paused replies and retain callback, publication, and
       const c = counts(); drains.push([c.pendingResultCallbacks, c.pendingCallbacks, c.inFlightTotal]);
     });
     try { s.rebind(binding); } finally { offDrain(); }
-    assert.ok(drains.length > 0 && drains.every(row => row.every(count => count === 0)));
+    assert.ok(drains.length > 0);
+    for (const row of drains) assert.deepEqual(row, [0, 0, 1], "native handoff is not settlement");
+    assert.equal(counts().settling, 1);
     assert.deepEqual(messages.map(m => m.details.mode ?? m.customType), ["report", "report", "ask", "report", "larva-subagent-result"]);
     const resumed = await f.spawn({ task_id }, s); assert.notEqual(resumed.run_epoch, run_epoch);
     assert.equal((await s.pinned(task_id, run_epoch)).output_state, "inline");

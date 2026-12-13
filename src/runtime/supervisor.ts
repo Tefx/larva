@@ -29,7 +29,7 @@ import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { boundedUsageIdentity, canonicalUsage, fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, sanitizeUsageNote, selectAssistantModel, type ChildRpcClient } from "./child-rpc-client.ts";
 import { classifyRun, completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, terminalOutputSettled, waitReady } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
-import { branchCallbackEvidence, childSettlementBarrier, equivalentWaitRow, type CallbackKind, type FrameBridge } from "./settlement-barrier.ts";
+import { branchCallbackEvidence, childSettlementBarrier, equivalentWaitRow, type CallbackKind, type CallbackProjection, type FrameBridge } from "./settlement-barrier.ts";
 
 type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   | { surface: "pi"; cwd: string; activePersona: Pick<PersonaSpec, "can_spawn"> | null; sessionKey: string }
@@ -42,6 +42,7 @@ export type NativeBinding = {
   appendUsage?(record: ParentUsageAttribution): void;
   /** Root Pi supplies its selected branch and calls settleCallbacks at native boundaries. */
   branch?: PiSelectedBranch;
+  projection?: CallbackProjection;
   /** Launched Pi supplies its preload bridge and actual current session/persona. */
   childSession?: { bridge: FrameBridge; branch: PiSelectedBranch; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
@@ -405,7 +406,7 @@ export function runtimeSubagents(supervisor?: SubagentSupervisor, key?: string, 
       } else if (cb.sessionEpoch === fleet.sessionEpoch) {
         if (cb.kind === "notice") counts.pendingCallbacks++;
         else if (cb.stage === "ready" || cb.stage === "sending") { counts.pendingCallbacks++; counts.pendingResultCallbacks++; }
-        else if (cb.snapshot && isTerminal(cb.snapshot.status) && (cb.stage === "reserved" || cb.stage === "substituted")) counts.settling++;
+        else if (cb.snapshot && isTerminal(cb.snapshot.status)) counts.settling++;
       }
     }
   }
@@ -523,7 +524,8 @@ export class SubagentSupervisor {
         { isIdle: () => !this.barrier.suspended && session.isIdle(), triggerTurn: () => session.triggerTurn() });
       this.barrier.bind({ configure: f => bridge.configure(frame => f(frame).flatMap(predecessor)),
         emit: frames => bridge.emit(frames.flatMap(predecessor)) }, () => session.branch(), () => session.activePersona(), session, {
-        pending: () => epoch === fleet.sessionEpoch && [...fleet.callbacks.values()].some(cb => "kind" in cb && cb.kind === "result"),
+        pending: () => epoch === fleet.sessionEpoch && [...fleet.callbacks.values()].some(cb =>
+          "kind" in cb ? cb.kind === "result" : cb.message.customType === "larva-subagent-result"),
         takeWake: () => {
           if (fleet.binding !== bound) return false;
           let wake = false;
@@ -533,7 +535,9 @@ export class SubagentSupervisor {
           }
           return wake;
         },
-        settle: (outcome, branch) => { if (fleet.binding === bound) this.settleCallbacks(outcome, branch); },
+        // Native Pi runs the extension's agent_settled handler before emitting
+        // this RPC frame. Never reconcile a second time against raw history.
+        settle: (outcome, branch) => { if (fleet.binding === bound && !bound.projection) this.settleCallbacks(outcome, branch); },
         resumed: () => { if (fleet.binding === bound) this.flushCallbacks(); },
       });
     } else this.barrier.unbind();
@@ -564,40 +568,50 @@ export class SubagentSupervisor {
       this.#fleet.activity.set(cached, this.#fleet.sequence);
     }
   }
-  /** Reconcile only at a native assistant settlement, never at tool return or wake. */
-  settleCallbacks(outcome: PiCallbackSettlement, branch?: PiSelectedBranch) {
+  /** A preview may release failed waits, but only final normal settlement retires results. */
+  settleCallbacks(outcome: PiCallbackSettlement | "preview", branch?: PiSelectedBranch) {
     const { callbacks, binding } = this.#fleet;
     if (!binding) return;
-    const results = [...callbacks.entries()].filter((entry): entry is [string, ResultCallback] => "kind" in entry[1] && entry[1].kind === "result");
-    if (!results.length) {
-      if (outcome === "normal") this.#deliver();
-      return;
+    const ids = new Set<string>();
+    for (const cb of callbacks.values()) if ("kind" in cb && cb.kind === "result") {
+      for (const [call, state] of cb.waits ?? []) if (state === "returned" && !call.signal?.aborted) ids.add(call.toolCallId);
     }
-    const ids = new Set(results.flatMap(([, cb]) => [...(cb.waits ?? [])]
-      .flatMap(([call, state]) => state === "returned" && !call.signal?.aborted ? [call.toolCallId] : [])));
-    const evidence = outcome === "normal" ? branchCallbackEvidence(branch?.() ?? selectedBranch(binding) ?? [], ids,
-      new Set(results.map(([id]) => id))) : undefined;
-    for (const [id, cb] of results) {
-      const s = cb.snapshot;
-      if (!s) continue;
-      if (cb.stage === "sending" || cb.stage === "committed" || cb.stage === "redriven") {
-        const row = evidence?.callbacks.get(id);
-        if (row?.task_id === s.task_id && row.run_epoch === s.run_epoch) callbacks.delete(id);
+    const evidence = outcome !== "abnormal" && callbacks.size ? branchCallbackEvidence(branch?.() ?? selectedBranch(binding) ?? [],
+      ids, new Set(callbacks.keys()), binding.projection) : undefined;
+    for (const [id, cb] of callbacks.entries()) {
+      const row = evidence?.callbacks.get(id);
+      if (!("kind" in cb)) {
+        const { customType, details } = cb.message;
+        if (outcome === "normal" && customType === "larva-subagent-result" && row && row.task_id === details.task_id && row.run_epoch === details.run_epoch) {
+          callbacks.delete(id);
+          this.#fleet.predecessorBarrier?.delivery(id, "delivered");
+        }
         continue;
       }
+      if (cb.kind !== "result" || !cb.snapshot) continue;
+      const s = cb.snapshot;
+      if (outcome === "normal" && row?.task_id === s.task_id && row.run_epoch === s.run_epoch) {
+        callbacks.delete(id);
+        continue;
+      }
+      if (evidence && binding.projection && (cb.stage === "committed" || cb.stage === "redriven") && !evidence.recorded.has(id)) cb.stage = "ready";
       for (const [call, state] of cb.waits ?? []) {
-        if (state === "active" && outcome === "normal") continue;
-        cb.waits?.delete(call);
+        if (state === "active" && outcome !== "abnormal") continue;
         const visible = evidence?.waits.get(call.toolCallId);
         const anchor = call.branchTip === undefined ? -1 : evidence?.entryIndices.get(call.branchTip);
         if (state !== "returned" || call.signal?.aborted || !visible || anchor === undefined || visible.index <= anchor
-            || !visible.rows.some(row => equivalentWaitRow(s, row) && (!s.cleanup_unconfirmed || (isRecord(row) && row.cleanup_unconfirmed === true)))) continue;
+            || !visible.rows.some(row => equivalentWaitRow(s, row) && (!s.cleanup_unconfirmed || (isRecord(row) && row.cleanup_unconfirmed === true)))) {
+          cb.waits?.delete(call);
+          continue;
+        }
+        if (outcome !== "normal") continue;
+        cb.waits?.clear();
         if (cb.stage === "reserved") cb.stage = "substituted"; // Cleanup still owns its independent final check.
         else callbacks.delete(id);
         break;
       }
     }
-    if (outcome === "normal") this.#deliver();
+    if (outcome !== "abnormal") this.#deliver();
     this.#notify();
   }
 
@@ -616,7 +630,7 @@ export class SubagentSupervisor {
         cb.sending = true;
         const finish = (settlement: void | "deferred" | "failed") => {
           if (fleet.callbacks.get(id) !== cb) return;
-          if (settlement === "deferred") delete cb.sending;
+          if (settlement === "deferred" || (binding.projection && cb.message.customType === "larva-subagent-result")) delete cb.sending;
           else {
             fleet.callbacks.delete(id);
             if (cb.message.customType === "larva-subagent-result") fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
@@ -642,8 +656,8 @@ export class SubagentSupervisor {
         if (fleet.closing || cb.sessionEpoch !== fleet.sessionEpoch) return;
         if (cb.kind === "result" && fleet.callbacks.get(id) === cb && cb.stage === "sending") {
           // A rejected transport may already have appended a native entry.
-          const recorded = !sent && (fleet.binding && selectedBranch(fleet.binding))?.some(e => isRecord(e)
-            && e.type === "custom_message" && e.customType === message.customType && isRecord(e.details) && e.details.callback_id === id);
+          const recorded = !sent && fleet.binding && branchCallbackEvidence(selectedBranch(fleet.binding) ?? [],
+            new Set(), new Set([id]), fleet.binding.projection).recorded.has(id);
           if (!sent && !recorded) cb.stage = "ready";
           else if (binding.childSession || binding.branch) cb.stage = "committed";
           else fleet.callbacks.delete(id);

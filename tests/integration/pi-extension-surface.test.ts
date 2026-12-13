@@ -2111,7 +2111,19 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     if (message.customType !== "larva-subagent-wake") host.entries.push({ type: "custom_message", ...message });
     if (options.triggerTurn) host.entries.push({ type: "message", message: { role: "assistant", stopReason: "stop" } });
   });
-  const consumedWake = (host: typeof oldHost) => host.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] });
+  const consumedWake = async (host: typeof oldHost, aborted = false) => {
+    const last = host.entries.at(-1);
+    if (last?.message?.role === "assistant") {
+      host.entries.forEach((entry, index) => entry.id ??= `entry-${index}`);
+      const messages = host.entries.flatMap(entry => entry.type === "custom_message" ? [{ ...entry, role: "custom" }] : []);
+      await host.emit("context_with_system", { messages });
+      await host.emit("before_provider_request", { payload: { messages } });
+      await host.emit("turn_end", { type: "turn_end", messageEntryId: last.id, outcome: "completed", toolResults: [], entries: [] });
+    }
+    const draft = await host.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] });
+    if (!draft) await host.emit("agent_settled", { aborted });
+    return draft;
+  };
   await oldHost.emit("session_start", { reason: "startup" });
   const originalSupervisor = bridgeHost[supervisorKey];
   assert.ok(originalSupervisor);
@@ -2224,6 +2236,7 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   });
   nextHost.setIdle(false);
   t.mock.timers.tick(1);
+  await Promise.resolve(); // An adopted predecessor publishes via the handover microtask.
   nextHost.setIdle(true);
   const alerts = nextHost.entries.filter(entry => entry.customType === "larva-subagent-alert");
   assert.deepEqual(alerts.map(entry => [entry.type, entry.data.run_epoch]), [["custom", concurrent.run_epoch]]);
@@ -2288,12 +2301,16 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     }
   }
   await rejectedAppend.promise;
-  const redrive = await consumedWake(nextHost);
+  const redrive = await nextHost.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] });
   assert.ok(redrive && typeof redrive === "object" && "entries" in redrive && Array.isArray(redrive.entries));
   assert.deepEqual(redrive.entries.map(entry => [entry.details.run_epoch, entry.details.status]), [[run_epoch, "cancelled"]]);
   assert.equal("continue" in redrive && redrive.continue, true);
   nextHost.entries.push(...redrive.entries, { type: "message", message: { role: "assistant", stopReason: "stop" } });
+  assert.equal(await consumedWake(nextHost, true), undefined);
+  assert.equal(runtimeQuery(nextHost.pi).subagents.inFlightTotal, 3, "late abort cannot retire the recorded result");
+  nextHost.entries.push({ type: "message", message: { role: "assistant", stopReason: "stop" } });
   assert.equal(await consumedWake(nextHost), undefined);
+  assert.equal(runtimeQuery(nextHost.pi).subagents.inFlightTotal, 2);
   assert.equal((await nextSupervisor.pinned(task_id, run_epoch)).output_state, "inline");
   await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
   assert.equal(nextHost.statuses.get("larva-subagents"), "🤖 1 · 1 ⚠");
@@ -2302,6 +2319,9 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const { details: mixed } = await mixedWait;
   assert.equal(mixed.ready, true);
   assert.deepEqual(mixed.runs.map((row: RunSnapshot) => [row.run_epoch, row.status]), [[retained.run_epoch, "success"], [concurrent.run_epoch, "running"]]);
+  // The mixed wait did not enter parent history. Release its reservation
+  // at an interrupted settlement, then consume the independent callback.
+  await nextHost.emit("agent_settled", { aborted: true });
   await delivered.promise;
   await consumedWake(nextHost);
   await assert.rejects(access(`${retained.task_id}.lock`), { code: "ENOENT" });
@@ -2371,6 +2391,8 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
     const args = { task_ids: [paused.task_id, missing], reason: "Cancel paused run\n界👩🏽‍💻 Context\nFinal line" };
     const cancelled = await runTool(nextHost, "_cancel", args);
     assert.equal(cancelled.details.results[0].outcome, "cleanup_unconfirmed");
+    assert.equal(runtimeQuery(nextHost.pi).subagents.inFlightTotal, 1, "unconsumed cleanup warning");
+    await consumedWake(nextHost);
     const counts = runtimeQuery(nextHost.pi, true).subagents;
     assert.deepEqual([counts.unconfirmedCleanup, counts.inFlightTotal, counts.activeRuns], [1, 0, []]);
     const view = nativeTool(nextHost, "larva_subagent_cancel", args, cancelled);
