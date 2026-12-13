@@ -167373,7 +167373,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.repair_pi_messages_container
     name: 'Repair: Support Pi Native pi-messages payload.context.messages Container
       in requestBodies ([R2], [P1])'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve `verify_runtime` blocking finding on\
       \ Pi 1.8.0's built-in `pi-messages` API (`R2`, `P1`: `DISPROVEN` in `/tmp/larva-review/verify_runtime.report.json`,\
@@ -167435,3 +167435,27 @@ phases:
     agent: software-engineer
     claimed_by: senior-engineer
     claimed_at: '2026-12-13T20:28:03.520246Z'
+    done_at: '2026-12-13T20:34:47.590319+00:00'
+    evidence: 'Committed on main at 76f900290f0e19922c13a63fe25bdbac84935d13 (0-byte
+      diff vs worktree commit; plugins/codex/dist/pi-extension.js regenerated under
+      physical checkout-local node_modules/ with zero ../../../node_modules/yaml/
+      labels).
+
+      Implemented payload.context.messages single-container correlation in src/pi-extension.ts:200-241:
+
+      - Recognizes Pi native pi-messages payload.context.messages while failing closed
+      on ambiguous multi-container payloads and rejecting non-source decoys.
+
+      Verified in isolated worktree after commit:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build && git diff --exit-code plugins/codex/ -> exit 0 (physical checkout-local
+      node_modules/)
+
+      - node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-rpc.test.ts
+      -> 69 passed, 0 failed, 0 skipped (including multi-container/decoy matrix and
+      both real Pi 1.8.0 pi-messages wait & callback regressions settling inFlightTotal
+      1 -> 0 with zero duplicate requests).
+
+      - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
