@@ -166763,7 +166763,7 @@ phases:
   - id: larva_0_9_wait_callback_settlement.consolidate_and_e2e
     name: 'Wave 3: Cross-Branch Consolidation, Controlled Real-Pi E2E Verification
       & Build/Codex Parity'
-    status: claimed
+    status: done
     description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
       Deliver:\n- Cross-Branch Seam Consolidation: Reconcile Wave 2A (`pi_wake_and_tools`)\
       \ and Wave 2B (`pi_ui_and_docs`) across `waitWithProgress` details -> `pi-message-views.ts`\
@@ -166827,6 +166827,30 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-13T18:07:58.541699Z'
+    done_at: '2026-12-13T18:26:46.503323+00:00'
+    evidence: 'Committed on main at 622bac8d4fcd1149aee7c9e165950dca4cf00acc (0-byte
+      diff vs worktree commit; plugins/codex/ clean).
+
+      Verified in isolated worktree after commit:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build -> exit 0
+
+      - git diff --exit-code plugins/codex/ -> exit 0
+
+      - node --test tests/unit/codex-ui-and-plugin.test.ts tests/integration/pi-extension-surface.test.ts
+      tests/integration/mcp-server-surface.test.ts tests/e2e/pi-subagents.test.ts
+      tests/e2e/pi-rpc.test.ts tests/e2e/codex-mcp.test.ts -> 133 passed, 0 failed,
+      3 skipped (optional Chromium tests skipped because LARVA_TEST_CHROME unset).
+
+      Controlled real-Pi 1.8.0 + local HTTP provider assertions verified actual provider
+      requests, persisted branch JSONL records, and per-item output content across
+      TUI/RPC/pi -p/JSON + MCP parity (wait output settlement & branch-visible substitution,
+      0ms & aborted-turn callback preservation, multi-epoch resume after reload, busy-parent
+      batch flush & pre-settle recovery, cross-target ask unblock, 3-hop barrier settlement
+      & middle-hop abort cleanup, slim Pi wait/status content vs detail="full" & MCP/panel
+      parity). Token and cost savings remain UNPROVEN.'
   - id: larva_0_9_wait_callback_settlement.verify_runtime
     name: 'Terminal Verification: Full Suite, Controlled Real-Pi Runtime & Clean-Package
       Smoke'
