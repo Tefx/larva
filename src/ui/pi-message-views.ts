@@ -155,26 +155,50 @@ function runView(view: Layout, run: Fields, id: string, wait: boolean, observedA
   const elapsed = end - Date.parse(str(run.started_at));
   const marker = paused ? "?" : failed ? "✗" : run.status === "success" ? "✓"
     : run.status === "cancelled" || run.status === "cancelling" || run.phase === "stall_suspected" ? "⚠" : "●";
-  view.label(wait ? marker : "", id, join(state, count(Number(run.tool_call_count ?? 0), "call"),
+  view.label(wait ? marker : "", id, join(wait ? `Execution: ${state}` : state, count(Number(run.tool_call_count ?? 0), "call"),
     wait && elapsed >= 0 && duration(Math.floor(elapsed / 1_000) * 1_000)), paused ? "warning" : failed ? "error" : "accent", " ");
+  if (wait) {
+    const output = human(run.output_state);
+    if (output) view.add(`Output: ${output}`, run.output_state === "delivery_failed" || run.output_state === "evicted" ? "warning" : "muted");
+    if (run.cleanup_unconfirmed === true) view.add("Cleanup unconfirmed", "warning");
+  }
   if (!wait && (run.model || run.thinking)) view.add(`Route: ${str(run.model) || "unknown"} (${str(run.thinking) || "unknown"})`, "muted", 0);
   const notes = [["Pending input", message(run.pending_input), "warning"],
     ["Error", message(run.error), "error"], ["Output diagnostic", message(run.output_diagnostic), "warning"]] as const;
   view.group(notes.filter(([, text]) => text), 1, ([label, text, color]) => view.add(`${label}: ${text}`, color, 1));
+  if (wait && isTerminal(run.status)) {
+    const artifact = valueLine("Full output artifact", fields(run.full_output_artifact).path);
+    const output = str(run.result_text ?? run.result_preview);
+    if (output) {
+      if (run.output_state === "artifactized") view.add("Preview — full output saved to artifact", "warning");
+      view.add(output, "text", 2);
+    }
+    if (artifact) {
+      view.add(artifact, "muted", 0);
+      view.add("Full output: /larva-subagent → Output", "muted", 0);
+    }
+  }
 }
 
 function fleetView(view: Layout, d: Fields, args: Fields, wait: boolean, partial: boolean, width: number) {
   const runs = rows(d.runs), disk = rows(d.disk_sessions), failures = rows(d.startup_failures);
-  const labels = subagentIdentities([...runs, ...disk].map(identity), width);
+  const ask = wait && isRecord(d.ask_unblock) ? d.ask_unblock : undefined;
+  const labels = subagentIdentities([...runs, ...disk, ...(ask ? [ask] : [])].map(identity), width);
   const active = runs.map((run, index) => ({ run, id: labels[index] }));
   const paused = active.filter(({ run }) => run.status === "awaiting_input");
   if (wait) {
     const mode = args.return_when === "any" || args.return_when === "first_error" ? args.return_when : "all";
     const ready = runs.filter(run => waitStatusMatches(run.status, mode)).length;
-    const awaitingInput = paused.length > 0 || d.awaiting_input === true;
-    const noErrors = !partial && d.ready === false && d.timed_out === false && !awaitingInput && runs.length > 0 && runs.every(run => isTerminal(run.status));
+    const awaitingInput = paused.length > 0 || d.awaiting_input === true || !!ask;
+    const noErrors = mode === "first_error" && !partial && d.ready === false && d.timed_out === false && !awaitingInput
+      && runs.length > 0 && runs.every(run => run.status === "success");
     view.add(join(partial && "Waiting…", args.timeout_ms === 0 && "Snapshot", d.ready === true && "Ready", d.timed_out === true && "Timed out",
-      awaitingInput && "Awaiting input", noErrors && "No errors", `${ready}/${runs.length} ready`), "warning");
+      awaitingInput && "Awaiting input", noErrors && "No errors", `${ready}/${runs.length} ready (execution)`), "warning");
+    if (ask) {
+      view.label("Question from outside wait targets", labels[runs.length + disk.length], "", "warning");
+      const question = message(ask.pending_input);
+      if (question) view.add(`Pending input: ${question}`, "warning", 1);
+    }
     const observedAt = Date.parse(str(d.observed_at));
     view.group([...paused, ...active.filter(({ run }) => run.status !== "awaiting_input")], 5,
       ({ run, id }) => runView(view, run, id, true, observedAt));

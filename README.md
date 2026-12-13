@@ -40,7 +40,7 @@ For a named file, its stem is the persona ID. Equivalent Markdown (`.md`) and JS
 
 In Pi and MCP, use `larva_subagent_send` to steer an active child or reply to a child paused in `awaiting_input`. A known but inactive session returns `LARVA_SESSION_NOT_ACTIVE`. Both consoles let you inspect pending input and cancel the paused run; neither provides a reply input.
 
-In native Pi, child questions and terminal results can wake the parent model. Progress reports and soft stall warnings appear as transcript cards without entering model context or interrupting a turn. By default the soft watchdog fires after half the hard silence deadline (30 minutes of 60); bounded child tools can defer only the inherited soft warning, not cancellation.
+In native Pi, child questions and terminal results can wake the parent model. A bounded `larva_subagent_wait` can deliver the terminal result instead of a separate callback. Prefer push to polling in interactive Pi; in `pi -p` or JSON mode, collect dependent results before exit. Progress reports and soft stall warnings appear as transcript cards without entering model context or interrupting a turn. By default the soft watchdog fires after half the hard silence deadline (30 minutes of 60); bounded child tools can defer only the inherited soft warning, not cancellation.
 
 Start with the [user guide](docs/guides/USER_GUIDE.md) or the [operator guide](docs/guides/USAGE.md). See the [documentation index](docs/README.md) for all guides and reference documents. The [0.9 architecture specification](design/larva-0.9-architecture.md) is the binding contract.
 

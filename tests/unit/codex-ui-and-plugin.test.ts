@@ -8,10 +8,10 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
-import { SessionManager, type ExtensionContext, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { setKittyProtocolActive, visibleWidth } from "@earendil-works/pi-tui";
+import { initTheme, SessionManager, ToolExecutionComponent, type ExtensionContext, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { getKeybindings, KeybindingsManager, setKeybindings, setKittyProtocolActive, visibleWidth } from "@earendil-works/pi-tui";
 import { inspectSubagentActivity, mcpActivityResult } from "../../src/activity/inspector.ts";
-import type { ActivityQuery, RunSnapshot, SubagentStatusToolInput } from "../../src/core/types.ts";
+import type { ActivityQuery, PiSubagentWaitOutput, RunSnapshot, SubagentStatusToolInput } from "../../src/core/types.ts";
 import { SubagentSupervisor } from "../../src/runtime/supervisor.ts";
 import { createMcpTools } from "../../src/surfaces/mcp-tools.ts";
 import { piToolRenderers } from "../../src/ui/pi-message-views.ts";
@@ -19,6 +19,7 @@ import { confirmPersonaSwitch } from "../../src/ui/pi-selector-tui.ts";
 import { openSubagentConsole } from "../../src/ui/pi-subagent-console-tui.ts";
 import { presentSubagentResult, terminalLines, terminalText } from "../../src/ui/pi-tui-chrome.ts";
 import { PersonaStore } from "../../src/store/persona-store.ts";
+import { writeOutputSnapshot } from "../../src/store/artifacts.ts";
 import { CODEX_PANEL_URI, renderCodexPanelHtml } from "../../src/ui/codex-panel-html.ts";
 import { CODEX_WIDGET_URI, renderCodexWidgetHtml } from "../../src/ui/codex-widget-html.ts";
 import { buildSearchMentionsOutput, CODEX_INITIALIZE_INSTRUCTIONS, CODEX_PERSONA_URI_TEMPLATE, parsePersonaResourceUri,
@@ -196,6 +197,83 @@ test("Pi strips terminal controls, keeps JSON-like results literal, and renders 
   const result = render({ isError: true, details: undefined, content: [{ type: "text", text: "\x1b[?25lInvalid query\nUse an exact handle." }] },
     { expanded: false, isPartial: false }, theme, {} as Context);
   assert.deepEqual(result.render(70), ["Invalid query", "Use an exact handle."]);
+});
+
+function waitCard(details: PiSubagentWaitOutput, isPartial = false) {
+  initTheme("dark");
+  const name = "larva_subagent_wait";
+  const args = { task_ids: details.runs.map(row => row.task_id), return_when: "any" };
+  const card = new ToolExecutionComponent(name, "wait-test", args, {}, piToolRenderers(name, "Wait"),
+    { requestRender() {} } as ConstructorParameters<typeof ToolExecutionComponent>[5], "/repo");
+  card.updateResult({ details, isError: false, content: [{ type: "text", text: "MODEL_ONLY_SENTINEL" }] }, isPartial);
+  return (width: number, expanded: boolean) => {
+    card.setExpanded(expanded);
+    const lines = card.render(width).slice(1); // Native Pi adds a spacer before its tool Box.
+    for (const line of lines) {
+      assert.equal(visibleWidth(line), width);
+      assert.doesNotMatch(line, /\x1b\[0?m|\x1b\[2J/);
+      assert.ok(line.isWellFormed());
+    }
+    const text = lines.map(line => terminalText(line).trim()).join("\n");
+    assert.doesNotMatch(text, /MODEL_ONLY_SENTINEL/);
+    return text;
+  };
+}
+
+test("Pi wait shows execution and all five output states, with expandable text and an artifact entrypoint", async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "larva-wait-view-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const priorKeys = getKeybindings();
+  const keys = new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+g" } });
+  setKeybindings(keys);
+  t.after(() => setKeybindings(priorKeys));
+  const inline = await writeOutputSnapshot(home, "界👩🏽‍💻 first\n\x1b[0msecond\n\x1b[mfinal inline line");
+  const artifact = await writeOutputSnapshot(home, "Artifact excerpt\n" + "word ".repeat(7_500) + "FILE_ONLY_TAIL");
+  const badOutput = await writeOutputSnapshot(home, "\uD800");
+  assert.ok(artifact.full_output_artifact);
+  const runs = [
+    run({ status: "success", phase: "success" }),
+    run({ task_id: second, status: "failed", phase: "failed", ...inline,
+      error: { code: "LARVA_CHILD_RUNTIME_FAILED", message: "Child stopped\nAdditional failure context" } }),
+    run({ task_id: "/example/sessions/c.jsonl", status: "success", phase: "success", ...artifact }),
+    run({ task_id: "/example/sessions/d.jsonl", status: "success", phase: "success", ...badOutput, cleanup_unconfirmed: true }),
+    run({ task_id: "/example/sessions/e.jsonl", status: "cancelled", phase: "cancelled", output_state: "evicted" }),
+  ];
+  const render = waitCard({ runs, ready: true, timed_out: true });
+  const compact = render(160, false), expanded = render(160, true);
+  assert.match(compact, /Ready · Timed out · 5\/5 ready \(execution\)/);
+  assert.match(compact, /Execution: success[^\n]*\nOutput: pending/);
+  assert.match(compact, /Execution: failed[^\n]*\nOutput: inline\nError: Child stopped\n界👩🏽‍💻 first\nsecond/);
+  assert.match(compact, /Output: artifactized\nPreview — full output saved to artifact\nArtifact excerpt/);
+  assert.match(compact, /Execution: success[^\n]*\nOutput: delivery failed\nCleanup unconfirmed\nOutput diagnostic: Output is not well-formed UTF-16\./);
+  assert.match(compact, /Execution: cancelled[^\n]*\nOutput: evicted/);
+  assert.match(compact, /ctrl\+g to expand/);
+  assert.doesNotMatch(compact, /final inline line|Additional failure context|Full output artifact/);
+  assert.match(expanded, /Additional failure context[\s\S]*final inline line/);
+  assert.ok(expanded.includes(`Full output artifact: ${artifact.full_output_artifact.path}`));
+  assert.match(expanded, /Full output: \/larva-subagent → Output/);
+  assert.doesNotMatch(expanded, /FILE_ONLY_TAIL|to expand/);
+  for (const width of [12, 3]) {
+    render(width, false);
+    render(width, true);
+  }
+});
+
+test("Pi wait renders a cross-target question separately from bound paused runs", () => {
+  const pending_input = { uplink_id: "ask-1", message: "Choose a fixture?\nUse the smaller one if possible.", created_at: "2026-01-01T00:00:04Z" };
+  const paused = run({ status: "awaiting_input", phase: "awaiting_input", pending_input: { ...pending_input, message: "Continue current review?" } });
+  const render = waitCard({ runs: [paused], ready: false, timed_out: false, awaiting_input: true,
+    ask_unblock: { task_id: second, run_epoch: "other", persona_id: "tester", pending_input } });
+  const compact = render(100, false);
+  assert.match(compact, /Awaiting input · 0\/1 ready/);
+  assert.match(compact, /Question from outside wait targets · tester #b\nPending input: Choose a fixture\?/);
+  assert.match(compact, /\? reviewer #a · Execution: awaiting input[^\n]*\nOutput: pending\nPending input: Continue current review\?/);
+  assert.match(compact, /… \(details(?:, .* to expand)?\)/);
+  assert.doesNotMatch(compact, /Use the smaller one/);
+  assert.match(render(100, true), /Use the smaller one/);
+  const partial = waitCard({ runs: [run()], ready: false, timed_out: false }, true)(100, false);
+  assert.match(partial, /Waiting… · 0\/1 ready[\s\S]*Execution: running[^\n]*\nOutput: pending/);
+  assert.doesNotMatch(partial, /… \(details|Awaiting input/);
 });
 
 test("Pi console aligns status badges and shows local start times and short run handles", async t => {

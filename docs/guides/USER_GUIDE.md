@@ -61,6 +61,10 @@ state any remaining uncertainty.
 
 Activate `coordinator` and ask it to delegate a review to `reviewer`. The child has its own Pi process, config capsule, and recorded transcript. Open `/larva-subagent` to monitor runs in **Summary**, **Output**, **Prompt**, **Timeline**, and **Metadata**. Use **Cancel** to stop a run or **Retry cleanup** when Larva could not confirm teardown. Leaving the console does not cancel a run.
 
+In interactive Pi, let results arrive without polling. If the parent needs a result before taking its next step, ask it to use a bounded `larva_subagent_wait`. A terminal row delivered by wait may replace the callback, so there may be no separate result card. Expand the wait card with Pi's tool-expansion shortcut to read the result or find its artifact. Use the console's **Output** tab for full artifact text.
+
+In `pi -p` or JSON mode, instruct the parent to obtain dependent results before it exits and report any timeout or pending question. Do not rely on a later callback after exit.
+
 ## Delegate from Codex
 
 Enable Larva Subagents from the local marketplace entry for `plugins/codex/`. The plugin ships its own MCP server but needs Pi available to launch children. Use the same `LARVA_HOME` as in the persona setup.
