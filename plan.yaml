@@ -166998,7 +166998,7 @@ phases:
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -167072,3 +167072,21 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-13T18:44:46.974087Z'
+    done_at: '2026-12-13T18:46:31.388012+00:00'
+    evidence: 'Committed on main at 6713c6e4daaca7abb5f50a220353d6383ac12a85 (only
+      plugins/codex/dist/mcp-server.mjs and plugins/codex/dist/pi-extension.js changed;
+      all 288 changed line pairs are ../../../node_modules/yaml/ -> node_modules/yaml/).
+
+      Verified in isolated worktree under physical checkout-local node_modules/:
+
+      - npm run typecheck -> exit 0
+
+      - npm run build -> exit 0
+
+      - git diff --exit-code plugins/codex/ -> exit 0
+
+      - node --test tests/e2e/codex-mcp.test.ts -> 7 passed, 0 failed, 2 optional
+      Chromium skips
+
+      - Verified zero ../../../node_modules/yaml/ labels and zero @earendil-works/pi-tui
+      references in .mjs bundles.'
