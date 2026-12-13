@@ -166917,6 +166917,7 @@ phases:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
+    - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     agent: integration-verifier
   - id: larva_0_9_wait_callback_settlement.verify_public_surface
     name: 'Terminal Verification: Clean-Room Black-Box Public Surface & Schema Parity'
@@ -166967,6 +166968,7 @@ phases:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
+    - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     agent: blind-tester
   - id: larva_0_9_wait_callback_settlement.gate
     name: Independent FULL Convergence Gate
@@ -167036,6 +167038,7 @@ phases:
     - larva_0_9_wait_callback_settlement.consolidate_and_e2e
     - larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
+    - larva_0_9_wait_callback_settlement.repair_f1_observation_point
     agent: gate-reviewer
   - id: larva_0_9_wait_callback_settlement.repair_codex_dist_labels
     name: 'Repair: Regenerate plugins/codex/dist Under Checkout-Local node_modules'
@@ -167254,3 +167257,81 @@ phases:
       hook-omitted-callback, before-settle-abort, callback-abort, normal settlement
       & recovery), bundled middle-hop recovery, and tagged v0.9.0 predecessor reload
       all passed.'
+  - id: larva_0_9_wait_callback_settlement.repair_f1_observation_point
+    name: 'Repair F1-OBSERVATION-POINT: Correlate requestBodies Strictly Against Model-Facing
+      Conversation Slots ([R2], [P1])'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve blocking DELTA gate finding `F1-OBSERVATION-POINT`\
+      \ (`R2`, `P1`: `DISPROVEN` in `/tmp/larva-review/gate.report.json`, bound to\
+      \ `git:1ff12c2fd492d711d0fcebe111c84045346e804d`) in `src/pi-extension.ts`:\n\
+      \  1. **Model-Facing Conversation-Slot Correlation (`projectedBodies` & `requestBodies`,\
+      \ `src/pi-extension.ts:163-201`)**: Retain source kind and correlation identity\
+      \ (wait `toolCallId` vs. result callback message) from `projectedBodies` into\
+      \ `requestBodies`, and correlate strictly against model-facing conversation\
+      \ slots (`payload.messages`, `payload.input`, `payload.contents`) across Pi's\
+      \ supported provider payload formats:\n     - Match `larva_subagent_wait` entries\
+      \ strictly against tool-result slots correlated by `toolCallId` (e.g., OpenAI\
+      \ Chat Completions `role: \"tool\"` with `tool_call_id`, OpenAI Responses `type:\
+      \ \"function_call_output\"` with `call_id`, Anthropic `role: \"user\"` content\
+      \ blocks with `type: \"tool_result\"` and `tool_use_id`, Google/Gemini `contents`\
+      \ tool-response parts correlated to the wait call).\n     - Match `larva-subagent-result`\
+      \ callback entries strictly against user/custom conversation message slots in\
+      \ `payload.messages`, `payload.input`, or `payload.contents`.\n     - Never\
+      \ match non-conversation or non-source slots (`metadata`, `prediction`, `system`,\
+      \ `developer`, `assistant`, or other-tool slots). Preserve public hooks only\
+      \ and `Fleet.callbacks` as the single obligation authority; do not widen the\
+      \ recorded `SCOPE_BOUNDARY_CLOSE` later-handler exclusion.\n  2. **Integration\
+      \ & Real-Pi 1.8.0 RPC Regression Closure**:\n     - Add integration tests in\
+      \ `tests/integration/pi-extension-surface.test.ts` exercising Pi's supported\
+      \ provider payload shapes (`payload.messages`, `payload.input`, `payload.contents`)\
+      \ and confirming non-conversation/non-source slots (`metadata.content`, `prediction.content`,\
+      \ `system`, `assistant`, mismatched-`toolCallId` tool-result slots) are rejected\
+      \ while valid slots corroborate delivery.\n     - Add real-Pi 1.8.0 RPC regressions\
+      \ in `tests/e2e/pi-rpc.test.ts` where an earlier public `before_provider_request`\
+      \ hook (loaded before Larva) replaces wait and callback model-facing bodies\
+      \ while preserving exact text in `metadata.content` and in `prediction.content`,\
+      \ asserting `inFlightTotal === 1`, subsequent eligible model-facing delivery\
+      \ with exact source evidence & single retirement after normal `agent_settled`\
+      \ (`inFlightTotal === 0`), and normal wait-substitution / callback-batching\
+      \ positive controls with zero extra turns.\n  3. **Codex Dist Artifact Parity**:\
+      \ Rebuild `plugins/codex/dist/**` under a physical checkout-local `node_modules/`\
+      \ layout (never a parent-worktree symlink) so `npm run build && git diff --exit-code\
+      \ plugins/codex/` exits 0 with `node_modules/yaml/` labels, zero `../../../node_modules/yaml/`\
+      \ labels, and zero `@earendil-works/pi-tui` references in `.mjs` bundles.\n\n\
+      Implementation Notes (Non-Binding):\n- Apply `dse-closure` across `projectedBodies`,\
+      \ `requestBodies`, `before_provider_request`, `turn_end`, and `agent_settled`\
+      \ in `src/pi-extension.ts` without introducing shadow queues, ACK protocols,\
+      \ model read-caches, global steering edits, or vendor-private hooks.\n- Inspect\
+      \ the installed Pi provider serializers in `node_modules/` to verify exact payload\
+      \ slot shapes across supported providers rather than relying on recursive full-payload\
+      \ walks.\n- Remove any temporary worktree-local `node_modules/` copy before\
+      \ committing.\n\nBoundary:\n- Owner: senior-engineer. Repo: /Users/tefx/Projects/larva\
+      \ only.\n- scope.allowed_paths: [\"src/pi-extension.ts\", \"tests/integration/pi-extension-surface.test.ts\"\
+      , \"tests/e2e/pi-rpc.test.ts\", \"plugins/codex/dist/**\"]\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"package.json\", \"tsconfig.json\"]\n- Constraints: Keep\
+      \ `src/core/**` pure; zero runtime npm dependencies; zero `@earendil-works/pi-tui`\
+      \ references in `src/{core,store,runtime,activity}/**` or `.mjs` bundles; strictly\
+      \ hermetic temp `LARVA_HOME` & `PI_CODING_AGENT_DIR` fixtures; zero host `~/.larva`\
+      \ or `~/.pi/agent/settings.json` mutation; no version bump, publish, or push.\n\
+      \nAdmit:\n- `npm run typecheck`, targeted `node --test` suites (`tests/integration/pi-extension-surface.test.ts`,\
+      \ `tests/e2e/pi-rpc.test.ts`), `npm run build`, and `git diff --exit-code plugins/codex/`\
+      \ (under physical checkout-local `node_modules/`) all pass on the committed\
+      \ tree, proving both `metadata.content` and `prediction.content` earlier-hook\
+      \ counterexamples preserve `inFlightTotal === 1`, subsequent eligible delivery\
+      \ retires once to `0`, and normal substitution/batching settle with zero extra\
+      \ turns.\n\nRecovery:\n- If any supported Pi provider payload format presents\
+      \ an ambiguity that prevents exact conversation-slot correlation within Pi's\
+      \ public Extension API, pause dependent work and raise an evidence-backed design\
+      \ objection with the minimal observed payload counterexample."
+    verification: npm run typecheck && node --test tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-rpc.test.ts && npm run build && git diff --exit-code plugins/codex/
+    refs:
+    - AGENTS.md
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - larva_0_9_wait_callback_settlement.repair_f1_settlement_evidence
+    agent: senior-engineer
