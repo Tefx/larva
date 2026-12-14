@@ -23,7 +23,7 @@ If doctor finds no valid personas in the selected home and detects `$HOME/.larva
 | Key | Values and defaults |
 | --- | --- |
 | `default_persona` | A persona ID or `null` (default). |
-| `switch_mode` | `manual`, `confirm` (default), `auto`, or `free`. |
+| `switch_mode` | Session default: `manual`, `confirm` (default), `auto`, or `free`. |
 | `confirm_timeout_ms` | `0` disables the timeout; otherwise 1,000–86,400,000 ms. Default 900,000 ms. |
 | `subagent.extension_sources` | Unique nonempty strings, default `[]`. Relative local paths resolve against `realpath(LARVA_HOME)`; `~/` expands and `pi-agent:` resolves against the base Pi agent directory. `builtin:`, `npm:`, `git:`, and URL sources are passed to Pi. |
 | `subagent.root_session_spawn` | `persona` (default) or `allow`. Applies only to native Pi at depth zero with an active persona. An explicit target allowlist still applies. |
@@ -32,6 +32,8 @@ If doctor finds no valid personas in the selected home and detects `$HOME/.larva
 | `subagent.stall_alert_ms` | Optional cap on the inherited soft alert; `0` disables it, otherwise 60,000–86,400,000 ms. Unset means half the run's hard silence deadline (30 minutes at the default 60-minute deadline). |
 | `gc.max_age_days` | Integer 1–3,650; default 30. |
 | `gc.max_bytes` | Optional combined session and artifact byte target, at least 1,048,576 bytes. |
+
+`--larva-mode` overrides any recorded session choice at launch. Use `/larva-mode <mode>` to record a choice across branches and resumes. `/reload` reads the new default only if there is no explicit choice. `/new` uses the default; `/fork` inherits the current mode. See [Pi persona switching](../reference/PI_AGENT_PERSONA_SWITCH_POLICY.md#startup-precedence) for handover recovery.
 
 For an inherited soft threshold, a bounded active `bash(timeout)` or `larva_subagent_wait(timeout_ms)` can defer the warning to its remaining budget plus 15 seconds, only if that delay is below the hard silence deadline. An explicit per-run `stall_alert_ms` overrides inheritance and tool deferral. In native Pi, reports and soft warnings appear on the transcript without waking the parent model; questions and terminal results can wake it. Prefer push in interactive Pi, with a bounded `larva_subagent_wait` for dependencies rather than repeated snapshots. For `pi -p` or JSON automation, collect dependent results before exit and handle timeouts or pending input explicitly. Use `larva_subagent_activity` when you need recorded diagnostics, not periodic status polling. See [Progress and settlement](../reference/PI_EXTENSION_ASYNC_SUBAGENTS.md#progress-and-settlement).
 

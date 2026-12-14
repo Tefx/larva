@@ -81,7 +81,7 @@ function assertChrome(frame: string, { divider = true } = {}) {
 
 // Drive the production extension through Pi's public callback surface. The fake
 // terminal implements only the host I/O boundary; SessionContext and PersonaStore are real.
-function tuiHost(workspace: string, peerBus?: EventEmitter) {
+function tuiHost(workspace: string, peerBus?: EventEmitter, sessionFile?: string) {
   const handlers = new Map<string, Function[]>();
   const tools = new Map<string, any>(), commands = new Map<string, any>(), shortcuts = new Map<string, any>();
   const renderers = new Map<string, Function>(), entryRenderers = new Map<string, EntryRenderer>();
@@ -108,7 +108,7 @@ function tuiHost(workspace: string, peerBus?: EventEmitter) {
   const ctx = {
     cwd: workspace, mode: "tui", hasUI: true, isIdle: () => idle, abort: () => { aborts++; }, get model() { return selectedModel; },
     modelRegistry: { find: (provider: string, id: string) => ({ provider, id, api: "openai-completions" }) },
-    sessionManager: { getSessionId: () => "test-session", getSessionFile: () => undefined, getBranch: () => entries },
+    sessionManager: { getSessionId: () => sessionFile ?? "test-session", getSessionFile: () => sessionFile, getBranch: () => entries },
     ui: {
       notify: (text: string) => notifications.push(text), setStatus: (k: string, v?: string) => { statuses.set(k, v); events.emit(`status:${k}`, v); },
       select: async (_: string, options: string[]) => options.find(option => option.startsWith("bob —")),
@@ -244,6 +244,28 @@ test("peer state is prompt-opaque, synchronous, and retains effective lease and 
   } finally { await f.emit("session_shutdown", { reason: "quit" }); }
 });
 
+test("fork handover is one-shot and bound to both session files and the replacement reason", async t => {
+  const { workspace, home } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  const parent = join(workspace, "parent.jsonl"), target = join(workspace, "fork.jsonl"), other = join(workspace, "other.jsonl");
+  for (const [reason, previousSessionFile, file] of [["resume", parent, target], ["new", parent, target],
+    ["fork", other, target], ["fork", parent, other]]) {
+    const source = tuiHost(workspace, undefined, parent);
+    larvaExtension(source.pi);
+    await source.emit("session_start", { reason: "startup" });
+    await source.commands.get("larva-mode").handler("free", source.ctx);
+    await source.emit("session_shutdown", { reason: "fork", targetSessionFile: target });
+    for (const [event, sessionFile] of [[{ reason, previousSessionFile }, file], [{ reason: "fork", previousSessionFile: parent }, target]] as const) {
+      const next = tuiHost(workspace, undefined, sessionFile);
+      larvaExtension(next.pi);
+      try {
+        await next.emit("session_start", event);
+        assert.equal(runtimeQuery(next.pi).switchMode, "confirm");
+      } finally { await next.emit("session_shutdown", { reason: "quit" }); }
+    }
+  }
+});
+
 test("launched-child initialization never projects a zero depth", async t => {
   const { home, workspace } = await fixture(t);
   t.after(isolateLarvaHome(home));
@@ -370,6 +392,16 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.equal(f.statuses.get("larva"), "🎭 bob ↩ alice");
     await f.emit("agent_settled");
     assert.equal(f.statuses.get("larva"), "🎭 alice");
+    const beforeAuto = f.entries.length;
+    const { result: auto } = await openConfirmation({ ...input, continue_task: false });
+    f.dialog().handleInput("3"); // Auto-borrow for this session.
+    assert.equal((await auto).details.persistent, false);
+    assert.equal(runtimeQuery(f.pi).switchMode, "auto");
+    await f.emit("agent_settled");
+    assert.equal(f.statuses.get("larva"), "🎭 alice");
+    f.entries.splice(beforeAuto);
+    await f.emit("session_tree");
+    assert.equal(runtimeQuery(f.pi).switchMode, "auto");
     const same = { ...input, persona_id: "alice" };
     const noOp = nativeTool(f, "larva_persona_switch", same, await execute("larva_persona_switch", same));
     assert.match(noOp.expanded, /Already active: alice/);
@@ -419,9 +451,12 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     assert.ok(f.notifications.some(message => message.startsWith("larva-persona:")));
     assert.ok(f.notifications.some(message => message.startsWith("larva-mode:")));
     assert.equal(await f.emit("before_agent_start", { messageType: "user", systemPrompt: "base" }), undefined, "do not freeze the native system prompt");
-    const first = await f.emit("context_with_system", { messages: [{ role: "system", content: "base", timestamp: 0 }] }) as { messages: SystemMessage[] };
+    const first = await f.emit("context_with_system", { messages: [{ role: "system", content: "base", timestamp: 0,
+      toolsAdded: f.pi.getActiveTools().map(name => ({ name })) }] }) as { messages: SystemMessage[] };
     const systemPrompt = getCurrentSystemPrompt(first.messages);
     assert.match(systemPrompt, /private prompt bob/);
+    assert.doesNotMatch(systemPrompt, /larva_persona_switch/);
+    assert.match(systemPrompt, /larva_subagent delegates a bounded task/);
     assert.equal(await f.emit("context_with_system", first), undefined, "fixed point must not add a second identity");
     let resolved: unknown;
     f.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt, reply: (value: unknown) => { resolved = value; } });
@@ -434,6 +469,9 @@ test("eight closed root Pi tools, visibility and stale invocation checks, native
     await f.emit("session_tree");
     assert.equal(f.statuses.get("larva"), "🎭 alice");
     assert.equal(f.ctx.model?.id, "chosen");
+    assert.equal(runtimeQuery(f.pi).switchMode, "manual");
+    assert.ok(!f.pi.getActiveTools().includes("larva_persona_switch"));
+    assert.equal((await execute("larva_persona_switch", input)).details.error.code, "LARVA_TOOL_DENIED");
     assert.equal(f.pi.getThinkingLevel(), "high");
     await f.commands.get("larva-mode").handler("free", f.ctx);
     const persistent = { persona_id: "bob", reason: "First\n界👩🏽‍💻 second\nFinal rationale" };
@@ -1612,7 +1650,13 @@ test("structured prompt projection preserves native section replay and a single 
     await f.commands.get("larva-persona").handler("alice", f.ctx);
     const stale = resolve("");
     await f.commands.get("larva-persona").handler("bob", f.ctx);
-    const head: SystemMessage = { role: "system", timestamp: 1, content: "", sections: { preamble: "Native preamble", tools: "Old tools", rules: "Rules\n " } };
+    const tool = (name: string, description = name) => ({ name, description, parameters: { type: "object" as const, properties: {} } });
+    const head: SystemMessage = { role: "system", timestamp: 1, content: "", sections: { preamble: "Native preamble", tools: "Old tools", rules: "Rules\n " },
+      toolsAdded: [tool("larva_persona_switch"), tool("larva_subagent")] };
+    assert.match(stale, /larva_persona_switch changes your active role.*larva_subagent delegates a bounded task/);
+    const hidden = await f.emit("context_with_system", { messages: [{ ...head, toolsAdded: [tool("larva_persona_switch")] }] }) as { messages: SystemMessage[] };
+    assert.match(getCurrentSystemPrompt(hidden.messages), /larva_persona_switch/);
+    assert.doesNotMatch(getCurrentSystemPrompt(hidden.messages), /larva_subagent/);
     const delta: SystemMessage = { role: "system", timestamp: 2, content: "Native delta",
       sections: { tools: "New tools", rules: null }, toolsRemoved: [{ name: "read" }] };
     for (const rest of [[], [delta], [delta, { ...delta, timestamp: 3, content: "", sections: { rules: "New rules" } }]]) {
@@ -1646,12 +1690,13 @@ test("structured prompt projection preserves native section replay and a single 
     f.pi.appendEntry("larva-active-persona-commit", { schema_version: 1, persona_id: null, spec_digest: null, source: "user" });
     await f.emit("session_tree");
     const stripped = await f.emit("context_with_system", { messages: [{ ...head, sections: { ...head.sections, larva_persona: stale } }] });
-    assert.deepEqual(stripped, { messages: [head] });
+    assert.deepEqual(stripped, { messages: [{ ...head, toolsAdded: [tool("larva_persona_switch")] },
+      { role: "system", content: "", toolsRemoved: [{ name: "larva_subagent" }], timestamp: 1 }] });
 
     await writeFile(join(home, "personas", "alice.json"), JSON.stringify(spec("alice", { tools: { allow: ["read", "write"], deny: ["write"] } })));
     f.refuseBaselineWrites();
     await f.commands.get("larva-persona").handler("alice", f.ctx);
-    const tool = (name: string, description = name) => ({ name, description, parameters: { type: "object" as const, properties: {} } });
+    assert.doesNotMatch(resolve(stale), /larva_persona_switch|larva_subagent/);
     const winning = tool("read", "winning declaration");
     const messages = [
       { ...head, toolsAdded: [tool("read", "stale declaration"), tool("write"), tool("larva_parent"), tool("larva_subagent"), tool("larva_persona_switch")] },
@@ -1659,6 +1704,7 @@ test("structured prompt projection preserves native section replay and a single 
     ];
     const projected = await f.emit("context_with_system", { messages }) as { messages: SystemMessage[] };
     assert.deepEqual(projected.messages.flatMap(message => message.toolsAdded ?? []), [winning]);
+    assert.doesNotMatch(getCurrentSystemPrompt(projected.messages), /larva_persona_switch|larva_subagent/);
     assert.deepEqual(projected.messages.at(-1)?.toolsRemoved?.map(({ name }) => name), ["write", "larva_parent", "larva_subagent", "larva_persona_switch"]);
     assert.equal(await f.emit("context_with_system", projected), undefined);
     assert.equal(await f.emit("before_provider_request", { payload: projected }), undefined);
@@ -2131,6 +2177,11 @@ export default pi => {
     assert.deepEqual(declarations.map(tools => [...new Set(tools.map(tool => tool.name))].sort()),
       [hideStatus ? [] : names, [], names, names, [], [], phase === "turn_end" ? names : [], names, names]);
     assert.ok(declarations.flat().every(tool => tool.strict === false));
+    for (const [i, request] of requests.entries()) {
+      const prompt = JSON.stringify(request.input ?? request.messages);
+      assert.equal(prompt.includes("larva_subagent delegates a bounded task"), declarations[i].some(t => t.name === "larva_subagent"),
+        `delegation guidance must follow declarations on request ${i}`);
+    }
     assert.equal(declarations[2].length, names.length, "first restored snapshot has exactly the native declarations");
     assert.deepEqual(snapshots.map(({ tools }) => tools.filter(name => SPAWN_TOOLS.has(name)).length),
       grants.map(granted => granted ? SPAWN_TOOLS.size : 0), "live tools refresh before send, even when the request is frozen");
@@ -2202,6 +2253,8 @@ test("Pi retires the bridge supervisor when a reload handover expires unclaimed"
   larvaExtension(f.pi);
   try {
     await f.emit("session_start", { reason: "startup" });
+    await f.commands.get("larva-mode").handler("free", f.ctx);
+    await writeFile(join(home, "config.json"), JSON.stringify({ switch_mode: "free", default_persona: "alice" }));
     const supervisor = bridgeHost[supervisorKey];
     assert.ok(supervisor instanceof SubagentSupervisor);
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -2213,6 +2266,24 @@ test("Pi retires the bridge supervisor when a reload handover expires unclaimed"
     t.mock.timers.tick(1);
     assert.equal(Object.hasOwn(process, supervisorKey), false);
     assert.equal(runtimeQuery(successor.pi).readiness, "initializing");
+    successor.entries.push(...f.entries);
+    const states: LarvaRuntimeStateV1[] = [];
+    f.events.on(changed, state => states.push(state));
+    await successor.emit("session_start", { reason: "reload" });
+    assert.equal(runtimeQuery(successor.pi).switchMode, "manual");
+    assert.equal(states.at(-1)?.switchMode, "manual");
+    assert.match(successor.statuses.get("larva")!, /⚠️ alice .*manual.*larva-mode/);
+    assert.ok(successor.notifications.some(text => /handover.*manual.*\/larva-mode/.test(text)));
+    assert.ok(!successor.pi.getActiveTools().includes("larva_persona_switch"));
+    assert.match(JSON.stringify(await successor.emit("tool_call", { toolName: "larva_persona_switch" })), /LARVA_TOOL_DENIED/);
+    await successor.emit("session_tree");
+    await successor.emit("session_shutdown", { reason: "reload" });
+    await successor.emit("session_start", { reason: "reload" });
+    assert.equal(runtimeQuery(successor.pi).switchMode, "manual");
+    await successor.commands.get("larva-mode").handler("confirm", successor.ctx);
+    assert.equal(runtimeQuery(successor.pi).switchMode, "confirm");
+    assert.equal(successor.statuses.get("larva"), "🎭 alice");
+    assert.ok(successor.pi.getActiveTools().includes("larva_persona_switch"));
     await successor.emit("session_shutdown", { reason: "quit" });
     assert.equal(runtimeQuery(f.pi), undefined);
   } finally {

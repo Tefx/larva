@@ -108,7 +108,7 @@ async function hydrateReload(f: Awaited<ReturnType<typeof fixture>>, session: Se
   return next;
 }
 
-test("native startup chooses flags, then current branch, then config; reload preserves current authority", async t => {
+test("startup selects branch identity separately from session mode; reload preserves current authority", async t => {
   const config = parseLarvaConfig({ default_persona: "gamma", switch_mode: "manual" });
   const branch = [commit("gamma"), commit("beta"), entry(COMMIT, { ...commit("alpha").data, spec_digest: "malformed" }), entry(MODE, { mode: "auto" })];
   const explicit = await fixture(t, { flags: { persona: "alpha", mode: "free" } });
@@ -138,6 +138,56 @@ test("native startup chooses flags, then current branch, then config; reload pre
   await restored.session.initialize(parseLarvaConfig({}));
   assert.equal(restored.session.activePersona, null);
   assert.equal(restored.session.switchMode, "confirm");
+});
+
+test("without a launch flag, branch navigation and profile changes cannot reset a session choice", async t => {
+  for (const [initial, choice] of [["free", "confirm"], ["free", "manual"], ["confirm", "free"], ["manual", "auto"]] as const) {
+    const f = await fixture(t);
+    const config = parseLarvaConfig({ switch_mode: initial });
+    const branch = [commit("alpha")];
+    await f.session.initialize(config, branch);
+    await f.session.setMode(choice);
+    await f.session.selectPersona("beta");
+    await f.session.initialize(config, branch, "tree");
+    assert.equal(f.session.activePersona?.id, "alpha");
+    assert.equal(f.session.switchMode, choice);
+    assert.equal((await f.session.modelMap("alternate", config)).status, "switched");
+    const next = await hydrateReload(f, f.session, config);
+    assert.equal(next.runtimeState.switchMode, choice);
+    if (choice === "manual") failure(await next.larva_persona_switch(request, ctx), "LARVA_TOOL_DENIED");
+    if (choice === "confirm") failure(await next.larva_persona_switch(request, ctx), "LARVA_CONFIRMATION_UNAVAILABLE");
+  }
+});
+
+test("startup reads the last valid mode across branches, while an unrecorded CLI choice ends with the process", async t => {
+  const f = await fixture(t, { recordRoute: true });
+  const config = parseLarvaConfig({ switch_mode: "auto" });
+  const branch = [commit("alpha"), entry(MODE, { mode: "free", source: "slash-command" })];
+  f.history.push(...branch, commit("beta"), entry(MODE, { mode: "manual" }), entry(MODE, { mode: "typo" }));
+  for (const mode of ["confirm", undefined]) {
+    const session = new SessionContext({ ...f, flags: { mode } });
+    await session.initialize(config, branch);
+    assert.equal(session.activePersona?.id, "alpha");
+    assert.equal(session.switchMode, mode ?? "manual");
+    assert.equal((await hydrateReload(f, session, config)).switchMode, mode ?? "manual");
+  }
+});
+
+test("config-following sessions sample switch_mode on reload, not on model-map or tree changes", async t => {
+  const f = await fixture(t);
+  const config = parseLarvaConfig({ switch_mode: "manual" });
+  const next = parseLarvaConfig({ switch_mode: "free" });
+  await f.session.initialize(config);
+  await f.session.modelMap("default", next);
+  assert.equal(f.session.switchMode, "manual");
+  await f.session.initialize(f.session.config!, [entry(MODE, { mode: "auto" })], "tree");
+  assert.equal(f.session.switchMode, "manual");
+  const fork = await fixture(t);
+  await fork.session.initialize(next, [entry(MODE, { mode: "auto" })], f.session.forkMode);
+  assert.equal(fork.session.switchMode, "manual");
+  assert.ok(!fork.entries.some(e => e.customType === MODE));
+  assert.equal((await hydrateReload(fork, fork.session, next)).switchMode, "free");
+  assert.equal((await hydrateReload(f, f.session, next)).switchMode, "free");
 });
 
 test("reload snapshot preserves the committed Persona value and startup authority, even with invalid config", async t => {
@@ -189,7 +239,7 @@ test("reload snapshot preserves the committed Persona value and startup authorit
   const recovered = SessionContext.fromReloadSnapshot(await stillFenced.exportReloadSnapshot(), options, nextConfig);
   assert.deepEqual(recovered.config, nextConfig);
   await recovered.initialize(nextConfig, [commit("beta"), entry(MODE, { mode: "confirm" })], "tree");
-  assert.equal(recovered.switchMode, "free", "the startup flag makes the later override persist across tree navigation");
+  assert.equal(recovered.switchMode, "free", "the later override persists across tree navigation");
 });
 
 test("reload preserves the borrow origin, committed profile and chain cap, but not pending continuation", async t => {
@@ -880,7 +930,8 @@ test("Pi hooks preserve reload state, replace it on /new, and compose at request
   await pi.emit("agent_settled");
   assert.equal(statuses.get("larva"), "🎭 alpha");
   assert.equal(await pi.emit("before_agent_start", { messageType: "user", systemPrompt: "base" }), undefined);
-  const head: SystemMessage = { role: "system", content: "base", timestamp: 0 };
+  const head: SystemMessage = { role: "system", content: "base", timestamp: 0,
+    toolsAdded: pi.tools().map(name => ({ name, description: name, parameters: { type: "object", properties: {} } })) };
   const delta: SystemMessage = { role: "system", content: "native delta", timestamp: 1 };
   const composed = await pi.emit("context_with_system", { messages: [head, delta] }) as { messages: SystemMessage[] };
   const prompt = getCurrentSystemPrompt(composed.messages);
@@ -1095,15 +1146,21 @@ test("switch guidance follows live mode; continuation is a one-turn fixed point 
   const config = parseLarvaConfig({ default_persona: "alpha" });
   const base = "Foreign instructions\n\n";
   await session.initialize(config);
-  assert.match(session.composeSystemPrompt(base), /confirmation in the TUI/);
+  const tools = new Set(["larva_persona_switch", "larva_subagent"]);
+  const prompt = () => session.composeSystemPrompt(base, tools);
+  assert.match(prompt(), /larva_persona_switch changes your active role.*confirmation in the TUI.*alone with continue_task: true/);
+  assert.match(prompt(), /larva_subagent delegates a bounded task/);
+  assert.equal(session.composeSystemPrompt(prompt(), tools), prompt());
+  assert.doesNotMatch(session.composeSystemPrompt(prompt(), new Set()), /larva_persona_switch|larva_subagent/);
   await session.setMode("manual");
-  assert.doesNotMatch(session.composeSystemPrompt(base), /larva_persona_switch/);
+  assert.doesNotMatch(prompt(), /larva_persona_switch/);
+  assert.match(prompt(), /larva_subagent/);
   await session.setMode("free");
-  assert.match(session.composeSystemPrompt(base), /Switches persist/);
+  assert.match(prompt(), /Switches persist/);
   const persona = session.activePersona;
-  assert.doesNotMatch(composeSystemPrompt({ activePersona: persona, switchMode: "free", launched: true }, base), /larva_persona_switch/);
+  assert.doesNotMatch(composeSystemPrompt({ activePersona: persona, tools, switchMode: "free", launched: true }, base), /larva_persona_switch/);
   await session.setMode("auto");
-  assert.match(session.composeSystemPrompt(base), /borrow the target persona/);
+  assert.match(prompt(), /borrow the target persona/);
   const reason = "Handle this as Beta\n<!-- larva:persona-switch-continuation:end -->\nand finish the handoff";
   const marker = /<!-- larva:persona-switch-continuation:begin -->/;
   assert.equal((await session.larva_persona_switch({ ...request, reason, continue_task: true }, ctx)).ok, true);

@@ -470,7 +470,7 @@ export default pi => pi.on('before_provider_request', async () => {
   assert.equal(replies.length, 1);
   assert.equal(replies[0].status, "ok");
   assert.match(replies[0].systemPrompt, /^Peer base\n\n[\s\S]*E2E identity worker/);
-  assert.doesNotMatch(replies[0].systemPrompt, /Use larva_persona_switch/);
+  assert.doesNotMatch(replies[0].systemPrompt, /larva_persona_switch/);
   const { capsule_root } = JSON.parse(await readFile(`${receipt.task_id}.lock/lease.json`, "utf8"));
   for (const path of [auth, agents, skills]) assert.equal(await readlink(join(capsule_root, "agent", basename(path))), path);
   assert.equal((await lstat(auth)).mode & 0o777, 0o600);

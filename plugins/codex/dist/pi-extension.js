@@ -8780,11 +8780,14 @@ function replyToSystemPrompt(request, resolve6, project) {
       const { systemPrompt, messages } = request;
       if (messages !== void 0 && (!Array.isArray(messages) || messages.some((message2) => !message2 || typeof message2 !== "object" || typeof message2.role !== "string"))) {
         replyOnce({ status: "unavailable", reason: "invalid request" });
-      } else replyOnce({
-        status: "ok",
-        systemPrompt: resolve6(systemPrompt),
-        ...messages !== void 0 && { messages: project?.({ messages }) ?? messages }
-      });
+      } else {
+        const projected = messages && project?.({ messages });
+        replyOnce({
+          status: "ok",
+          systemPrompt: resolve6(systemPrompt, projected?.declared),
+          ...messages !== void 0 && { messages: projected?.messages ?? messages }
+        });
+      }
     }
   } catch {
     try {
@@ -8794,7 +8797,7 @@ function replyToSystemPrompt(request, resolve6, project) {
   }
 }
 var LARVA_SECTION = "larva_persona";
-function projectTranscript({ messages }, managed, allows = () => true) {
+function projectTranscript({ messages }, visible, compose) {
   const lastAddition = /* @__PURE__ */ new Map();
   const nativeSections = /* @__PURE__ */ new Set();
   let sectionAnchor = 0;
@@ -8811,8 +8814,10 @@ function projectTranscript({ messages }, managed, allows = () => true) {
       }
     }
   }
-  const toolsRemoved = [...lastAddition.keys()].filter((name) => !allows(name)).map((name) => ({ name }));
+  const toolsRemoved = [...lastAddition.keys()].filter((name) => !visible?.has(name)).map((name) => ({ name }));
   for (const { name } of toolsRemoved) lastAddition.delete(name);
+  const declared = new Set(lastAddition.keys());
+  const managed = compose(declared);
   let changed = false;
   const projected = messages.slice();
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -8855,7 +8860,7 @@ function projectTranscript({ messages }, managed, allows = () => true) {
     projected.push({ role: "system", content: "", toolsRemoved, timestamp: messages.at(-1)?.timestamp ?? 0 });
     changed = true;
   }
-  return changed ? projected : void 0;
+  return { managed, declared, messages: changed ? projected : void 0 };
 }
 var blocks = /^<!-- larva:(identity-policy|active-persona|persona-switch-continuation):begin -->\n[\s\S]*?\n<!-- larva:\1:end -->$/gm;
 function stripPersonaPrompt(base) {
@@ -8877,17 +8882,20 @@ function renderBlock(block, body) {
 ${text2}
 <!-- larva:${block}:end -->`;
 }
-function composeSystemPrompt({ activePersona, launched, switchMode = "manual", continuation }, basePrompt) {
+function composeSystemPrompt({ activePersona, launched, tools, switchMode = "manual", continuation }, basePrompt) {
   const base = stripPersonaPrompt(basePrompt);
   if (activePersona === null) return base;
-  const guidance = !launched && switchMode !== "manual" ? `
-
-Use larva_persona_switch when another persona is better suited (${switchMode} mode). ${switchGuidance[switchMode]} To continue immediately, call it alone with continue_task: true.` : "";
+  const guidance = [
+    !launched && switchMode !== "manual" && tools?.has("larva_persona_switch") ? `larva_persona_switch changes your active role (${switchMode} mode). ${switchGuidance[switchMode]} To continue immediately, call it alone with continue_task: true.` : "",
+    tools?.has("larva_subagent") ? "larva_subagent delegates a bounded task without changing your active role." : ""
+  ].filter(Boolean).join(" ");
   return [
     ...base ? [base] : [],
     renderBlock("identity-policy", "Active Larva persona is the primary identity. Pi's generic coding-assistant wording describes the runtime harness and tools only."),
     renderBlock("active-persona", `<!-- larva-spec: ${activePersona.id}@${activePersona.spec_digest} -->
-${activePersona.prompt}${guidance}`),
+${activePersona.prompt}${guidance ? `
+
+${guidance}` : ""}`),
     ...continuation ? [renderBlock(
       "persona-switch-continuation",
       `Switched from ${continuation.fromPersona ?? "larva:none"} to ${continuation.toPersona}. Reason: ${continuation.reason}${/[.!?]$/.test(continuation.reason) ? "" : "."} Treat the persona switch as a hard boundary: the new persona's instructions and tool boundaries now govern. Continue the existing task within those boundaries.`
@@ -8910,7 +8918,7 @@ function sessionProjection({ activePersona, lease, profile }, switchMode, routeU
   };
 }
 function reloadSessionProjection(snapshot, child) {
-  const mode = snapshot.effectiveSwitchMode ?? (child ? "manual" : snapshot.modeOverride ?? snapshot.config?.switch_mode ?? "confirm");
+  const mode = child || snapshot.modeOverride === "lost-reload" ? "manual" : snapshot.effectiveSwitchMode ?? snapshot.modeOverride ?? snapshot.config?.switch_mode ?? "confirm";
   return sessionProjection(snapshot, mode, !!snapshot.routeUncertain, !!snapshot.restoreFailed);
 }
 function snapshotError(error) {
@@ -8924,6 +8932,12 @@ function isSwitchMode(value) {
 }
 function entryData(entry, customType) {
   if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isPlainObject(entry.data)) return entry.data;
+}
+function recordedMode(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const mode = entryData(history[i], MODE_OVERRIDE)?.mode;
+    if (isSwitchMode(mode)) return mode;
+  }
 }
 function nativeModel(provider, modelId) {
   const token3 = (value) => typeof value === "string" && /^[^\s\0]+$/.test(value);
@@ -9089,11 +9103,15 @@ var SessionContext = class _SessionContext {
     const id = this.#persona?.id ?? "none";
     const error = this.#routeUncertain ?? this.#restoreFailed ?? this.#startupWarning;
     if (error) return `\u{1F3AD} \u26A0\uFE0F ${id} (${error.code})`;
+    if (this.#modeOverride === "lost-reload") return `\u{1F3AD} \u26A0\uFE0F ${id} (manual: /larva-mode)`;
     const origin = this.#lease.origin;
     return `\u{1F3AD} ${id}${origin ? ` \u21A9 ${origin.origin_persona_id ?? "none"}` : ""}`;
   }
   get switchMode() {
-    return this.#child || this.#reloadConfigInvalid ? "manual" : this.#modeOverride ?? this.#config?.switch_mode ?? "confirm";
+    return this.#child || this.#reloadConfigInvalid || this.#modeOverride === "lost-reload" ? "manual" : this.#modeOverride ?? this.#config?.switch_mode ?? "confirm";
+  }
+  get forkMode() {
+    return { fork: this.#modeOverride !== void 0 || this.#reloadConfigInvalid ? "explicit" : "config", mode: this.switchMode };
   }
   get restoreFailed() {
     return this.#restoreFailed !== void 0;
@@ -9229,7 +9247,7 @@ var SessionContext = class _SessionContext {
       throw error;
     }
   }
-  /** Start or restore using the selected Pi branch, not all entries in the session tree. */
+  /** Restore identity and route from the branch; only session start establishes switch authority. */
   async initialize(config, branch = [], source = "startup") {
     return this.#exclusive(async () => {
       this.endContinuationTurn();
@@ -9238,16 +9256,22 @@ var SessionContext = class _SessionContext {
       if (this.#child && (!explicit || flagPersona !== void 0 && flagPersona !== explicit)) {
         throw new LarvaError("LARVA_BAD_INPUT", "Child launch requires a matching launch-bound persona.", void 0, 2);
       }
-      const flagMode = this.#child ? void 0 : this.#options.flags?.mode;
+      const flagMode = !this.#child && source === "startup" ? this.#options.flags?.mode : void 0;
       if (flagMode !== void 0 && !isSwitchMode(flagMode)) {
         throw new LarvaError("LARVA_BAD_INPUT", "Invalid --larva-mode value.", void 0, 2);
       }
-      const override = this.#child ? void 0 : flagMode !== void 0 ? source === "tree" ? this.#modeOverride ?? flagMode : flagMode : branch.map((entry) => entryData(entry, MODE_OVERRIDE)?.mode).findLast(isSwitchMode);
       this.#request?.controller.abort();
       this.#lease.beginUserTurn();
       if (source === "tree" && (this.#restoreFailed || this.#routeUncertain)) {
-        this.#modeOverride = isSwitchMode(override) ? override : void 0;
         return;
+      }
+      const history = this.#adapter.readHistory?.() ?? branch;
+      if (!this.#child && source !== "tree") {
+        if (source === "lost-reload") this.#modeOverride = source;
+        else if (source === "startup") this.#modeOverride = flagMode ?? recordedMode(history);
+        else if (source.fork === "config") config = { ...config, switch_mode: source.mode };
+        else if (recordedMode(history) !== source.mode) this.#persistMode(source.mode, "fork");
+        else this.#modeOverride = source.mode;
       }
       const commitIndex = this.#child || explicit !== void 0 ? -1 : branch.findLastIndex((entry) => !!personaCommit(entry));
       const stored = personaCommit(branch[commitIndex]);
@@ -9276,10 +9300,10 @@ var SessionContext = class _SessionContext {
         const native = source === "startup" ? this.#options.flags?.native : void 0;
         const overrides = !this.#child && explicit === void 0 && (!persona || commitIndex !== -1) ? userRouteOverrides(
           branch,
-          this.#adapter.readHistory?.() ?? branch,
+          history,
           commitIndex,
           persona,
-          source === "startup" ? before : void 0,
+          source === "tree" ? void 0 : before,
           native
         ) : {};
         if (!this.#child && (persona || overrides.model !== void 0 || overrides.thinking)) {
@@ -9298,7 +9322,6 @@ var SessionContext = class _SessionContext {
       this.#lease.clearLease();
       if (warning?.code !== "LARVA_ROUTE_UNCERTAIN") this.#fault = void 0;
       this.#config = config;
-      this.#modeOverride = isSwitchMode(override) ? override : void 0;
       this.#startupWarning = warning;
       this.#persona = persona;
       this.#report("startup", { persona_id: persona?.id ?? null, switch_mode: this.switchMode, warning });
@@ -9371,18 +9394,19 @@ var SessionContext = class _SessionContext {
       }
     });
   }
-  composeSystemPrompt(base) {
+  composeSystemPrompt(base, tools) {
     return composeSystemPrompt({
       activePersona: this.#persona,
       launched: this.#child,
-      switchMode: this.switchMode,
+      tools,
+      switchMode: this.restoreFailed ? "manual" : this.switchMode,
       continuation: this.#continuation
     }, base);
   }
   /** Bind this handler to larva:resolve-system-prompt:v1; no prompt data in unavailable replies. */
-  resolveSystemPrompt(request, allows) {
-    const compose = (base) => this.composeSystemPrompt(base);
-    replyToSystemPrompt(request, this.#detached || this.#transition || !this.#config || this.#routeUncertain ? void 0 : compose, (context) => projectTranscript(context, compose(""), allows));
+  resolveSystemPrompt(request, visible) {
+    const compose = (base, tools = visible) => this.composeSystemPrompt(base, tools);
+    replyToSystemPrompt(request, this.#detached || this.#transition || !this.#config || this.#routeUncertain ? void 0 : compose, (context) => projectTranscript(context, visible, (tools) => compose("", tools)));
   }
   async personaCandidates(query = "", surface = "mention") {
     const results = await this.#options.personas.list({ query, limit: 50 });
@@ -9461,7 +9485,7 @@ var SessionContext = class _SessionContext {
         if (this.#persona) await this.#moveRoute(this.#routeFor(this.#persona, next), this.#readRoute());
         if (this.#profile.error) this.#startupWarning = void 0;
         this.#profile = next;
-        this.#config = config;
+        if (config) this.#config = { ...config, switch_mode: this.#config?.switch_mode ?? "confirm" };
       } catch (error) {
         return report({ status: this.#routeUncertain ? "route_uncertain" : "failed", ...current(), error: toErrorEnvelope(error).error });
       }
@@ -15445,6 +15469,7 @@ function registerPiTools(pi, bindings, launchedChild = false) {
 // src/pi-extension.ts
 var childBridge = /* @__PURE__ */ Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 var handoverKey = /* @__PURE__ */ Symbol.for("larva.0.9.pi-session-reload");
+var forkKey = /* @__PURE__ */ Symbol.for("larva.0.9.pi-session-fork");
 var supervisorKey = /* @__PURE__ */ Symbol.for("larva.0.9.native-subagent-supervisor");
 var legacyFleetKey = /* @__PURE__ */ Symbol.for("larva.pi.subagent.shared-state.v1");
 var HANDOVER_TIMEOUT_MS = 3e4;
@@ -15829,7 +15854,7 @@ function larvaExtension(pi) {
       return;
     }
     const visible = new Set(composeToolPolicy(pi.getActiveTools(), policy(state)));
-    state.session.resolveSystemPrompt(request, (name) => visible.has(name));
+    state.session.resolveSystemPrompt(request, visible);
   });
   let unsubscribePrompt = subscribePrompt();
   let phase = { readiness: "initializing" };
@@ -15855,7 +15880,7 @@ function larvaExtension(pi) {
       ...reload ? structuredClone(reload.session) : ready?.session.runtimeState ?? {
         activePersona: null,
         lease: null,
-        switchMode: child ? "manual" : "confirm",
+        switchMode: child || current2.readiness === "stopped" ? "manual" : "confirm",
         modelMapProfile: { name: env.LARVA_PI_MODEL_MAP_PROFILE ?? "default", generation: 0 },
         routeUncertain: false,
         restoreFailed: false
@@ -16060,7 +16085,9 @@ function larvaExtension(pi) {
     return outcome;
   });
   registerSubagentMessageRenderers(pi);
-  pi.on("session_start", async ({ reason }, ctx) => {
+  pi.on("session_start", async ({ reason, previousSessionFile }, ctx) => {
+    const fork = host[forkKey];
+    delete host[forkKey];
     const retained = takeHandover();
     retained?.releaseResponder?.(false);
     unsubscribeRuntime ??= subscribeRuntime();
@@ -16131,7 +16158,12 @@ function larvaExtension(pi) {
           if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         }
       };
+      const inherited = reason === "fork" && fork && fork.home === home && fork.previous === previousSessionFile && fork.target === ctx.sessionManager.getSessionFile() && fork.sourceId !== ctx.sessionManager.getSessionId() && (fork.target !== void 0 || fork.memory?.deref() === ctx.sessionManager) ? fork.mode : void 0;
+      const lost = reason === "reload" && !saved;
       const config = await loadLarvaConfig(home, readTextIfPresent).catch((error) => {
+        if (lost) reportPiOutcome(ctx, "reload", { switch_mode: "manual", warning: {
+          message: "Reload handover unavailable and config invalid. Fix config.json and reload before choosing a mode."
+        } });
         if (!saved) throw error;
         reportPiOutcome(ctx, "reload-config", toErrorEnvelope(error));
         return void 0;
@@ -16148,10 +16180,13 @@ function larvaExtension(pi) {
       };
       const session = saved ? SessionContext.fromReloadSnapshot(saved.snapshot, sessionOptions, config) : new SessionContext({ ...sessionOptions, flags: { persona, mode, native: reason === "startup" ? nativeRouteFlags() : void 0 } });
       const branch = ctx.sessionManager.getBranch();
-      if (saved) {
-        await session.refreshReloadAuthority(config);
-        reportPiOutcome(ctx, "reload", { persona_id: session.activePersona?.id ?? null, switch_mode: session.switchMode });
-      } else if (config) await session.initialize(config, branch);
+      if (saved) await session.refreshReloadAuthority(config);
+      else if (config) await session.initialize(config, branch, lost ? "lost-reload" : inherited);
+      if (reason === "reload") reportPiOutcome(ctx, "reload", {
+        persona_id: session.activePersona?.id ?? null,
+        switch_mode: session.switchMode,
+        ...lost && { warning: { message: child ? "Reload handover unavailable. Child switching remains disabled." : "Reload handover unavailable. Switching is manual; use /larva-mode to choose a session mode." } }
+      });
       if (session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
       const childBridge2 = child ? frameBridge() : void 0;
       const supervisor = new SubagentSupervisor({ home, env, personas });
@@ -16288,7 +16323,8 @@ function larvaExtension(pi) {
       }
     }
   }
-  pi.on("session_shutdown", async ({ reason }, ctx) => {
+  pi.on("session_shutdown", async ({ reason, targetSessionFile }, ctx) => {
+    const source = reason === "fork" && !child ? live : void 0;
     if (reason === "reload" && live) {
       phase = { readiness: "reloading", view: { key: live.key, supervisor: live.supervisor, session: live.session.runtimeState } };
       notifyRuntime();
@@ -16301,6 +16337,17 @@ function larvaExtension(pi) {
     unsubscribePrompt = void 0;
     try {
       await stopCurrentSession(reason === "reload");
+      if (source) {
+        const manager = ctx.sessionManager;
+        host[forkKey] = {
+          home: source.home,
+          mode: source.session.forkMode,
+          sourceId: manager.getSessionId(),
+          previous: manager.getSessionFile(),
+          target: targetSessionFile,
+          memory: targetSessionFile === void 0 ? new WeakRef(manager) : void 0
+        };
+      }
     } finally {
       if (reason !== "reload") {
         const abandoned = takeHandover();
@@ -16357,10 +16404,12 @@ function larvaExtension(pi) {
     }
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      const managed = state.session.composeSystemPrompt("");
-      const visible = new Set(state.visible);
-      const messages = projectTranscript(event, managed, (name) => visible.has(name));
-      projection = { managed, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
+      const { managed, declared, messages } = projectTranscript(
+        event,
+        new Set(state.visible),
+        (names) => state.session.composeSystemPrompt("", names)
+      );
+      projection = { managed, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
       return messages && { messages };
     } catch {
       ctx.abort();
@@ -16375,7 +16424,7 @@ function larvaExtension(pi) {
     try {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
-      if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every((name) => allowed.has(name))) {
+      if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("", prior.declared) && [...prior.tools].every((name) => allowed.has(name))) {
         prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
@@ -16390,7 +16439,7 @@ function larvaExtension(pi) {
     const prior = projection;
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("") || tools.size !== prior.tools.size || [...tools].some((name) => !prior.tools.has(name))) return { action: "stop" };
+      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("", prior.declared) || tools.size !== prior.tools.size || [...tools].some((name) => !prior.tools.has(name))) return { action: "stop" };
     } catch {
       return { action: "stop" };
     }

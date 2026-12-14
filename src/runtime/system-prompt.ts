@@ -7,6 +7,7 @@ export type SwitchContinuation = { fromPersona: string | null; toPersona: string
 export type SystemPromptSnapshot = {
   activePersona: Pick<PersonaSpec, "id" | "spec_digest" | "prompt"> | null;
   launched?: boolean;
+  tools?: ReadonlySet<string>;
   switchMode?: SwitchMode;
   continuation?: SwitchContinuation;
 };
@@ -23,8 +24,8 @@ export type ResolveSystemPromptResult =
 // Pi's extension event can still carry host messages that convertToLlm will drop.
 type Transcript = { messages: (TranscriptContext["messages"][number] | AgentMessage)[] };
 type PromptRequest = { systemPrompt: string; messages?: Transcript["messages"] };
-export function replyToSystemPrompt(request: unknown, resolve?: (base: string) => string,
-  project?: (context: Transcript) => Transcript["messages"] | undefined): void {
+export function replyToSystemPrompt(request: unknown, resolve?: (base: string, declared?: ReadonlySet<string>) => string,
+  project?: (context: Transcript) => ReturnType<typeof projectTranscript>): void {
   if (typeof request !== "object" || request === null || !("reply" in request) || typeof request.reply !== "function") return;
   const { reply } = request;
   let replied = false;
@@ -42,8 +43,11 @@ export function replyToSystemPrompt(request: unknown, resolve?: (base: string) =
       if (messages !== undefined && (!Array.isArray(messages) || messages.some(message =>
           !message || typeof message !== "object" || typeof message.role !== "string"))) {
         replyOnce({ status: "unavailable", reason: "invalid request" });
-      } else replyOnce({ status: "ok", systemPrompt: resolve(systemPrompt),
-        ...(messages !== undefined && { messages: project?.({ messages }) ?? messages }) });
+      } else {
+        const projected = messages && project?.({ messages });
+        replyOnce({ status: "ok", systemPrompt: resolve(systemPrompt, projected?.declared),
+          ...(messages !== undefined && { messages: projected?.messages ?? messages }) });
+      }
     }
   } catch {
     try { replyOnce({ status: "unavailable", reason: "request unavailable" }); }
@@ -54,8 +58,8 @@ export function replyToSystemPrompt(request: unknown, resolve?: (base: string) =
 const LARVA_SECTION = "larva_persona";
 
 /** Project declarations before Pi chooses a wire representation. Never synthesize a grant. */
-export function projectTranscript({ messages }: Transcript, managed: string,
-  allows: (name: string) => boolean = () => true): Transcript["messages"] | undefined {
+export function projectTranscript({ messages }: Transcript, visible: ReadonlySet<string> | undefined,
+  compose: (declared: ReadonlySet<string>) => string) {
   const lastAddition = new Map<string, Tool>();
   const nativeSections = new Set<string>();
   let sectionAnchor = 0;
@@ -69,8 +73,11 @@ export function projectTranscript({ messages }: Transcript, managed: string,
       else if (!nativeSections.has(name)) { nativeSections.add(name); sectionAnchor = index; }
     }
   }
-  const toolsRemoved = [...lastAddition.keys()].filter(name => !allows(name)).map(name => ({ name }));
+  const toolsRemoved = [...lastAddition.keys()].filter(name => !visible?.has(name)).map(name => ({ name }));
   for (const { name } of toolsRemoved) lastAddition.delete(name);
+  // A late grant or hidden declaration is not a tool in this request.
+  const declared = new Set(lastAddition.keys());
+  const managed = compose(declared);
   // Walk backwards so even duplicate additions sharing one object retain only the final occurrence.
   let changed = false;
   const projected = messages.slice();
@@ -113,7 +120,7 @@ export function projectTranscript({ messages }: Transcript, managed: string,
     projected.push({ role: "system", content: "", toolsRemoved, timestamp: messages.at(-1)?.timestamp ?? 0 });
     changed = true;
   }
-  return changed ? projected : undefined;
+  return { managed, declared, messages: changed ? projected : undefined };
 }
 
 type Block = "identity-policy" | "active-persona" | "persona-switch-continuation";
@@ -140,15 +147,18 @@ function renderBlock(block: Block, body: string): string {
   return `<!-- larva:${block}:begin -->\n${text}\n<!-- larva:${block}:end -->`;
 }
 
-export function composeSystemPrompt({ activePersona, launched, switchMode = "manual", continuation }: SystemPromptSnapshot, basePrompt: string): string {
+export function composeSystemPrompt({ activePersona, launched, tools, switchMode = "manual", continuation }: SystemPromptSnapshot, basePrompt: string): string {
   const base = stripPersonaPrompt(basePrompt);
   if (activePersona === null) return base;
-  const guidance = !launched && switchMode !== "manual"
-    ? `\n\nUse larva_persona_switch when another persona is better suited (${switchMode} mode). ${switchGuidance[switchMode]} To continue immediately, call it alone with continue_task: true.` : "";
+  const guidance = [
+    !launched && switchMode !== "manual" && tools?.has("larva_persona_switch")
+      ? `larva_persona_switch changes your active role (${switchMode} mode). ${switchGuidance[switchMode]} To continue immediately, call it alone with continue_task: true.` : "",
+    tools?.has("larva_subagent") ? "larva_subagent delegates a bounded task without changing your active role." : "",
+  ].filter(Boolean).join(" ");
   return [
     ...(base ? [base] : []),
     renderBlock("identity-policy", "Active Larva persona is the primary identity. Pi's generic coding-assistant wording describes the runtime harness and tools only."),
-    renderBlock("active-persona", `<!-- larva-spec: ${activePersona.id}@${activePersona.spec_digest} -->\n${activePersona.prompt}${guidance}`),
+    renderBlock("active-persona", `<!-- larva-spec: ${activePersona.id}@${activePersona.spec_digest} -->\n${activePersona.prompt}${guidance ? `\n\n${guidance}` : ""}`),
     ...(continuation ? [renderBlock("persona-switch-continuation",
       `Switched from ${continuation.fromPersona ?? "larva:none"} to ${continuation.toPersona}. Reason: ${continuation.reason}${/[.!?]$/.test(continuation.reason) ? "" : "."} Treat the persona switch as a hard boundary: the new persona's instructions and tool boundaries now govern. Continue the existing task within those boundaries.`)] : []),
   ].join("\n\n");

@@ -4,11 +4,17 @@ A persona binds identity, prompt, model, thinking, tool policy, and spawn author
 
 ## Startup precedence
 
-Native Pi selects the first applicable identity: explicit `--larva-persona <id>`, the latest valid `larva-active-persona-commit` in restored session history, configured `default_persona`, then `larva:none`. An invalid or unavailable explicit persona exits `2` before prompting. Failure to activate a restored or configured default persona falls back to `larva:none` with a warning. Restore and session-tree navigation preserve genuine user model and thinking overrides made after the commit, not Larva's own borrow, profile, or rollback changes. Tree navigation also preserves the active model-map profile and unsettled restoration or routing latches.
+Native Pi selects the first applicable identity: explicit `--larva-persona <id>`, the latest valid `larva-active-persona-commit` on the selected branch, configured `default_persona`, then `larva:none`. An invalid or unavailable explicit persona exits `2` before prompting. Failure to activate a restored or configured default persona falls back to `larva:none` with a warning. Restore and session-tree navigation preserve genuine user model and thinking overrides made after the commit, not Larva's own borrow, profile, or rollback changes. Tree navigation also preserves the active model-map profile and unsettled restoration or routing latches.
 
-Switch mode comes from `--larva-mode`, a session-local override, `config.json`, or the default `confirm`, in that order. The startup flag survives `/reload` until `/larva-mode` changes it. In a Larva-launched child, the launch-bound identity and `manual` mode are authoritative on both spawn and resume. Resume verifies the recommitted identity and route before forwarding the task.
+Switch mode belongs to the whole session. At launch, `--larva-mode` wins over the last valid mode recorded anywhere in the session, then `config.json` and the default `confirm`. `/resume` uses the target session’s records, even those off the selected branch. A flag alone does not write a record and expires on process exit. `/larva-mode` and a successful **Auto-borrow for this session** record a new choice. `/tree`, compaction, persona changes, lease restoration, and `/larva-model-map` leave it unchanged.
 
-If `/reload` cannot read or validate `config.json`, Larva preserves the active persona, route, and stored mode override but fences the effective mode to `manual`. The fence survives consecutive invalid reloads, including their handover windows, until a valid reload restores normal precedence.
+`/new` starts from config. `/fork` inherits the source’s current mode even when the selected path predates the choice. Larva records an explicit choice on the fork if needed for resume, never on the parent. If the source follows config, so does the fork. `/reload` preserves explicit choices, including launch flags. Otherwise it picks up the new configured mode.
+
+If the reload handover is missing, expired, or mismatched, Larva warns and switches to `manual`, even if history or config says `free`. Inspect with `/larva-mode --status` and explicitly choose a mode with `/larva-mode <mode>` to recover. Another reload alone does not lift this restriction.
+
+In a Larva-launched child, the launch-bound identity and `manual` mode are authoritative on both spawn and resume. Resume verifies the recommitted identity and route before forwarding the task.
+
+With an intact handover, if `/reload` cannot read or validate `config.json`, Larva preserves the active persona, route, and stored mode override but fences the effective mode to `manual`. The fence survives consecutive invalid reloads, including their handover windows, until a valid reload restores normal precedence.
 
 ## Switch modes
 
@@ -38,6 +44,8 @@ Larva restores the lease at terminal turn settlement, not at an intermediate ass
 A failed restoration preserves current runtime state, reports `restore_failed`, and blocks further autonomous switching until manual persona selection.
 
 ## Tool admission
+
+The managed prompt describes `larva_persona_switch` as changing the active role and `larva_subagent` as delegating a bounded task without changing roles. Each description appears only when the tool is available; neither is a directive to route a particular task.
 
 Persona `tools.allow` narrows Pi's baseline tools (an empty list keeps the baseline). In Larva-launched children, `larva_parent` bypasses a nonempty allowlist; `tools.deny` still wins, including for `larva_parent`. Root sessions do not register `larva_parent`. Structural switch and spawn restrictions narrow the set further: `larva_subagent_send` shares the same spawn authority as the other subagent tools, while child uplinks through `larva_parent` do not require spawn authority. Both direct calls and nested `ctx.executeTool()` calls must pass persona policy, structural authority, and `route_uncertain` checks. Nested calls may use Pi's callable set even when a tool is not declared to the model at the top level; nesting does not bypass Larva's policy.
 

@@ -599,6 +599,13 @@ test("Pi RPC startup: explicit flags, restored branch, config, and fail-closed i
   const override = f.pi(["--session", sessionFile, "--larva-persona", "worker", "--larva-mode", "confirm"]);
   assert.deepEqual(await override.outcome(0, "startup"), identity("worker", "confirm"));
   assert.deepEqual(await override.route(), ["fixture", "worker", "off"]);
+  assert.equal((await override.rpc("clone")).cancelled, false);
+  const { sessionFile: copied } = await override.rpc("get_state");
+  assert.deepEqual(await override.command("/larva-mode"), { mode: "confirm" });
+  await override.rpc("switch_session", { sessionPath: sessionFile });
+  assert.deepEqual(await override.command("/larva-mode"), { mode: "free" }, "startup flags aren't recorded on the parent");
+  await override.rpc("switch_session", { sessionPath: copied });
+  assert.deepEqual(await override.command("/larva-mode"), { mode: "confirm" }, "the fork records inherited CLI authority");
   assert.equal((await override.close()).code, 0);
 
   await unlink(f.personaFile("parent"));
@@ -656,11 +663,80 @@ test("installed Pi accepts the non-reasoning medium default and preserves native
     const from = await pi.prompt("check native exclusions");
     const request = await f.provider(requests, "check native exclusions");
     assert.deepEqual((request.payload.tools ?? []).map((item: { function?: { name: string } }) => item.function?.name), names);
+    assert.doesNotMatch(JSON.stringify(request.payload.messages), /larva_persona_switch|larva_subagent/);
     request.reply("Native exclusions retained");
     await pi.settled(from);
     assert.equal((await pi.close()).code, 0);
   }
 }, { modelsOnly: true }));
+
+for (const memory of [false, true]) test(`Pi RPC ${memory ? "in-memory" : "persisted"} forks inherit session authority, not copied history`,
+  { timeout: 30_000 }, () => fixture(async f => {
+    const driver = join(f.host, "fork.mjs");
+    await writeFile(driver, `export default pi => {
+      pi.on('session_before_fork', ({ entryId }) => ({ cancel: entryId === 'cancel' }));
+      pi.on('session_before_compact', ({ preparation: { firstKeptEntryId, tokensBefore } }) =>
+        ({ compaction: { firstKeptEntryId, tokensBefore, summary: 'Earlier exchange' } }));
+    };`);
+    const settings = join(dirname(f.modelCatalog), "settings.json");
+    await writeFile(settings, JSON.stringify({ ...JSON.parse(await readFile(settings, "utf8")), compaction: { enabled: false, keepRecentTokens: 1 } }));
+    await f.config({ switch_mode: "confirm" });
+    const pi = f.pi(["-e", driver, "--larva-mode", "auto", ...(memory ? ["--no-session"] : [])]);
+    assert.deepEqual(await pi.outcome(0, "startup"), identity(null, "auto"));
+    const check = async (mode: string) => assert.deepEqual(await pi.command("/larva-mode"), { mode });
+    const turn = async (text: string) => {
+      const from = await pi.prompt(text);
+      (await f.provider(0, text)).reply(`Saved ${text}`);
+      await pi.settled(from);
+      const { messages } = await pi.rpc("get_fork_messages");
+      return messages.at(-1).entryId;
+    };
+    const early = await turn("before any mode entry");
+    await pi.command("/larva-mode free");
+    const stale = await turn("after free");
+    await pi.command("/larva-mode manual");
+    assert.equal((await pi.rpc("compact")).summary, "Earlier exchange");
+    await check("manual");
+    const { sessionFile: parent } = await pi.rpc("get_state");
+    assert.equal(parent === undefined, memory);
+    const original = memory ? undefined : await readFile(parent, "utf8");
+    assert.equal((await pi.rpc("fork", { entryId: "cancel" })).cancelled, true);
+    const failure = await pi.request({ type: "fork", entryId: "missing" });
+    assert.equal(failure.success, false);
+    await check("manual");
+    assert.equal((await pi.rpc("fork", { entryId: stale })).cancelled, false);
+    await check("manual");
+    const { sessionFile: fork } = await pi.rpc("get_state");
+    if (!memory) {
+      assert.notEqual(fork, parent);
+      assert.equal(await readFile(parent, "utf8"), original);
+      const modes = SessionManager.open(fork).getEntries().flatMap(e =>
+        e.type === "custom" && e.customType === "larva-agent-persona-switch-mode" ? [e.data] : []);
+      assert.deepEqual(modes, [{ mode: "free", source: "slash-command" }, { mode: "manual", source: "fork" }]);
+    }
+    if (!memory) {
+      await pi.rpc("new_session");
+      await check("confirm");
+      await pi.rpc("switch_session", { sessionPath: fork });
+      await check("manual");
+    }
+    await pi.command("/larva-mode auto");
+    assert.equal((await pi.rpc("fork", { entryId: early })).cancelled, false);
+    await check("auto");
+    if (!memory) {
+      await pi.rpc("switch_session", { sessionPath: parent });
+      await check("manual");
+    }
+    await pi.rpc("new_session");
+    await check("confirm");
+    const clean = await turn("config following");
+    await f.config({ switch_mode: "free" });
+    await pi.rpc("fork", { entryId: clean });
+    await check("confirm");
+    assert.deepEqual(await pi.reload(), identity(null, "free"));
+    await pi.rpc("new_session");
+    await check("free");
+  }));
 
 test("Pi RPC tree restores larva:none route overrides and retains explicit launch mode across reload", { timeout: 30_000 }, () => fixture(async f => {
   await f.config({ default_persona: null, switch_mode: "free" });
@@ -802,8 +878,25 @@ test("Pi RPC tree restores larva:none route overrides and retains explicit launc
   assert.deepEqual(await pi.route(), ["fixture", "leaf", "high"]);
   assert.equal((await pi.close()).code, 0);
   const cli = f.pi(["--session", sessionFile, "--model", "fixture/leaf", "--thinking", "minimal"]);
-  assert.deepEqual(await cli.outcome(0, "startup"), identity(null, "free"));
+  assert.deepEqual(await cli.outcome(0, "startup"), identity(null, "auto"), "last mode entry is off the selected branch");
   assert.deepEqual(await cli.route(), ["fixture", "leaf", "minimal"], "native startup keeps both CLI overrides");
+  assert.equal((await cli.close()).code, 0);
+
+  pi = f.pi(["-e", driver]);
+  assert.deepEqual(await pi.outcome(0, "startup"), identity(null, "free"));
+  const initial = await mark();
+  for (const choice of ["confirm", "manual"]) {
+    await pi.command(`/larva-mode ${choice}`);
+    await navigate(initial, choice === "confirm");
+    assert.deepEqual(await pi.command("/larva-mode"), { mode: choice });
+    assert.deepEqual(await pi.reload(), identity(null, choice));
+  }
+  await f.config({ switch_mode: "confirm" });
+  await pi.rpc("new_session");
+  const before = await mark();
+  await pi.command("/larva-mode free");
+  await navigate(before, true);
+  assert.deepEqual(await pi.reload(), identity(null, "free"));
 }, { modelsOnly: true }));
 
 test("Pi RPC PersonaLease: headless confirm, mixed batch rejection, named rebase, failure latch and free commit", { timeout: 30_000 }, () => fixture(async f => {

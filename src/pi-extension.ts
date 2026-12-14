@@ -26,6 +26,7 @@ import { terminalText } from "./ui/pi-tui-chrome.ts";
 
 const childBridge = Symbol.for("larva.pi.child-rpc-frame-preload.v1");
 const handoverKey = Symbol.for("larva.0.9.pi-session-reload");
+const forkKey = Symbol.for("larva.0.9.pi-session-fork");
 const supervisorKey = Symbol.for("larva.0.9.native-subagent-supervisor");
 const legacyFleetKey = Symbol.for("larva.pi.subagent.shared-state.v1");
 const HANDOVER_TIMEOUT_MS = 30_000;
@@ -51,6 +52,8 @@ type ProfileTransition = {
 const host = process as NodeJS.Process & {
   [handoverKey]?: ReloadRecord & { expiry?: NodeJS.Timeout; releaseResponder?: (expired: boolean) => void };
   [supervisorKey]?: SubagentSupervisor;
+  [forkKey]?: { home: string; mode: SessionContext["forkMode"]; previous?: string; target?: string;
+    sourceId: string; memory?: WeakRef<ExtensionContext["sessionManager"]> };
 };
 function retireSupervisor(supervisor: SubagentSupervisor) {
   if (host[supervisorKey] === supervisor) delete host[supervisorKey];
@@ -457,7 +460,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   let dispose: (() => void) | undefined;
   let selectingRoute = false;
   let uncertainModelEntry: string | undefined;
-  let projection: { managed: string; tools: Set<string>; bodies?: BodyProjection; requested?: Set<string> } | undefined;
+  let projection: { managed: string; declared: ReadonlySet<string>; tools: Set<string>; bodies?: BodyProjection; requested?: Set<string> } | undefined;
   const lastModelEntry = (ctx: ExtensionContext) => ctx.sessionManager.getBranch().findLast(entry => entry.type === "model_change");
   const reconcileRecordedModel = async (state: NonNullable<typeof live>, ctx: ExtensionContext) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -472,7 +475,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const state = live;
     if (!state) { replyToSystemPrompt(request); return; }
     const visible = new Set(composeToolPolicy(pi.getActiveTools(), policy(state)));
-    state.session.resolveSystemPrompt(request, name => visible.has(name));
+    state.session.resolveSystemPrompt(request, visible);
   });
   let unsubscribePrompt: (() => void) | undefined = subscribePrompt();
   type ReloadView = { key: string; supervisor: SubagentSupervisor; session: SessionContext["runtimeState"] };
@@ -492,7 +495,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const source = reload ?? ready;
     return { schemaVersion: 1, readiness: current.readiness, isLaunchedChild: child, subagentDepth,
       ...(reload ? structuredClone(reload.session) : ready?.session.runtimeState ?? { activePersona: null, lease: null,
-        switchMode: child ? "manual" : "confirm", modelMapProfile: { name: env.LARVA_PI_MODEL_MAP_PROFILE ?? "default", generation: 0 },
+        switchMode: child || current.readiness === "stopped" ? "manual" : "confirm", modelMapProfile: { name: env.LARVA_PI_MODEL_MAP_PROFILE ?? "default", generation: 0 },
         routeUncertain: false, restoreFailed: false }),
       subagents: runtimeSubagents(source?.supervisor, source?.key, details) };
   }
@@ -670,8 +673,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   });
   registerSubagentMessageRenderers(pi);
 
-  pi.on("session_start", async ({ reason }, ctx) => {
-    // Native /new, /resume and /fork can reuse this extension instance.
+  pi.on("session_start", async ({ reason, previousSessionFile }, ctx) => {
+    // Consume on the very next start, including unrelated replacements.
+    const fork = host[forkKey];
+    delete host[forkKey];
     const retained = takeHandover();
     retained?.releaseResponder?.(false);
     unsubscribeRuntime ??= subscribeRuntime();
@@ -734,7 +739,13 @@ export default function larvaExtension(pi: ExtensionAPI): void {
           if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         },
       };
+      const inherited = reason === "fork" && fork && fork.home === home && fork.previous === previousSessionFile &&
+        fork.target === ctx.sessionManager.getSessionFile() && fork.sourceId !== ctx.sessionManager.getSessionId() &&
+        (fork.target !== undefined || fork.memory?.deref() === ctx.sessionManager) ? fork.mode : undefined;
+      const lost = reason === "reload" && !saved;
       const config = await loadLarvaConfig(home, readTextIfPresent).catch(error => {
+        if (lost) reportPiOutcome(ctx, "reload", { switch_mode: "manual", warning: {
+          message: "Reload handover unavailable and config invalid. Fix config.json and reload before choosing a mode." } });
         if (!saved) throw error;
         reportPiOutcome(ctx, "reload-config", toErrorEnvelope(error));
         return undefined;
@@ -746,10 +757,13 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const session = saved ? SessionContext.fromReloadSnapshot(saved.snapshot, sessionOptions, config)
         : new SessionContext({ ...sessionOptions, flags: { persona, mode, native: reason === "startup" ? nativeRouteFlags() : undefined } });
       const branch = ctx.sessionManager.getBranch();
-      if (saved) {
-        await session.refreshReloadAuthority(config);
-        reportPiOutcome(ctx, "reload", { persona_id: session.activePersona?.id ?? null, switch_mode: session.switchMode });
-      } else if (config) await session.initialize(config, branch);
+      if (saved) await session.refreshReloadAuthority(config);
+      else if (config) await session.initialize(config, branch, lost ? "lost-reload" : inherited);
+      if (reason === "reload") reportPiOutcome(ctx, "reload", {
+        persona_id: session.activePersona?.id ?? null, switch_mode: session.switchMode,
+        ...(lost && { warning: { message: child ? "Reload handover unavailable. Child switching remains disabled."
+          : "Reload handover unavailable. Switching is manual; use /larva-mode to choose a session mode." } }),
+      });
       if (session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
       const childBridge = child ? frameBridge() : undefined;
       const supervisor = new SubagentSupervisor({ home, env, personas });
@@ -851,7 +865,9 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       }
     }
   }
-  pi.on("session_shutdown", async ({ reason }, ctx) => {
+  pi.on("session_shutdown", async ({ reason, targetSessionFile }, ctx) => {
+    // Before-fork is cancellable. Only shutdown commits Pi to replacement.
+    const source = reason === "fork" && !child ? live : undefined;
     if (reason === "reload" && live) {
       phase = { readiness: "reloading", view: { key: live.key, supervisor: live.supervisor, session: live.session.runtimeState } };
       notifyRuntime();
@@ -860,8 +876,16 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     }
     unsubscribePrompt?.();
     unsubscribePrompt = undefined;
-    try { await stopCurrentSession(reason === "reload"); }
-    finally {
+    try {
+      await stopCurrentSession(reason === "reload");
+      if (source) {
+        const manager = ctx.sessionManager;
+        // Pi reuses the manager only for in-memory forks; both file names are then absent.
+        host[forkKey] = { home: source.home, mode: source.session.forkMode, sourceId: manager.getSessionId(),
+          previous: manager.getSessionFile(), target: targetSessionFile,
+          memory: targetSessionFile === undefined ? new WeakRef(manager) : undefined };
+      }
+    } finally {
       if (reason !== "reload") {
         const abandoned = takeHandover();
         abandoned?.releaseResponder?.(false);
@@ -909,10 +933,9 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     if (!state || state.session.routeUncertain) { ctx.abort(); return; }
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      const managed = state.session.composeSystemPrompt("");
-      const visible = new Set(state.visible);
-      const messages = projectTranscript(event, managed, name => visible.has(name));
-      projection = { managed, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
+      const { managed, declared, messages } = projectTranscript(event, new Set(state.visible),
+        names => state.session.composeSystemPrompt("", names));
+      projection = { managed, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
       return messages && { messages };
     } catch { ctx.abort(); }
   });
@@ -923,7 +946,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
       if (state === live && prior === projection && !state.session.routeUncertain &&
-          prior.managed === state.session.composeSystemPrompt("") && [...prior.tools].every(name => allowed.has(name))) {
+          prior.managed === state.session.composeSystemPrompt("", prior.declared) && [...prior.tools].every(name => allowed.has(name))) {
         prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
@@ -937,7 +960,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const prior = projection;
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("") ||
+      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("", prior.declared) ||
           tools.size !== prior.tools.size || [...tools].some(name => !prior.tools.has(name))) return { action: "stop" };
     } catch { return { action: "stop" }; }
   });

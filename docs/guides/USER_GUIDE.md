@@ -46,6 +46,8 @@ Start with `pi --larva-persona reviewer`, or use `/larva-persona reviewer` in an
 
 The `🎭` badge shows the active persona, a temporary borrow and its origin, or a warning. The `🤖` badge shows running and cancelling subagent counts and is hidden when both are zero. Switch mode controls what the agent can do: `manual` leaves selection to the human, `confirm` asks in the TUI, `auto` allows a turn-scoped borrow, and `free` allows persistent switching.
 
+Switching changes the active role; delegation sends a bounded task to a separate agent. `/tree` can change the active persona without changing your switch permissions. `/fork` inherits the current mode, while `/new` uses the configured default. Explicit choices survive `/reload`. If Pi reports a lost handover, switching stays `manual` until you choose a mode with `/larva-mode`.
+
 To delegate, create a second persona with an explicit spawn allowlist. For example, save this as `coordinator.md`, update the route, and run `larva persona put coordinator.md`:
 
 ```markdown

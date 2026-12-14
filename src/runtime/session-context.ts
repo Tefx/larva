@@ -60,12 +60,15 @@ type ReloadError = Pick<LarvaError, "code" | "message" | "details" | "exitCode">
 type SessionFault = { kind: "restore_failed"; error: LarvaError }
   | { kind: "route_uncertain"; error: LarvaError; restoreFailed?: LarvaError };
 
+type ModeOverride = SwitchMode | "lost-reload";
+type ForkMode = { fork: "explicit" | "config"; mode: SwitchMode };
+
 export type SessionReloadSnapshot = {
   schema_version: 1;
   activePersona: PersonaSpec | null;
   config?: LarvaConfig;
   flags?: SessionOptions["flags"];
-  modeOverride?: SwitchMode;
+  modeOverride?: ModeOverride;
   effectiveSwitchMode: SwitchMode;
   lease: PersonaLease | null;
   autonomousChain: number;
@@ -85,7 +88,8 @@ function sessionProjection({ activePersona, lease, profile }: SessionProjectionS
 
 export function reloadSessionProjection(snapshot: SessionReloadSnapshot, child: boolean) {
   // A handover exported before effectiveSwitchMode existed can only supply the previous precedence inputs.
-  const mode = snapshot.effectiveSwitchMode ?? (child ? "manual" : snapshot.modeOverride ?? snapshot.config?.switch_mode ?? "confirm");
+  const mode = child || snapshot.modeOverride === "lost-reload" ? "manual"
+    : snapshot.effectiveSwitchMode ?? snapshot.modeOverride ?? snapshot.config?.switch_mode ?? "confirm";
   return sessionProjection(snapshot, mode, !!snapshot.routeUncertain, !!snapshot.restoreFailed);
 }
 
@@ -103,6 +107,13 @@ function isSwitchMode(value: unknown): value is SwitchMode {
 
 export function entryData(entry: unknown, customType: string): Record<string, unknown> | undefined {
   if (isRecord(entry) && entry.type === "custom" && entry.customType === customType && isPlainObject(entry.data)) return entry.data;
+}
+
+function recordedMode(history: readonly unknown[]): SwitchMode | undefined {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const mode = entryData(history[i], MODE_OVERRIDE)?.mode;
+    if (isSwitchMode(mode)) return mode;
+  }
 }
 
 function nativeModel(provider: unknown, modelId: unknown): ModelMapEntry | undefined {
@@ -232,7 +243,7 @@ export class SessionContext {
   #profile: ModelMapProfile & { error?: LarvaError } = { name: "default", generation: 0 };
   #config?: LarvaConfig;
   #reloadConfigInvalid = false;
-  #modeOverride?: SwitchMode;
+  #modeOverride?: ModeOverride;
   #startupWarning?: ErrorInfo;
   #continuation?: SwitchContinuation;
   #fault?: SessionFault;
@@ -286,11 +297,16 @@ export class SessionContext {
     const id = this.#persona?.id ?? "none";
     const error = this.#routeUncertain ?? this.#restoreFailed ?? this.#startupWarning;
     if (error) return `🎭 ⚠️ ${id} (${error.code})`;
+    if (this.#modeOverride === "lost-reload") return `🎭 ⚠️ ${id} (manual: /larva-mode)`;
     const origin = this.#lease.origin;
     return `🎭 ${id}${origin ? ` ↩ ${origin.origin_persona_id ?? "none"}` : ""}`;
   }
   get switchMode(): SwitchMode {
-    return this.#child || this.#reloadConfigInvalid ? "manual" : this.#modeOverride ?? this.#config?.switch_mode ?? "confirm";
+    return this.#child || this.#reloadConfigInvalid || this.#modeOverride === "lost-reload"
+      ? "manual" : this.#modeOverride ?? this.#config?.switch_mode ?? "confirm";
+  }
+  get forkMode(): ForkMode {
+    return { fork: this.#modeOverride !== undefined || this.#reloadConfigInvalid ? "explicit" : "config", mode: this.switchMode };
   }
   get restoreFailed(): boolean { return this.#restoreFailed !== undefined; }
   get routeUncertain(): boolean { return this.#routeUncertain !== undefined; }
@@ -324,7 +340,7 @@ export class SessionContext {
     });
   }
 
-  #persistMode(mode: SwitchMode, source: "slash-command" | "auto-borrow"): void {
+  #persistMode(mode: SwitchMode, source: "slash-command" | "auto-borrow" | "fork"): void {
     this.#adapter.appendEntry(MODE_OVERRIDE, { mode, source });
     this.#modeOverride = mode;
   }
@@ -425,8 +441,9 @@ export class SessionContext {
     }
   }
 
-  /** Start or restore using the selected Pi branch, not all entries in the session tree. */
-  async initialize(config: LarvaConfig, branch: readonly unknown[] = [], source: "startup" | "tree" = "startup"): Promise<void> {
+  /** Restore identity and route from the branch; only session start establishes switch authority. */
+  async initialize(config: LarvaConfig, branch: readonly unknown[] = [],
+    source: "startup" | "tree" | "lost-reload" | ForkMode = "startup"): Promise<void> {
     return this.#exclusive(async () => {
       this.endContinuationTurn();
       const flagPersona = source === "startup" || this.#child ? this.#options.flags?.persona?.trim() : undefined;
@@ -434,19 +451,23 @@ export class SessionContext {
       if (this.#child && (!explicit || (flagPersona !== undefined && flagPersona !== explicit))) {
         throw new LarvaError("LARVA_BAD_INPUT", "Child launch requires a matching launch-bound persona.", undefined, 2);
       }
-      const flagMode = this.#child ? undefined : this.#options.flags?.mode;
+      const flagMode = !this.#child && source === "startup" ? this.#options.flags?.mode : undefined;
       if (flagMode !== undefined && !isSwitchMode(flagMode)) {
         throw new LarvaError("LARVA_BAD_INPUT", "Invalid --larva-mode value.", undefined, 2);
       }
-      // A launch mode and subsequent explicit changes outlive branch navigation.
-      const override = this.#child ? undefined : flagMode !== undefined
-        ? (source === "tree" ? this.#modeOverride ?? flagMode : flagMode)
-        : branch.map(entry => entryData(entry, MODE_OVERRIDE)?.mode).findLast(isSwitchMode);
       this.#request?.controller.abort();
       this.#lease.beginUserTurn();
       if (source === "tree" && (this.#restoreFailed || this.#routeUncertain)) {
-        this.#modeOverride = isSwitchMode(override) ? override : undefined;
         return; // Branch navigation is not explicit recovery of an unverified route.
+      }
+      const history = this.#adapter.readHistory?.() ?? branch;
+      if (!this.#child && source !== "tree") {
+        if (source === "lost-reload") this.#modeOverride = source;
+        else if (source === "startup") this.#modeOverride = flagMode ?? recordedMode(history);
+        else if (source.fork === "config") config = { ...config, switch_mode: source.mode };
+        // A fork copies only a path, which can predate the source's latest choice.
+        else if (recordedMode(history) !== source.mode) this.#persistMode(source.mode, "fork");
+        else this.#modeOverride = source.mode;
       }
       const commitIndex = this.#child || explicit !== undefined ? -1 : branch.findLastIndex(entry => !!personaCommit(entry));
       const stored = personaCommit(branch[commitIndex]);
@@ -473,8 +494,8 @@ export class SessionContext {
         const before = this.#readRoute();
         const native = source === "startup" ? this.#options.flags?.native : undefined;
         const overrides = !this.#child && explicit === undefined && (!persona || commitIndex !== -1)
-          ? userRouteOverrides(branch, this.#adapter.readHistory?.() ?? branch, commitIndex, persona,
-            source === "startup" ? before : undefined, native) : {};
+          ? userRouteOverrides(branch, history, commitIndex, persona,
+            source === "tree" ? undefined : before, native) : {};
         if (!this.#child && (persona || overrides.model !== undefined || overrides.thinking)) {
           const target: RouteTarget = { ...(persona && this.#routeFor(persona)), ...overrides };
           // A model switch can reset thinking to a Pi default. Carry it over
@@ -494,7 +515,6 @@ export class SessionContext {
       this.#lease.clearLease();
       if (warning?.code !== "LARVA_ROUTE_UNCERTAIN") this.#fault = undefined;
       this.#config = config;
-      this.#modeOverride = isSwitchMode(override) ? override : undefined;
       this.#startupWarning = warning;
       this.#persona = persona;
       this.#report("startup", { persona_id: persona?.id ?? null, switch_mode: this.switchMode, warning });
@@ -572,16 +592,16 @@ export class SessionContext {
     });
   }
 
-  composeSystemPrompt(base: string): string {
-    return composeSystemPrompt({ activePersona: this.#persona, launched: this.#child,
-      switchMode: this.switchMode, continuation: this.#continuation }, base);
+  composeSystemPrompt(base: string, tools?: ReadonlySet<string>): string {
+    return composeSystemPrompt({ activePersona: this.#persona, launched: this.#child, tools,
+      switchMode: this.restoreFailed ? "manual" : this.switchMode, continuation: this.#continuation }, base);
   }
 
   /** Bind this handler to larva:resolve-system-prompt:v1; no prompt data in unavailable replies. */
-  resolveSystemPrompt(request: unknown, allows?: (name: string) => boolean): void {
-    const compose = (base: string) => this.composeSystemPrompt(base);
+  resolveSystemPrompt(request: unknown, visible?: ReadonlySet<string>): void {
+    const compose = (base: string, tools = visible) => this.composeSystemPrompt(base, tools);
     replyToSystemPrompt(request, this.#detached || this.#transition || !this.#config || this.#routeUncertain
-      ? undefined : compose, context => projectTranscript(context, compose(""), allows));
+      ? undefined : compose, context => projectTranscript(context, visible, tools => compose("", tools)));
   }
 
   async personaCandidates(query = "", surface: "mention" | "command" = "mention") {
@@ -660,7 +680,8 @@ export class SessionContext {
         if (this.#persona) await this.#moveRoute(this.#routeFor(this.#persona, next), this.#readRoute());
         if (this.#profile.error) this.#startupWarning = undefined;
         this.#profile = next;
-        this.#config = config;
+        // Reloading a model map is not a switch-mode authorization event.
+        if (config) this.#config = { ...config, switch_mode: this.#config?.switch_mode ?? "confirm" };
       } catch (error) {
         return report({ status: this.#routeUncertain ? "route_uncertain" : "failed", ...current(), error: toErrorEnvelope(error).error });
       }
