@@ -1,4 +1,4 @@
-# Larva 0.9.1
+# Larva 0.10.0
 
 Larva stores reusable agent personas and runs isolated [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) processes. A persona describes the agent's instructions, model, thinking level, tool policy, and authority to launch subagents. Use Larva inside Pi to select a persona or delegate work, or connect an external MCP host such as Codex to launch and supervise Pi children.
 
@@ -7,8 +7,8 @@ Larva stores reusable agent personas and runs isolated [Pi](https://www.npmjs.co
 Install Pi and the Larva CLI with npm, then install the Larva package in Pi to enable its native extension:
 
 ```sh
-npm install -g @earendil-works/pi-coding-agent pi-larva@0.9.1
-pi install npm:pi-larva@0.9.1
+npm install -g @earendil-works/pi-coding-agent pi-larva@0.10.0
+pi install npm:pi-larva@0.10.0
 ```
 
 Larva uses one `LARVA_HOME` for persona definitions, configuration, and managed session state. It defaults to `$HOME/.larva`. Save this example as `reviewer.md`, replacing `provider/model-id` with a route configured in Pi:

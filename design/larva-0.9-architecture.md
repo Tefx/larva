@@ -244,7 +244,7 @@ Commands `1–5`, `7`, and `8` emit concise human-readable summaries/tables when
 ### 3.5 Packaging, Single-File Bundles, Codex Distribution, and CI Contract
 
 1. **Single Package & Single Version Authority**:
-   - Root `package.json` owns `"name": "pi-larva"`, `"version": "0.9.x"` (current `"0.9.1"`), `"type": "module"`, `"bin": { "larva": "./dist/cli.mjs" }`, `"pi": { "extensions": ["./dist/pi-extension.js"] }`, `"files": ["dist/", "README.md", "LICENSE"]`, and `"peerDependencies": { "@earendil-works/pi-tui": "*" }`.
+   - Root `package.json` owns `"name": "pi-larva"`, `"version": "0.10.x"` (current `"0.10.0"`), `"type": "module"`, `"bin": { "larva": "./dist/cli.mjs" }`, `"pi": { "extensions": ["./dist/pi-extension.js"] }`, `"files": ["dist/", "README.md", "LICENSE"]`, and `"peerDependencies": { "@earendil-works/pi-tui": "*" }`.
    - Build-time constant injection populates the version from root `package.json` into `dist/cli.mjs`, `dist/mcp-server.mjs`, and `plugins/codex/.codex-plugin/plugin.json`.
 2. **Self-Contained Precompiled Bundles (No Shared Chunks, Zero `node_modules` Type-Stripping)**:
    - Each runtime entrypoint is bundled (`splitting: false`, pure ESM, bundling pure-JS YAML frontmatter parsing so zero runtime npm `dependencies` are required; externalizing only `node:*` builtins, plus `@earendil-works/pi-tui` in `pi-extension.js` only):
