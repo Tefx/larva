@@ -54,6 +54,8 @@ Store the default map in `model-map.json` and a named map such as `work` in `mod
 
 Entries are closed. Keys and values are nonempty and whitespace-free, except `to_model_id_prefix` may be empty. Duplicate `from_prefix` values are invalid. An exact route wins over the longest matching prefix; if neither matches, Larva uses the literal route. Run `larva doctor --profile work` to check the named profile and `/larva-model-map work` in Pi to select it. Use `/larva-model-map --status` to inspect the active profile and generation; `/larva-model-map status` selects `model-map.status.json` if it exists.
 
+For either Pi or MCP, omit `model` on `larva_subagent` unless there is a compelling reason to override the Persona's declared model. An explicit `provider/model_id` goes through the same model map and applies only to that spawn or cold resume. Persona permissions and thinking policy still apply. On resume, a different provider can receive the recorded conversation history; the caller assumes compatibility, quality, cost, and data exposure risks. Later runs without an override use the current Persona default.
+
 ## Configure an external MCP host
 
 Register `larva mcp` as a stdio server and pass the same `LARVA_HOME` and Pi provider environment to it. For Codex, the `plugins/codex/` marketplace plugin supplies its own server. Set `LARVA_MCP_PARENT_PERSONA` when you want a default parent identity to restrict root-level delegation; an explicit per-call `parent_persona_id` takes precedence. With neither set, the external host grants root-level spawn authority.

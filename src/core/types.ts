@@ -289,6 +289,7 @@ export type SubagentToolInput = {
   persona_id: string;
   task: string;
   task_id?: string;
+  model?: string;
   cwd?: string;
   no_progress_timeout_ms?: number;
   stall_alert_ms?: number;

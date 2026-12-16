@@ -32,7 +32,7 @@ import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const argv = process.argv.slice(2), arg = key => argv[argv.indexOf(key) + 1];
 const id = arg('--session'), persona_id = arg('--larva-persona');
-const provider = arg('--provider'), model = arg('--model');
+let provider = arg('--provider'), model = arg('--model'), thinking = arg('--thinking');
 try { writeFileSync(id, JSON.stringify({type:'session', version:3, cwd:process.cwd(), id:'fixture'})+'\\n',{flag:'wx'}); }
 catch (e) { if (e.code !== 'EEXIST') throw e; }
 writeFileSync(id+'.pid', String(process.pid));
@@ -50,8 +50,10 @@ createInterface({input:process.stdin}).on('line', line => {
   const q = JSON.parse(line);
   switch (q.type) {
     case 'set_steering_mode': steeringMode = q.mode; return reply(q);
-    case 'get_state': return reply(q, {model:{provider,id:model}, sessionFile:id, persona_id, thinkingLevel:arg('--thinking'), steeringMode});
-    case 'switch_session': return reply(q, {cancelled:false});
+    case 'get_state': return reply(q, {model:{provider,id:model}, sessionFile:id, persona_id, thinkingLevel:thinking, steeringMode});
+    case 'switch_session': provider = 'historical'; model = 'previous'; thinking = 'high'; return reply(q, {cancelled:false});
+    case 'set_model': provider = q.provider; model = q.modelId; return reply(q);
+    case 'set_thinking_level': thinking = q.level; return reply(q);
     case 'prompt':
       if (q.streamingBehavior) return reply(q, {disposition:'queued'});
       task = q.message; reply(q, {disposition:'started'});
@@ -726,6 +728,16 @@ test("MCP roots bridge uses the initiating framing and requires one usable works
     const schema = tools.find((tool: { name: string }) => tool.name === "larva_subagent_status").inputSchema;
     const validator = compile(schema);
     const { task_id } = terminal;
+    const spawnSchema = tools.find((tool: { name: string }) => tool.name === "larva_subagent").inputSchema;
+    const override = { ...input, task_id, task: "complete-overridden", model: "other/org/model", wait_for_completion: true };
+    assert.ok(compile(spawnSchema).check(override));
+    const settle = () => c.call("larva_subagent_cancel", { task_ids: [task_id], reason: "Join child cleanup before resume" });
+    await settle();
+    const resumed = await c.call("larva_subagent", override);
+    assert.equal(resumed.isError, false, JSON.stringify(resumed));
+    assert.equal((await c.call("larva_subagent_status", { task_id })).structuredContent.runs[0].model, override.model);
+    const send = await c.call("larva_subagent_send", { task_id, message: "Reject stray model", model: override.model });
+    assert.equal(send.structuredContent.error.code, "LARVA_BAD_INPUT");
     const statusCases = [
       [{ task_id, scope: "recent" }, false], [{ task_id, limit: 1 }, false], [{ task_id, detail: "full" }, false],
       [{ task_id }, true], [{ scope: "recent", limit: 1 }, true],

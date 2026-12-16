@@ -543,6 +543,45 @@ test("external-cache MCP uses singleton roots, recorded resume cwd and contained
   assert.equal((await mcp.close()).code, 0);
 }, { aliasedHome: true }));
 
+test("packaged MCP cold resume verifies a cross-provider override and then returns to the Persona route", { timeout: 30_000 }, () => fixture(async f => {
+  const personaPath = f.personaFile("worker");
+  await writeFile(personaPath, JSON.stringify({ ...JSON.parse(await readFile(personaPath, "utf8")), thinking: "high" }));
+  const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));
+  catalog.providers["provider-a"].models[0].reasoning = false;
+  await writeFile(f.modelCatalog, JSON.stringify(catalog));
+  await writeFile(join(f.home, "model-map.json"), JSON.stringify({ models: {
+    "fixture/worker": { provider: "fixture", model_id: "mapped-worker" },
+    "explicit/alias": { provider: "provider-a", model_id: "model-a" },
+  } }));
+  const mcp = f.mcp();
+  await mcp.initialize();
+  const run = async (args: object, task: string, model: string, thinking: string, history?: string) => {
+    const from = f.requests.length;
+    const accepted = await mcp.ok(spawn, { ...worker, ...args, task });
+    const { task_id } = accepted;
+    const request = await f.provider(from, task);
+    assert.equal(request.payload.model, model.split("/")[1]);
+    if (history) assert.ok(JSON.stringify(request.payload.messages).includes(history), "the resumed request includes recorded history");
+    const row = (await mcp.ok(status, { task_id })).runs[0];
+    assert.deepEqual([row.model, row.thinking, row.persona_id], [model, thinking, "worker"]);
+    request.reply(`Completed ${task}`);
+    assert.equal((await mcp.ok(wait, { task_ids: [task_id] })).terminal_outputs[task_id].result_text, `Completed ${task}`);
+    await mcp.ok(cancel, { task_ids: [task_id], reason: "Join child cleanup before resume" });
+    return accepted;
+  };
+  const first = await run({ cwd: f.cwd }, "Initial run", "fixture/mapped-worker", "high");
+  const { task_id } = first;
+  const second = await run({ task_id, model: "explicit/alias" }, "Override run", "provider-a/model-a", "off", "Completed Initial run");
+  const third = await run({ task_id }, "Default again", "fixture/mapped-worker", "high", "Completed Override run");
+  assert.deepEqual([second.task_id, third.task_id], [task_id, task_id]);
+  assert.equal(new Set([first.run_epoch, second.run_epoch, third.run_epoch]).size, 3);
+  const unavailable = await mcp.call(spawn, { ...worker, task_id, model: "provider-a/missing", task: "Must not fall back" });
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.structuredContent.error.message, /Model not found: provider-a\/missing/);
+  assert.equal(f.requests.length, 3);
+  assert.equal((await mcp.close()).code, 0);
+}, { modelsOnly: true, usageRoute: true }));
+
 test("MCP status tracks a live Pi tool evicted from display history until it ends", { timeout: 30_000 }, () => fixture(async f => {
   const names = Array.from({ length: 26 }, (_, index) => `call-${index}`);
   const gates = new Map(names.map(name => [`/${name}`, Promise.withResolvers<ServerResponse>()]));

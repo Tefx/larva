@@ -96,7 +96,7 @@ export function resolveModelRoute(specModel: string, modelMap?: ModelMapDoc): Re
     return { provider: best.to_provider, model_id };
   }
   const slash = specModel.indexOf("/");
-  if (slash <= 0 || slash === specModel.length - 1 || /\s/.test(specModel)) {
+  if (slash <= 0 || slash === specModel.length - 1 || /[\s\p{White_Space}\0]/u.test(specModel) || !specModel.isWellFormed()) {
     throw new LarvaError("LARVA_BAD_INPUT", "Expected a literal provider/model_id route.");
   }
   return { provider: specModel.slice(0, slash), model_id: specModel.slice(slash + 1) };

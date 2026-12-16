@@ -92,7 +92,10 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   const from = await pi.prompt("Start the multi-hop process tree");
   const initial = await f.provider(start, "Start the multi-hop process tree");
   const afterLaunch = f.requests.length;
-  initial.reply(launch("worker", "Worker must spawn its own leaf", { cwd: f.host }));
+  const workerModel = base === "relative" ? "mapped-worker" : "worker";
+  initial.reply(launch("worker", "Worker must spawn its own leaf", {
+    cwd: f.host, ...(base === "relative" && { model: `fixture/${workerModel}` }),
+  }));
   const accepted = await pi.toolResult(from, spawn);
   assert.equal(accepted.status, "accepted", JSON.stringify(accepted));
   assert.equal(accepted.cwd, f.host);
@@ -102,7 +105,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   await pi.settled(from);
 
   const worker = await f.provider(afterLaunch, "Worker must spawn its own leaf");
-  assert.equal(worker.payload.model, "worker");
+  assert.equal(worker.payload.model, workerModel);
   assert.ok(worker.payload.tools?.some(t => t.function.name === spawn));
   assert.ok(!worker.payload.tools?.some(t => t.function.name === "larva_persona_switch"), "launched child is manual");
   const afterWorkerLaunch = f.requests.length;
@@ -112,7 +115,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
   assert.ok(leaf.payload.tools?.some(t => t.function.name === "larva_personas"));
   assert.ok(!leaf.payload.tools?.some(t => t.function.name.startsWith("larva_subagent")));
   const intermediate = await f.provider(afterWorkerLaunch, '"status":"accepted"');
-  assert.equal(intermediate.payload.model, "worker");
+  assert.equal(intermediate.payload.model, workerModel);
   const grandchild = JSON.parse(intermediate.last);
   assert.notEqual(grandchild.task_id, accepted.task_id);
   assert.equal(grandchild.cwd, f.host);
@@ -165,7 +168,7 @@ for (const base of ["relative", "absolute", "tilde"] as const) test(`real Pi bas
 
   const afterLeaf = f.requests.length;
   leaf.reply("Grandchild result for the consuming turn");
-  const { request: consuming } = await callbackRequest(f, afterLeaf, "worker", "Grandchild result for the consuming turn");
+  const { request: consuming } = await callbackRequest(f, afterLeaf, workerModel, "Grandchild result for the consuming turn");
   assert.equal((await snapshot()).status, "running", "a recorded but unconsumed callback cannot release the child barrier");
   const final = pi.frames.length;
   const afterWorker = f.requests.length;

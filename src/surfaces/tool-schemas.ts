@@ -75,6 +75,7 @@ export const commonToolSchemas = {
     persona_id: personaId,
     task: described(text, "Instructions for the fresh or resumed child run."),
     task_id: described(taskId, "Exact child session handle to resume; omit to start a new session."),
+    model: described(text, "Literal provider/model_id route. Omit by default; override only for a compelling reason. Persona may be tuned to its declared model. Caller assumes compatibility, quality, cost and data exposure risks, including sending history to another provider on resume. This run only."),
     cwd: described(text, "Absolute workspace directory; omit on resume to use the recorded workspace."),
     no_progress_timeout_ms: described(integer(120_000, maxMs), "Consecutive silence in milliseconds before cancellation."),
     stall_alert_ms: described({ anyOf: [integer(0, 0), integer(60_000, maxMs)] },

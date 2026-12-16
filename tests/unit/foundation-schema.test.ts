@@ -331,6 +331,18 @@ test("shared tool schemas describe parameters and reject invalid switch, mention
   }
 });
 
+test("only the spawn schema advertises an optional per-run model", () => {
+  const schema = commonToolSchemas.larva_subagent;
+  assert.deepEqual(schema.required, ["persona_id", "task"]);
+  assert.equal(Object.hasOwn(schema.properties.model, "default"), false);
+  assert.match(schema.properties.model.description, /Omit by default; override only for a compelling reason\. Persona may be tuned to its declared model\. Caller assumes compatibility, quality, cost and data exposure risks, including sending history to another provider on resume\. This run only\./);
+  const args = { persona_id: "alice", task: "Work.", model: "other/org/model" };
+  assert.deepEqual(admitToolInput("larva_subagent", schema, args), args);
+  for (const [name, schema] of Object.entries(commonToolSchemas)) {
+    if (name !== "larva_subagent") assert.equal(Object.hasOwn(schema.properties, "model"), false, name);
+  }
+});
+
 test("subagent send admits both delivery modes and rejects missing or transport-only fields", () => {
   const schema = commonToolSchemas.larva_subagent_send;
   const minimal = { task_id: "/tmp/child.jsonl", message: "Proceed." } satisfies SubagentSendToolInput;
@@ -342,7 +354,7 @@ test("subagent send admits both delivery modes and rejects missing or transport-
   }
   for (const invalid of [{ task_id: minimal.task_id }, { message: minimal.message }, { ...minimal, message: "" },
     { ...minimal, delivery: "report" }, { ...minimal, expected_run_epoch: "" },
-    { ...minimal, wait_for_completion: true }, { ...minimal, parent_persona_id: "alice" }]) {
+    { ...minimal, wait_for_completion: true }, { ...minimal, parent_persona_id: "alice" }, { ...minimal, model: "other/model" }]) {
     assert.throws(() => admit(invalid), { code: "LARVA_BAD_INPUT" });
   }
 });

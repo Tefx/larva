@@ -730,12 +730,16 @@ export class SubagentSupervisor {
     if (callback) fleet.callbacks.set(epoch, callback);
     try {
       checkAdmission();
-      keys(input, ["persona_id", "task", "task_id", "cwd", "no_progress_timeout_ms", "stall_alert_ms",
+      keys(input, ["persona_id", "task", "task_id", "model", "cwd", "no_progress_timeout_ms", "stall_alert_ms",
         ...(ctx.surface === "mcp" ? ["parent_persona_id", "wait_for_completion"] : [])]);
       if (!isValidPersonaId(input.persona_id) || typeof input.task !== "string" || !input.task.trim()
           || (input.cwd !== undefined && (typeof input.cwd !== "string" || !isAbsolute(input.cwd) || input.cwd.includes("\0")))
           || (input.parent_persona_id !== undefined && !isValidPersonaId(input.parent_persona_id))
           || (input.wait_for_completion !== undefined && typeof input.wait_for_completion !== "boolean")) bad("Invalid spawn input.");
+      if (input.model !== undefined) {
+        if (typeof input.model !== "string") bad("Expected a literal provider/model_id route.");
+        resolveModelRoute(input.model); // Validate the literal without allowing a map entry to mask bad input.
+      }
       if (!fitsPrompt(input.task)) bad("Task exceeds the child RPC prompt byte limit.");
       resolveWatchdogTimeouts(input, { stall_alert_ms: 0 });
       if (input.task_id !== undefined) this.#taskSyntax(input.task_id);
@@ -947,6 +951,7 @@ export class SubagentSupervisor {
 
   async #drive(run: Run, spec: PersonaSpec, input: McpSubagentToolInput, chain: Awaited<ReturnType<typeof lineage>>, config: LarvaConfig, home: string) {
     const s = run.s, id = s.task_id, fleet = this.#fleet;
+    const requestedModel = input.model ?? spec.model;
     let lease: Lease | undefined, box: Awaited<ReturnType<typeof capsule.createCapsule>> | undefined, manifest: string | undefined;
     let childRef: number | ProcessIdentity | undefined;
     let accepted = false, failure: unknown;
@@ -1009,7 +1014,7 @@ export class SubagentSupervisor {
       check();
       let generation = fleet.generation;
       let routing = await this.#routing(home);
-      let route = resolveModelRoute(spec.model, routing.map);
+      let route = resolveModelRoute(requestedModel, routing.map);
       s.model = `${route.provider}/${route.model_id}`;
       this.#notify();
       const basePiAgentDir = this.#opts.piAgentDir === undefined
@@ -1044,14 +1049,16 @@ export class SubagentSupervisor {
       check();
       if (input.task_id !== undefined) await rpc.resume(id);
       await rpc.configureSteering();
-      for (;;) {
+      // Pi can restore historical model and thinking during switch_session.
+      for (let applyRoute = input.task_id !== undefined;; applyRoute = false) {
         check();
         if (generation !== fleet.generation) {
           generation = fleet.generation;
           routing = await this.#routing(home);
-          route = resolveModelRoute(spec.model, routing.map);
-          await rpc.setRoute(route, spec.thinking);
+          route = resolveModelRoute(requestedModel, routing.map);
+          applyRoute = true;
         }
+        if (applyRoute) await rpc.setRoute(route, spec.thinking);
         s.thinking = await rpc.verify(route, spec.thinking, id, spec.id);
         check();
         if (generation !== fleet.generation) continue;

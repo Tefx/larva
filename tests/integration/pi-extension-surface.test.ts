@@ -2753,7 +2753,8 @@ test("Pi fences starting children to the committed model map without rerouting a
   await writeFile(join(home, "config.json"), JSON.stringify({ default_persona: "alice", subagent: { extension_sources: [provider] } }));
   const profile = join(home, "model-map.team.json");
   const modelMap = (id: string) => JSON.stringify({ models: { "surface/alice": { provider: "surface", model_id: id },
-    "surface/bob": { provider: "surface", model_id: id } } });
+    "surface/bob": { provider: "surface", model_id: "bob" },
+    "surface/replacement": { provider: "surface", model_id: id } } });
   await writeFile(profile, modelMap("committed"));
   await writeFile(`${profile}.tmp`, modelMap("replacement"));
   const { default: extension } = await import(pathToFileURL(join(root, "dist", "pi-extension.js")).href);
@@ -2764,7 +2765,8 @@ test("Pi fences starting children to the committed model map without rerouting a
   assert.equal(live.status, "accepted", JSON.stringify(live));
   const held = await accepted.promise;
   assert.equal(held.model, "alice");
-  const launch = tool("", { persona_id: "bob", task: "starting child" });
+  const spawn = host.tools.get("larva_subagent");
+  const launch = tool("", spawn.prepareArguments({ persona_id: "bob", task: "starting child", model: "surface/replacement" }));
   const gate = await Promise.race([starting.promise, launch.then(({ details }: { details: unknown }) => assert.fail(JSON.stringify(details)))]);
   const committed = once(f.events, "status:larva", { signal: t.signal });
   const switching = f.commands.get("larva-model-map").handler("team", f.ctx);
@@ -2789,7 +2791,7 @@ test("Pi fences starting children to the committed model map without rerouting a
   assert.equal(host.ctx.model?.id, "replacement");
   const afterReload = (await tool("", { persona_id: "bob", task: "after reload" })).details;
   assert.equal(afterReload.status, "accepted", JSON.stringify(afterReload));
-  assert.equal(await reloadedRoute.promise, "replacement");
+  assert.equal(await reloadedRoute.promise, "bob");
 });
 
 test("installed Pi refreshes live child authority before native reload and rebinds its result", { timeout: 30_000 }, async t => {

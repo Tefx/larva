@@ -8640,7 +8640,7 @@ function resolveModelRoute(specModel, modelMap) {
     return { provider: best.to_provider, model_id };
   }
   const slash = specModel.indexOf("/");
-  if (slash <= 0 || slash === specModel.length - 1 || /\s/.test(specModel)) {
+  if (slash <= 0 || slash === specModel.length - 1 || /[\s\p{White_Space}\0]/u.test(specModel) || !specModel.isWellFormed()) {
     throw new LarvaError("LARVA_BAD_INPUT", "Expected a literal provider/model_id route.");
   }
   return { provider: specModel.slice(0, slash), model_id: specModel.slice(slash + 1) };
@@ -12690,12 +12690,17 @@ var SubagentSupervisor = class {
         "persona_id",
         "task",
         "task_id",
+        "model",
         "cwd",
         "no_progress_timeout_ms",
         "stall_alert_ms",
         ...ctx.surface === "mcp" ? ["parent_persona_id", "wait_for_completion"] : []
       ]);
       if (!isValidPersonaId(input.persona_id) || typeof input.task !== "string" || !input.task.trim() || input.cwd !== void 0 && (typeof input.cwd !== "string" || !isAbsolute4(input.cwd) || input.cwd.includes("\0")) || input.parent_persona_id !== void 0 && !isValidPersonaId(input.parent_persona_id) || input.wait_for_completion !== void 0 && typeof input.wait_for_completion !== "boolean") bad("Invalid spawn input.");
+      if (input.model !== void 0) {
+        if (typeof input.model !== "string") bad("Expected a literal provider/model_id route.");
+        resolveModelRoute(input.model);
+      }
       if (!fitsPrompt(input.task)) bad("Task exceeds the child RPC prompt byte limit.");
       resolveWatchdogTimeouts(input, { stall_alert_ms: 0 });
       if (input.task_id !== void 0) this.#taskSyntax(input.task_id);
@@ -12950,6 +12955,7 @@ var SubagentSupervisor = class {
   }
   async #drive(run, spec, input, chain, config, home) {
     const s = run.s, id = s.task_id, fleet = this.#fleet;
+    const requestedModel = input.model ?? spec.model;
     let lease, box, manifest;
     let childRef;
     let accepted = false, failure;
@@ -13022,7 +13028,7 @@ var SubagentSupervisor = class {
       check();
       let generation = fleet.generation;
       let routing = await this.#routing(home);
-      let route = resolveModelRoute(spec.model, routing.map);
+      let route = resolveModelRoute(requestedModel, routing.map);
       s.model = `${route.provider}/${route.model_id}`;
       this.#notify();
       const basePiAgentDir = this.#opts.piAgentDir === void 0 ? resolveBasePiAgentDir(this.#env, void 0, this.#baseCwd) : resolve5(this.#baseCwd, this.#opts.piAgentDir);
@@ -13072,14 +13078,15 @@ var SubagentSupervisor = class {
       check();
       if (input.task_id !== void 0) await rpc.resume(id);
       await rpc.configureSteering();
-      for (; ; ) {
+      for (let applyRoute = input.task_id !== void 0; ; applyRoute = false) {
         check();
         if (generation !== fleet.generation) {
           generation = fleet.generation;
           routing = await this.#routing(home);
-          route = resolveModelRoute(spec.model, routing.map);
-          await rpc.setRoute(route, spec.thinking);
+          route = resolveModelRoute(requestedModel, routing.map);
+          applyRoute = true;
         }
+        if (applyRoute) await rpc.setRoute(route, spec.thinking);
         s.thinking = await rpc.verify(route, spec.thinking, id, spec.id);
         check();
         if (generation !== fleet.generation) continue;
@@ -15125,6 +15132,7 @@ var commonToolSchemas = {
     persona_id: personaId,
     task: described(text, "Instructions for the fresh or resumed child run."),
     task_id: described(taskId, "Exact child session handle to resume; omit to start a new session."),
+    model: described(text, "Literal provider/model_id route. Omit by default; override only for a compelling reason. Persona may be tuned to its declared model. Caller assumes compatibility, quality, cost and data exposure risks, including sending history to another provider on resume. This run only."),
     cwd: described(text, "Absolute workspace directory; omit on resume to use the recorded workspace."),
     no_progress_timeout_ms: described(integer2(12e4, maxMs), "Consecutive silence in milliseconds before cancellation."),
     stall_alert_ms: described(

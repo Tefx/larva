@@ -90,7 +90,9 @@ async function setup(home: string) {
         case "get_state": return reply({ steeringMode, model: { provider, id: model }, sessionFile: peer.hello.id, persona_id: peer.hello.persona, thinkingLevel: thinking, larvaChildRpcFrame: marker });
         case "set_model": provider = q.provider; model = q.modelId; return reply();
         case "set_thinking_level": thinking = q.level; return reply();
-        case "switch_session": return reply({ cancelled: false });
+        case "switch_session":
+          provider = "historical"; model = "previous"; thinking = "high";
+          return reply({ cancelled: false });
         case "prompt": return reply({ disposition: "started" });
         case "get_last_assistant_text": return reply({ text: `result-${peer.hello.pid}` });
         default: return reply();
@@ -114,6 +116,44 @@ async function setup(home: string) {
     }
   } };
 }
+
+test("malformed per-run models fail before workspace lookup or reservation", () => fixture(async f => {
+  let lookups = 0;
+  const context = { ...mcp, listRoots: async () => { lookups++; return { roots: [{ uri: pathToFileURL(f.work).href }] }; } };
+  for (const model of ["", "name", "/model", "provider/", "provider /model", "provider/model\n",
+    "provider/\u0085model", "provider/\0model", "provider/\uD800"]) {
+    await assert.rejects(f.supervisor.spawn({ ...input, model }, context), err("LARVA_BAD_INPUT"));
+  }
+  assert.equal(lookups, 0);
+  assert.equal(f.peers.length, 0);
+  assert.deepEqual(await readdir(f.root), []);
+  assert.deepEqual((await f.supervisor.status({ scope: "active" })).runs, []);
+}));
+
+test("cold resume reasserts the chosen route and Persona thinking and verifies before prompt", () => fixture(async f => {
+  const s = f.supervisor, task_id = join(f.root, "resume.jsonl");
+  await f.header(task_id, f.work);
+  const model = "other/org/🍎";
+  const a = await f.spawn({ task_id, model });
+  const { commands } = f.peers[0];
+  assert.deepEqual(commands.map(q => q.type), ["switch_session", "set_steering_mode", "set_model", "set_thinking_level", "get_state", "prompt"]);
+  assert.deepEqual([commands[2].provider, commands[2].modelId, commands[3].level], ["other", "org/🍎", "medium"]);
+  assert.equal((await s.status({ task_id })).runs[0].model, model);
+  const invalidSend = { task_id, message: "Directive", model: "local/one" };
+  await assert.rejects(s.send(invalidSend), err("LARVA_BAD_INPUT"));
+  await s.send({ task_id, message: "Directive" });
+  assert.deepEqual(commands.slice(6).map(q => q.type), ["prompt"]);
+  await s.cancel({ task_ids: [task_id], reason: "resume with current default" });
+  const b = await f.spawn({ task_id });
+  assert.notEqual(b.run_epoch, a.run_epoch);
+  assert.equal((await s.status({ task_id })).runs[0].model, "local/one");
+  await s.cancel({ task_ids: [task_id], reason: "check silent fallback" });
+  f.hook.command = (q, _p, reply) => {
+    if (q.type === "set_model") { reply(); return true; } // Pi claims success but retains historical model.
+  };
+  await assert.rejects(f.spawn({ task_id, model }), err("LARVA_MODEL_UNAVAILABLE"));
+  assert.ok(!f.peers[2].commands.some(q => q.type === "prompt"));
+}));
 
 test("ordered admission: syntax, roots and recorded workspace precede lineage, config, authority, and lease", () => fixture(async f => {
   const { supervisor: s, env, work, root, config } = f;
