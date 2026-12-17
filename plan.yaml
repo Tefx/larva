@@ -168654,7 +168654,7 @@ phases:
       passed, 0 failed, 0 skipped).
   - id: larva_parent_notify.fix_bedrock_cache_point
     name: 'Repair DELTA Gate Blocker NOTIFY-05: Bedrock cachePoint Carrier Parity'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking finding **NOTIFY-05** from the\
       \ failed DELTA gate (`git:dc6244f10343fa44b59fb6ea93902e8e4110d5c6`) across\
@@ -168718,3 +168718,5 @@ phases:
     depends_on:
     - larva_parent_notify.fix_edit_and_carrier_parity
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T09:34:14.609163Z'
