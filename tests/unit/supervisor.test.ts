@@ -1377,17 +1377,17 @@ test("three-hop wait settlement substitutes exact branch output, but a sibling a
   } finally { publish.resolve(); }
 }));
 
-test("validated report progress crosses a second RPC hop even when appending fails; entries do not count", { timeout: 5000 }, async t => fixture(async f => {
+for (const mode of ["report", "notify"] as const) test(`validated ${mode} progress crosses a second RPC hop even when delivery fails; entries do not count`, { timeout: 5000 }, async t => fixture(async f => {
   const outer = f.supervisor, middle = f.make();
   const timeouts = { no_progress_timeout_ms: 120000, stall_alert_ms: 60000 };
   const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "middle", activePersona: { can_spawn: true } };
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const a = await f.spawn(timeouts), b = await middle.spawn({ ...input, ...timeouts }, ctx);
-    let reportAttempts = 0;
+    let attempts = 0;
     const relays: unknown[] = [];
     middle.rebind({ sessionKey: ctx.sessionKey, steer({ details }) {
-      if (details.mode === "report") { reportAttempts++; throw new Error("append failed"); }
+      if (details.mode === mode) { attempts++; throw new Error("native submission failed"); }
     }, childSession: {
       bridge: { configure() {}, emit(frames) { relays.push(...frames); f.peers[0].emitMany([...frames]); } },
       branch: () => [], activePersona: () => "worker", isIdle: () => false, triggerTurn() {},
@@ -1398,14 +1398,14 @@ test("validated report progress crosses a second RPC hop even when appending fai
     const forwarded = Promise.withResolvers<void>();
     const off = outer.subscribe(forwarded.resolve);
     try {
-      f.peers[1].emit({ type: "larva_child_uplink", mode: "report", uplink_id: "heartbeat", message: "status token=private" });
+      f.peers[1].emit({ type: "larva_child_uplink", mode, uplink_id: "heartbeat", message: "status token=private" });
       await forwarded.promise;
     } finally { off(); }
     assert.deepEqual([await phase(outer, a.task_id), await phase(middle, b.task_id)], ["waiting_for_child", "waiting_for_child"]);
     assert.deepEqual(relays, [{ type: "larva_descendant_progress" }]);
-    assert.equal(reportAttempts, 1);
-    const report = (await middle.status({ task_id: b.task_id })).runs[0].interactions?.[0];
-    assert.deepEqual([report?.kind, report?.message], ["report", "status [REDACTED]"]);
+    assert.equal(attempts, 1);
+    const progress = (await middle.status({ task_id: b.task_id })).runs[0].interactions?.[0];
+    assert.deepEqual([progress?.kind, progress?.message], [mode, "status [REDACTED]"]);
     t.mock.timers.tick(30_000);
     for (const [i, s, task_id] of [[0, outer, a.task_id], [1, middle, b.task_id]] as const) {
       f.peers[i].emit({ type: "entry_appended", entry: { type: "custom", customType: "larva-subagent-uplink", data: { mode: "report" } } });
@@ -1413,11 +1413,24 @@ test("validated report progress crosses a second RPC hop even when appending fai
     }
     t.mock.timers.tick(30_000);
     assert.deepEqual([await phase(outer, a.task_id), await phase(middle, b.task_id)], ["stall_suspected", "stall_suspected"]);
+    const beforeFlush = attempts;
+    middle.flushCallbacks();
+    assert.equal(attempts - beforeFlush, mode === "report" ? 0 : 1, "only actionable uplinks retry when transport fails");
     f.peers[1].emit({ type: "larva_child_uplink", mode: "ask", uplink_id: "invalid", message: "invalid" });
     const { runs: [failed] } = await middle.wait({ task_ids: [b.task_id] });
-    assert.deepEqual([failed.status, failed.error?.code, failed.interactions?.map(i => i.kind)], ["failed", "LARVA_CHILD_PROTOCOL_FAILED", ["report", "steer"]]);
-    assert.equal(reportAttempts, 1);
+    assert.deepEqual([failed.status, failed.error?.code, failed.interactions?.map(i => i.kind)], ["failed", "LARVA_CHILD_PROTOCOL_FAILED", [mode, "steer"]]);
   } finally { t.mock.timers.reset(); }
+}));
+
+test("invalid notify wire envelopes fail before reaching interaction history", { timeout: 5000 }, () => fixture(async f => {
+  const s = f.supervisor;
+  for (const [i, invalid] of [{ mode: "steer" }, { uplink_id: "" }, { uplink_id: "é".repeat(129) },
+    { message: "" }, { message: "x".repeat(16_001) }, { message: "😀".repeat(16_001) }, { message: "\uD800" }].entries()) {
+    const { task_id } = await f.spawn();
+    f.peers[i].emit({ type: "larva_child_uplink", mode: "notify", uplink_id: "id", message: "text", ...invalid });
+    const { runs: [row] } = await s.wait({ task_ids: [task_id] });
+    assert.deepEqual([row.status, row.error?.code, row.interactions], ["failed", "LARVA_CHILD_PROTOCOL_FAILED", undefined]);
+  }
 }));
 
 type UsageRecord = Parameters<NonNullable<NativeBinding["appendUsage"]>>[0];
@@ -1699,10 +1712,28 @@ test("missing Pi usage capability is a no-op; failed reload adoption and expired
 test("rebinding to a replacement session retires the old run without delivering its callback", { timeout: 5000 }, () => fixture(async f => {
   const s = f.supervisor;
   const messages: unknown[] = [];
-  s.rebind({ sessionKey: "old", steer(message) { messages.push(message); } });
+  const inFlight = Promise.withResolvers<void>();
+  const attempted = Promise.withResolvers<void>();
+  s.rebind({ sessionKey: "old", steer(message) {
+    if (message.details.uplink_id === "in-flight") { attempted.resolve(); return inFlight.promise; }
+    return "deferred";
+  } });
   const receipt = await s.spawn(input, { surface: "pi", cwd: f.work, sessionKey: "old", activePersona: { can_spawn: true } });
+  f.peers[0].emitMany(["queued", "in-flight"].map(uplink_id => ({ type: "larva_child_uplink", mode: "notify", uplink_id, message: uplink_id })));
+  await attempted.promise;
+  assert.equal(runtimeSubagents(s, "old").pendingCallbacks, 2);
+  let frame!: (value: Frame) => readonly Frame[], wakes = 0;
   s.beginReload();
-  s.rebind({ sessionKey: "new", steer(message) { messages.push(message); } });
+  s.rebind({ sessionKey: "new", steer(message) { messages.push(message); }, childSession: {
+    bridge: { configure(f) { frame = f; }, emit() {} }, branch: () => [], activePersona: () => "worker",
+    isIdle: () => true, triggerTurn() { wakes++; },
+  } });
+  inFlight.resolve();
+  await turn();
+  const end = { type: "agent_settled", aborted: false };
+  assert.deepEqual(frame(end), [end]);
+  assert.equal(wakes, 0);
+  assert.equal(runtimeSubagents(s, "new").pendingCallbacks, 0);
   const w = await s.wait({ task_ids: [receipt.task_id] }, "pi");
   assert.equal(w.runs[0].status, "cancelled");
   await s.cancel({ task_ids: [receipt.task_id], reason: "join retirement" });
@@ -1796,6 +1827,78 @@ test("reloaded fleets route paused replies and retain callback, publication, and
     assert.equal((await s.pinned(task_id, run_epoch)).output_state, "inline");
     assert.equal((await s.status()).startup_failures.length, 2);
   } finally { publish.resolve(); await rm(evidence, { force: true }); }
+}));
+
+test("notify bursts survive parent ask suspension, failed delivery, reload, and a concurrent terminal wait", { timeout: 5000 }, () => fixture(async f => {
+  let s = f.supervisor;
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "middle", activePersona: { can_spawn: true } };
+  const sent: Parameters<NativeBinding["steer"]>[0][] = [];
+  const attempts: Parameters<NativeBinding["steer"]>[0][] = [];
+  let disposition: "deferred" | "fail" | "sent" = "deferred", wakes = 0;
+  let frame!: (value: Frame) => readonly Frame[];
+  const binding: NativeBinding = { sessionKey: ctx.sessionKey, steer(message) {
+    attempts.push(message);
+    if (message.details.mode === "notify" && disposition === "deferred") return "deferred";
+    if (message.details.mode === "notify" && disposition === "fail") return Promise.reject(new Error("native steer failed"));
+    sent.push(message);
+  }, childSession: { bridge: { configure(f) { frame = f; }, emit() {} }, branch: () => [], activePersona: () => "worker",
+    isIdle: () => true, triggerTurn() { wakes++; } } };
+  s.rebind(binding);
+  const { task_id, run_epoch } = await s.spawn(input, ctx), peer = f.peers[0];
+  const end = { type: "agent_settled", aborted: false };
+  frame({ type: "extension_ui_request", method: "setStatus", statusKey: PARENT_UPLINK_STATUS_KEY,
+    statusText: JSON.stringify({ mode: "ask", uplink_id: "up", message: "Parent question" }) });
+  assert.deepEqual(frame(end), [{ type: "larva_child_paused", uplink_id: "up", message: "Parent question" }]);
+  const notify = (uplink_id: string) => ({ type: "larva_child_uplink", mode: "notify", uplink_id, message: `token=secret ${uplink_id}` });
+  const observed = Promise.withResolvers<void>();
+  let returned = false;
+  const waiting = s.wait({ task_ids: [task_id], timeout_ms: 3000 }, "pi", undefined,
+    ([row]) => { if (row.interactions?.length) observed.resolve(); }, { toolCallId: "wait-for-result" });
+  void waiting.then(() => { returned = true; }, () => {});
+  peer.emit(notify("first"));
+  await observed.promise;
+  await turn();
+  assert.equal(returned, false, "a notice cannot complete the wait");
+  assert.equal(s.barrier.suspended, true);
+  assert.equal(wakes, 0);
+  assert.equal(attempts.length, 0);
+  const live = (await s.status({ task_id })).runs[0];
+  assert.equal(live.status, "running");
+  assert.equal(live.pending_input, undefined);
+  assert.deepEqual(live.interactions?.map(({ kind, message }) => [kind, message]), [["notify", "[REDACTED] first"]]);
+
+  peer.emitMany([notify("second"), notify("third"), end]);
+  const result = await waiting;
+  assert.equal(result.ready, true);
+  assert.equal(result.ask_unblock, undefined);
+  assert.equal(result.awaiting_input, undefined);
+  assert.deepEqual(result.runs[0].interactions?.map(r => r.uplink_id), ["first", "second", "third"]);
+  assert.equal(attempts.length, 0);
+  assert.deepEqual(frame(end), [], "queued notices do not release the parent's question");
+  frame({ type: "agent_start" });
+  assert.equal(attempts.length, 3, "resumed only by a native turn");
+  disposition = "fail";
+  s.flushCallbacks();
+  await turn();
+  assert.equal(attempts.length, 6);
+  assert.equal(sent.length, 0);
+  const reload = f.make();
+  s.beginReload(); reload.adoptReloadSource(s); s = reload;
+  disposition = "sent";
+  s.rebind(binding);
+  assert.deepEqual(sent.map(({ details }) => [details.mode, details.uplink_id, details.run_epoch]),
+    ["first", "second", "third"].map(id => ["notify", id, run_epoch]));
+  assert.deepEqual(attempts.slice(0, 3).map(m => m.details.callback_id), sent.map(m => m.details.callback_id));
+  assert.equal(new Set(sent.map(m => m.details.callback_id)).size, 3);
+  assert.deepEqual(frame(end), []);
+  await turn();
+  assert.equal(wakes, 1, "three accepted notices wake the parked middle hop once");
+  // No native wait result was consumed, so the normal terminal callback is independent.
+  s.settleCallbacks("normal");
+  await s.cancel({ task_ids: [task_id], reason: "join child cleanup" });
+  assert.equal(sent.length, 4);
+  assert.equal(sent[3].customType, "larva-subagent-result");
+  assert.equal(sent[3].details.run_epoch, run_epoch);
 }));
 
 test("native reload callback delivery survives eviction of the oldest replay epoch", { timeout: 12000 }, () => fixture(async f => {

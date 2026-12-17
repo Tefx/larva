@@ -49,6 +49,13 @@ export type NativeBinding = {
   /** "deferred" means nothing was queued natively; flushCallbacks may try at the next boundary. */
   steer(message: { customType: CallbackKind; details: Record<string, unknown> }): void | "deferred" | Promise<void | "deferred">;
 };
+type NativeCallback = Parameters<NativeBinding["steer"]>[0];
+export function isActionableUplink(message: NativeCallback): message is {
+  customType: "larva-subagent-uplink"; details: NativeCallback["details"] & { mode: "ask" | "notify" };
+} {
+  return message.customType === "larva-subagent-uplink" && (message.details.mode === "ask" || message.details.mode === "notify");
+}
+
 type Scope = { key: string; sessionEpoch: number };
 type ScopedAsk = Scope & { request: PiWaitAskUnblock };
 type WaitCandidate = PiWaitObservation & { signal?: AbortSignal; branchTip?: string };
@@ -492,7 +499,7 @@ export class SubagentSupervisor {
     const bound: NativeBinding = { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: message => {
       const sent = binding.steer(message);
       const id = message.details.callback_id;
-      if (message.customType !== "larva-subagent-uplink" || message.details.mode !== "ask" || typeof id !== "string") return sent;
+      if (!isActionableUplink(message) || typeof id !== "string") return sent;
       const wake = (value: void | "deferred") => {
         if (value !== "deferred" && !fleet.closing && fleet.sessionEpoch === epoch) fleet.barrier.deliveredAsk(id);
         return value;
@@ -625,15 +632,16 @@ export class SubagentSupervisor {
       if (fleet.binding !== binding || fleet.reloading || fleet.closing) break;
       if (cb.key !== binding.sessionKey) continue;
       if (!("kind" in cb)) {
-        if (cb.sending || (this.barrier.suspended && (cb.message.customType === "larva-subagent-result" || cb.message.details.mode === "ask"))) continue;
+        const actionable = isActionableUplink(cb.message), result = cb.message.customType === "larva-subagent-result";
+        if (cb.sending || (this.barrier.suspended && (result || actionable))) continue;
         changed = true;
         cb.sending = true;
         const finish = (settlement: void | "deferred" | "failed") => {
           if (fleet.callbacks.get(id) !== cb) return;
-          if (settlement === "deferred" || (binding.projection && cb.message.customType === "larva-subagent-result")) delete cb.sending;
+          if (settlement === "deferred" || (actionable && settlement === "failed") || (result && binding.projection)) delete cb.sending;
           else {
             fleet.callbacks.delete(id);
-            if (cb.message.customType === "larva-subagent-result") fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
+            if (result) fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
           }
         };
         try {
@@ -645,8 +653,8 @@ export class SubagentSupervisor {
       }
       if (cb.sessionEpoch !== fleet.sessionEpoch) continue;
       if (cb.kind === "result" && (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended)) continue;
-      const ask = cb.kind === "notice" && cb.message.customType === "larva-subagent-uplink" && cb.message.details.mode === "ask";
-      if (cb.kind === "notice" && (cb.sending || (ask && this.barrier.suspended))) continue;
+      const actionable = cb.kind === "notice" && isActionableUplink(cb.message);
+      if (cb.kind === "notice" && (cb.sending || (actionable && this.barrier.suspended))) continue;
       const message = cb.kind === "notice" ? cb.message : { customType: "larva-subagent-result" as const,
         details: { ...terminalOutput(cb.snapshot!), ...(cb.snapshot!.cleanup_unconfirmed && { cleanup_unconfirmed: true }) } };
       if (cb.kind === "result") cb.stage = "sending";
@@ -662,7 +670,7 @@ export class SubagentSupervisor {
           else if (binding.childSession || binding.branch) cb.stage = "committed";
           else fleet.callbacks.delete(id);
         } else if (cb.kind === "notice" && fleet.callbacks.get(id) === cb) {
-          if (deferred || (ask && !sent)) delete cb.sending;
+          if (deferred || (actionable && !sent)) delete cb.sending;
           else fleet.callbacks.delete(id);
         }
       };

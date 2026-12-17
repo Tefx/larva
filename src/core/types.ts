@@ -141,7 +141,7 @@ export type PendingInputRequest = { uplink_id: string; message: string; created_
 export type SubagentInteraction = {
   id: string;
   direction: "child_to_parent" | "parent_to_child";
-  kind: "report" | "ask" | "steer" | "follow_up";
+  kind: "report" | "notify" | "ask" | "steer" | "follow_up";
   /** Redacted, at most 600 code points. */
   message: string;
   created_at: string;
@@ -327,7 +327,7 @@ export type SubagentSendReceipt = {
   delivery: SubagentDeliveryMode;
 };
 export type McpSubagentSendToolOutput = SubagentSendReceipt | SubagentTerminalOutput | SubagentAwaitingInputReceipt;
-export type ParentUplinkMode = "report" | "ask";
+export type ParentUplinkMode = "report" | "notify" | "ask";
 export type ParentToolInput = { mode: ParentUplinkMode; message: string };
 export type ParentToolOutput = { status: "emitted" | "awaiting_parent"; uplink_id: string };
 export type SubagentWaitCondition = "all" | "any" | "first_error";

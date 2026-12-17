@@ -643,7 +643,7 @@ test("preload resets assistant output eligibility only on started cycles, not qu
   }
 });
 
-test("preload serializes setStatus report as single larva_child_uplink and clean ask as single larva_child_paused", () => {
+test("preload serializes report and notify without pausing, and only pauses for a clean ask", () => {
   const root = temporaryRoot();
   try {
     const { run } = fixture(root);
@@ -655,6 +655,11 @@ test("preload serializes setStatus report as single larva_child_uplink and clean
       send(ui('other:key', 'keep-me'));
       send(ui(key, JSON.stringify({ mode: 'report', uplink_id: 'u-rep', message: 'progress', created_at: '2026-01-01T00:00:00Z' })));
       send(ui(key, JSON.stringify({ mode: 'ask', uplink_id: 'u-ask', message: 'confirm?', created_at: '2026-01-01T00:00:01Z' })));
+      // Neither a valid notify nor a malformed envelope may replace or release the ask.
+      send(ui(key, JSON.stringify({ mode: 'notify', uplink_id: 'u-note', message: 'heads up' })));
+      for (const fields of [{ mode: 'steer' }, { uplink_id: 'é'.repeat(129) }, { message: 'x'.repeat(16001) }, { message: '\\ud800' }]) {
+        send(ui(key, JSON.stringify({ mode: 'notify', uplink_id: 'bad', message: 'bad', ...fields })));
+      }
       send({ type: 'message_end', message: { role: 'assistant', stopReason: 'toolUse' } });
       send({ type: 'agent_settled', aborted: false });
       // Next turn: ask followed by a consumed user directive in the same run clears the ask.
@@ -674,10 +679,12 @@ test("preload serializes setStatus report as single larva_child_uplink and clean
     const frames = child.stdout.trimEnd().split("\n").map(line => JSON.parse(line));
     assert.equal(frames.filter(f => f.type === "extension_ui_request").length, 1);
     assert.equal(frames.find(f => f.type === "extension_ui_request").statusKey, "other:key");
-    // Report emits ONLY larva_child_uplink; ask NEVER emits larva_child_uplink.
     assert.deepEqual(frames.filter(f => f.type === "larva_child_uplink"), [
       { type: "larva_child_uplink", mode: "report", uplink_id: "u-rep", message: "progress" },
+      { type: "larva_child_uplink", mode: "notify", uplink_id: "u-note", message: "heads up" },
     ]);
+    assert.deepEqual(frames.filter(f => f.type === "larva_rpc_frame_error").map(f => f.error?.message),
+      Array(4).fill("Malformed parent uplink."));
     // Only the clean unanswered ask emits larva_child_paused.
     assert.deepEqual(frames.filter(f => f.type === "larva_child_paused"), [
       { type: "larva_child_paused", uplink_id: "u-ask", message: "confirm?" },
@@ -735,8 +742,15 @@ test("childSettlementBarrier decouples clean ask pauses, coalesces nonterminal w
   assert.deepEqual(transform(end), []);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(wakes, 0);
-  barrier.deliveredAsk("ask-1");
+  barrier.deliveredAsk("notify-1");
+  barrier.deliveredAsk("notify-2");
   barrier.deliveredAsk("ask-2");
+  // Pi consumes the later callback first, while the terminal obligation clears
+  // before the scheduled native drain. The earlier notice must still wake it.
+  transform({ type: "message_start", message: { role: "custom", details: { callback_id: "ask-2" } } });
+  pending = false;
+  barrier.changed();
+  assert.deepEqual(emitted, [], "the unconsumed notice keeps the parked exit closed");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(wakes, 1);
 
@@ -756,4 +770,16 @@ test("childSettlementBarrier decouples clean ask pauses, coalesces nonterminal w
   transform({ type: "agent_end", messages: [{ role: "assistant" }] });
   assert.deepEqual(transform(end), [end]);
   assert.equal(outcomes.at(-1), "abnormal");
+
+  // Retirement before the scheduled drain drops the whole burst, not just one ID.
+  consumeOnNormal = false;
+  assert.deepEqual(transform(end), []);
+  barrier.deliveredAsk("old-1");
+  barrier.deliveredAsk("old-2");
+  barrier.retire();
+  pending = false;
+  assert.deepEqual(transform(end), [end]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wakes, 1);
+  assert.deepEqual(emitted, []);
 });

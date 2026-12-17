@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../core/predicates.ts";
-import type { PiCallbackSettlement, PiSelectedBranch, RunSnapshot } from "../core/types.ts";
+import type { ParentUplinkMode, PiCallbackSettlement, PiSelectedBranch, RunSnapshot } from "../core/types.ts";
 
 export type CallbackKind = "larva-subagent-result" | "larva-subagent-alert" | "larva-subagent-uplink";
 export const PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
@@ -9,7 +9,15 @@ export type FrameBridge = {
   configure(transform: (frame: Frame) => readonly Frame[]): void;
   emit(frames: readonly Frame[]): void;
 };
-type PendingAsk = { uplink_id: string; message: string };
+type UplinkBody = { uplink_id: string; message: string };
+
+/** Shared admission at both ends of the child RPC frame. */
+export function parentUplinkBody({ uplink_id, message }: Frame): UplinkBody | undefined {
+  if (typeof uplink_id !== "string" || !uplink_id || uplink_id.length > 256 || !uplink_id.isWellFormed()
+      || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message || message.length > 32_000
+      || !message.isWellFormed() || [...message].length > 16_000) return;
+  return { uplink_id, message };
+}
 type Continuation = { isIdle(): boolean; triggerTurn(): void | Promise<void> };
 type CallbackHooks = {
   pending(): boolean;
@@ -18,15 +26,15 @@ type CallbackHooks = {
   resumed(): void;
 };
 
-function parentStatus(raw: unknown): ({ mode: "report" | "ask" } & PendingAsk) | undefined {
+function parentStatus(raw: unknown): ({ mode: ParentUplinkMode } & UplinkBody) | undefined {
   if (typeof raw !== "string") return;
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return; }
   if (!isRecord(parsed)) return;
-  const { mode, uplink_id, message } = parsed;
-  if ((mode !== "report" && mode !== "ask") || typeof uplink_id !== "string" || !uplink_id
-      || typeof message !== "string" || !message) return;
-  return { mode, uplink_id, message };
+  const { mode } = parsed;
+  if (mode !== "report" && mode !== "notify" && mode !== "ask") return;
+  const body = parentUplinkBody(parsed);
+  if (body) return { mode, ...body };
 }
 
 export function equivalentWaitRow(run: RunSnapshot, row: unknown): boolean {
@@ -108,9 +116,9 @@ export function childSettlementBarrier() {
   let continuation: Continuation | undefined;
   let hooks: CallbackHooks | undefined;
   let scheduled = false;
-  let askWake: string | undefined;
+  const uplinkWakes = new Set<string>();
   let parked: Frame | undefined;
-  let pendingAsk: PendingAsk | undefined;
+  let pendingAsk: UplinkBody | undefined;
   let lastAssistantStopReason: string | undefined;
   let bridge: FrameBridge | undefined;
   let lastHeartbeat = -Infinity;
@@ -119,7 +127,7 @@ export function childSettlementBarrier() {
     parked = undefined;
     pendingAsk = undefined;
     lastAssistantStopReason = undefined;
-    askWake = undefined;
+    uplinkWakes.clear();
   }
 
   // The native queue can miss its final drain. Redrive once, without resending
@@ -131,17 +139,18 @@ export function childSettlementBarrier() {
       scheduled = false;
       if (!parked || pendingAsk || !continuation?.isIdle()) return;
       const terminalWake = hooks?.takeWake();
-      if (!terminalWake && !askWake) return;
-      askWake = undefined;
+      if (!terminalWake && !uplinkWakes.size) return;
+      uplinkWakes.clear();
       try { void Promise.resolve(continuation.triggerTurn()).catch(() => {}); } catch { /* watchdog still owns an unconfirmed wake */ }
     });
   }
 
   return {
     get suspended() { return pendingAsk !== undefined; },
-    deliveredAsk(callbackId: string) { askWake = callbackId; wake(); },
+    // Keep the existing Fleet barrier method across in-process reloads.
+    deliveredAsk(callbackId: string) { uplinkWakes.add(callbackId); wake(); },
     changed() {
-      if (parked && !pendingAsk && !hooks?.pending() && !askWake) {
+      if (parked && !pendingAsk && !hooks?.pending() && !uplinkWakes.size) {
         const frame = parked;
         parked = undefined;
         bridge?.emit([frame]);
@@ -173,7 +182,7 @@ export function childSettlementBarrier() {
         if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
           const parsed = parentStatus(frame.statusText);
           if (!parsed) return [{ type: "larva_rpc_frame_error", error: { message: "Malformed parent uplink." } }];
-          if (parsed.mode === "report") return [{ type: "larva_child_uplink", ...parsed }];
+          if (parsed.mode !== "ask") return [{ type: "larva_child_uplink", ...parsed }];
           pendingAsk = { uplink_id: parsed.uplink_id, message: parsed.message };
           return [];
         }
@@ -183,7 +192,7 @@ export function childSettlementBarrier() {
         }
         if ((frame.type === "message_start" || frame.type === "message_end") && isRecord(frame.message)) {
           const { role, details, toolName, isError, stopReason } = frame.message;
-          if (role === "custom" && isRecord(details) && details.callback_id === askWake) askWake = undefined;
+          if (role === "custom" && isRecord(details) && typeof details.callback_id === "string") uplinkWakes.delete(details.callback_id);
           if (pendingAsk && (role === "user" || (role === "toolResult" && toolName === "larva_parent" && isError === true))) {
             pendingAsk = undefined;
             hooks?.resumed();
@@ -209,7 +218,7 @@ export function childSettlementBarrier() {
         const firstPause = !parked && pendingAsk;
         parked = undefined; // Reconcile without re-emitting the prior parked frame.
         hooks?.settle("normal", branch);
-        if (!pendingAsk && !hooks?.pending() && !askWake) return [frame];
+        if (!pendingAsk && !hooks?.pending() && !uplinkWakes.size) return [frame];
         parked = frame;
         wake();
         return firstPause ? [{ type: "larva_child_paused", ...firstPause }] : [];

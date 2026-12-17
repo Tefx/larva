@@ -157,7 +157,7 @@ export function registerPiTools(pi: ExtensionAPI, bindings: {
       const data = await supervisor.send(input, "pi", signal, id => { persona_id = id; });
       return toolResult(data, persona_id === undefined ? data : { ...data, persona_id });
     });
-  if (launchedChild) register<ParentToolInput>("larva_parent", "Report progress or ask your parent for input. An ask must be the only tool call in the assistant turn.",
+  if (launchedChild) register<ParentToolInput>("larva_parent", "Report progress silently, notify your parent without pausing, or ask for a reply. Only ask requires a solo tool call. An emitted receipt does not confirm delivery.",
     parentToolSchema, ({ mode, message }, _state, ctx, id, signal) => {
       assertSoloCall(mode === "ask", { mode: ctx.mode === "json" ? "print" : ctx.mode, toolCallId: id, toolBatch: () => toolBatch(ctx) },
         "larva_parent ask requires a solo tool call in the assistant turn.");

@@ -124,7 +124,8 @@ export const commonToolSchemas = {
 } satisfies Record<string, Schema>;
 
 export const parentToolSchema = object({
-  mode: described(choice("report", "ask"), "Report progress or ask the parent for input."),
+  mode: described(choice("report", "notify", "ask"),
+    "report: silent progress telemetry; notify: get the parent's attention without pausing; ask: pause for a reply (solo tool call)."),
   message: described({ ...text, maxLength: 16_000 },
     "Well-formed message to the parent, up to 16,000 code points."),
 }, "mode", "message");

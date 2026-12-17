@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { loadLarvaConfig, parseLarvaConfig, resolveWatchdogTimeouts } from "../../src/core/config.ts";
 import { LarvaError } from "../../src/core/errors.ts";
 import { isValidProfileName, loadModelMap, parseModelMapDoc, resolveModelRoute } from "../../src/core/model-map.ts";
@@ -12,10 +13,13 @@ import {
   BASE_PI_AGENT_DIR_ENV, assertContainedRealpath, classifySubagentArtifactPath, getLarvaHomePaths, isLexicallyContained, modelMapProfilePath,
   resolveBasePiAgentDir, resolveContainedPath, resolveExtensionSources, resolveLarvaHome,
 } from "../../src/core/paths.ts";
+import { isRecord } from "../../src/core/predicates.ts";
 import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../../src/core/spawn-policy.ts";
 import { composeToolPolicy, evaluateToolInvocation, SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
 import type { CanSpawn } from "../../src/core/types.ts";
 import { diskModelMapReader, loadDiskModelMap } from "../../src/store/model-map.ts";
+import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
+import { PARENT_UPLINK_STATUS_KEY } from "../../src/runtime/settlement-barrier.ts";
 
 async function fixture(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "larva-core-"));
@@ -361,7 +365,7 @@ test("native tool visibility and stale invocations share the ordered policy", ()
     { action: "allow" });
 });
 
-test("parent uplink is child-only, bypasses allow but not deny, and needs no spawn authority", () => {
+test("parent uplink is child-only, bypasses allow but not deny, and needs no spawn authority", async () => {
   const uplink = "larva_parent";
   const baseline = [uplink, "read", "write", "larva_subagent_send"];
   const context: Parameters<typeof evaluateToolInvocation>[2] = {
@@ -370,6 +374,46 @@ test("parent uplink is child-only, bypasses allow but not deny, and needs no spa
   };
   assert.deepEqual(composeToolPolicy(baseline, context), [uplink, "read"]);
   assert.deepEqual(evaluateToolInvocation(uplink, baseline, context), { action: "allow" });
+
+  let policy = context;
+  const tools = new Map<string, ToolDefinition>();
+  const pi = { on() {}, registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI;
+  const bindings = { current: () => ({}) as ReturnType<Parameters<typeof registerPiTools>[1]["current"]>,
+    async authorize(name: string) {
+      const decision = evaluateToolInvocation(name, baseline, policy);
+      if (decision.action === "deny") throw decision.error;
+    } };
+  registerPiTools(pi, bindings, false);
+  assert.equal(tools.has(uplink), false);
+  registerPiTools(pi, bindings, true);
+  const tool = tools.get(uplink)!;
+  let callIds = ["call", "sibling"];
+  const frames: unknown[] = [];
+  const ctx = { mode: "rpc", ui: { setStatus(key: string, text: string) {
+    assert.equal(key, PARENT_UPLINK_STATUS_KEY);
+    frames.push(JSON.parse(text));
+  } }, sessionManager: { getBranch: () => [{ type: "message", message: { role: "assistant",
+    content: callIds.map(id => ({ type: "toolCall", id })) } }] } } as unknown as Parameters<ToolDefinition["execute"]>[4];
+  const run = async (mode: string) => {
+    const result = await tool.execute("call", tool.prepareArguments!({ mode, message: "Heads up" }), undefined, undefined, ctx);
+    assert.ok(isRecord(result.details));
+    return { ...result, details: result.details, errorCode: isRecord(result.details.error) ? result.details.error.code : undefined };
+  };
+  for (const mode of ["report", "notify"]) {
+    const result = await run(mode);
+    const { uplink_id } = result.details;
+    assert.ok(uplink_id);
+    assert.deepEqual(result.details, { status: "emitted", uplink_id });
+    assert.equal(result.terminate, undefined);
+    assert.deepEqual(frames.at(-1), { mode, uplink_id, message: "Heads up" });
+  }
+  assert.equal((await run("ask")).errorCode, "LARVA_BAD_INPUT");
+  assert.equal(frames.length, 2);
+  callIds = ["call"];
+  const ask = await run("ask");
+  assert.equal(ask.terminate, true);
+  assert.equal(ask.details.status, "awaiting_parent");
+  assert.deepEqual(frames.at(-1), { mode: "ask", uplink_id: ask.details.uplink_id, message: "Heads up" });
 
   const denied = [
     { ...context, isLaunchedChild: false, activePersona: { tools: { allow: [uplink, "read"], deny: [] } } },
@@ -381,7 +425,10 @@ test("parent uplink is child-only, bypasses allow but not deny, and needs no spa
     const result = evaluateToolInvocation(uplink, baseline, candidate);
     assert.equal(result.action, "deny");
     assert.equal(result.error.code, "LARVA_TOOL_DENIED");
+    policy = candidate;
+    for (const mode of ["report", "notify", "ask"]) assert.equal((await run(mode)).errorCode, "LARVA_TOOL_DENIED");
   }
+  assert.equal(frames.length, 3, "denied calls do not emit statuses");
   const absent = evaluateToolInvocation(uplink, ["read"], context);
   assert.equal(absent.action, "deny");
   assert.equal(absent.error.code, "LARVA_TOOL_DENIED");

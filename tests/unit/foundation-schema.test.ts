@@ -363,12 +363,14 @@ test("parent uplink schema and runtime enforce structural and code-point limits"
   const validate = new Ajv2020({ strict: true }).compile(parentToolSchema);
   const admit = (input: unknown) => admitToolInput<ParentToolInput>("larva_parent", parentToolSchema, input);
   const max = "🔎".repeat(16_000);
-  for (const valid of [{ mode: "report", message: "🔎" }, { mode: "ask", message: max }]) {
+  for (const mode of ["report", "notify", "ask"] as const) {
+    const valid = { mode, message: max };
     assert.equal(validate(valid), true, JSON.stringify(validate.errors));
     assert.deepEqual(admit(valid), valid);
   }
   for (const invalid of [{ mode: "ask" }, { message: "Hello." }, { mode: "steer", message: "Hello." },
     { mode: "ask", message: "" }, { mode: "report", message: `${max}x` },
+    { mode: "notify", message: "x".repeat(16_001) }, { mode: "notify", message: "" },
     { mode: "ask", message: "Continue?", task_id: "/tmp/other.jsonl" }]) {
     assert.equal(validate(invalid), false);
     assert.throws(() => admit(invalid), { code: "LARVA_BAD_INPUT" });
@@ -377,8 +379,9 @@ test("parent uplink schema and runtime enforce structural and code-point limits"
 
 test("runtime admission rejects lone surrogates in tool strings, including array items", () => {
   for (const message of ["\uD800", "\uDC00\n"]) {
-    assert.throws(() => admitToolInput("larva_parent", parentToolSchema, { mode: "report", message }),
-      { code: "LARVA_BAD_INPUT" });
+    for (const mode of ["report", "notify", "ask"]) {
+      assert.throws(() => admitToolInput("larva_parent", parentToolSchema, { mode, message }), { code: "LARVA_BAD_INPUT" });
+    }
     assert.throws(() => admitToolInput("larva_subagent_send", commonToolSchemas.larva_subagent_send,
       { task_id: "/tmp/child.jsonl", message }), { code: "LARVA_BAD_INPUT" });
     assert.throws(() => admitToolInput("search_mentions", searchMentionsSchema, { query: "", path: [message] }),

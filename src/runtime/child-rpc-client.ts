@@ -9,6 +9,7 @@ import { BASE_PI_AGENT_DIR_ENV } from "../core/paths.ts";
 import { clipCodePoints, isRecord } from "../core/predicates.ts";
 import { isCredentialKey, redactCredentials } from "../core/redact.ts";
 import type { ParentUplinkMode, ResolvedModelRoute, SubagentDeliveryMode, ThinkingLevel } from "../core/types.ts";
+import { parentUplinkBody } from "./settlement-barrier.ts";
 
 const MAX_RECORD = 1_048_576;
 export const GRACE_MS = 1500;
@@ -20,13 +21,11 @@ const STDERR_LIMIT = 8192;
 
 function decodeUplink(frame: Frame): Uplink | undefined {
   if (frame.type !== "larva_child_uplink" && frame.type !== "larva_child_paused") return;
-  const { uplink_id, message } = frame;
-  const mode = frame.type === "larva_child_paused" ? "ask" : "report";
-  if ((mode === "report" && frame.mode !== mode) || typeof uplink_id !== "string" || !uplink_id || Buffer.byteLength(uplink_id) > 256
-      || typeof message !== "string" || !message.length || message.length > 32_000 || !message.isWellFormed() || [...message].length > 16_000) {
-    throw protocol("Invalid child uplink.");
-  }
-  return { mode, uplink_id, message };
+  const { mode } = frame;
+  const body = parentUplinkBody(frame);
+  if (body && frame.type === "larva_child_paused" && (mode === undefined || mode === "ask")) return { mode: "ask", ...body };
+  if (body && frame.type === "larva_child_uplink" && (mode === "notify" || mode === "report")) return { mode, ...body };
+  throw protocol("Invalid child uplink.");
 }
 
 export function sanitizeRpcError(raw: string): string {
@@ -267,7 +266,7 @@ export class ChildRpcClient {
       if (!this.#promptSent || this.#settlement === "closed") return; // Session-switch events cannot settle a new prompt.
       const uplink = decodeUplink(frame);
       telemetry(frame, uplink);
-      if (uplink?.mode === "report") progress();
+      if (uplink && uplink.mode !== "ask") progress();
       else if (frame.type === "agent_settled") {
         if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
         if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
