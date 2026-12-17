@@ -251,6 +251,76 @@ const observeFleet = `
 const userTexts = (messages: { role: string; content: unknown }[]) => messages.filter(m => m.role === "user")
   .flatMap(m => Array.isArray(m.content) ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : [m.content]);
 
+test("Pi RPC settles text-block callbacks projected before Larva without replay on reload", { timeout: 25_000 }, () => fixture(async f => {
+  const provider = join(dirname(f.modelCatalog), "provider.mjs"), original = join(dirname(f.modelCatalog), "original.mjs");
+  await rename(provider, original);
+  await f.config({ subagent: { extension_sources: [original] } });
+  // The fixture loads its provider extension before the packaged Larva extension.
+  await writeFile(provider, `import register from './original.mjs';
+    export default pi => {
+      register(pi);
+      ${observeFleet}
+      pi.on('context_with_system', ({ messages }) => ({ messages: messages.map(m =>
+        m.role === 'custom' && ['larva-subagent-uplink', 'larva-subagent-result'].includes(m.customType) && typeof m.content === 'string'
+          ? { ...m, content: [{ type: 'text', text: m.content }] } : m) }));
+    };`);
+  const pi = f.pi(["--larva-persona", "parent"]);
+  const counts = () => {
+    const { pendingCallbacks, inFlightTotal } = JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
+    return [pendingCallbacks, inFlightTotal];
+  };
+  const spawn = "larva_subagent", send = "larva_subagent_send", parentTool = "larva_parent";
+  const notice = "Text-block notice", question = "Text-block question?", output = "Text-block terminal result";
+  const answer = "Use the smaller fixture", callbacks: string[] = [];
+  const from = await pi.prompt("Launch a text-block callback sender");
+  (await f.provider(0, "Launch a text-block callback sender")).reply([tool(spawn, { persona_id: "worker", task: "Exercise text-block callbacks" })]);
+  const { task_id, run_epoch } = await pi.toolResult(from, spawn);
+  (await f.provider(1, '"status":"accepted"')).reply("Parent is idle");
+  await pi.settled(from);
+  let worker = await f.provider(1, "Exercise text-block callbacks");
+  const consume = async (requests: number, frames: number, customType: string, mode?: string) => {
+    const wake = await f.provider(requests, "Continue with the recorded Larva subagent result");
+    const { message } = await pi.frame(frames, "message_end", e => e.message?.customType === customType);
+    assert.deepEqual([message.details.task_id, message.details.run_epoch, message.details.mode], [task_id, run_epoch, mode]);
+    assert.deepEqual(userTexts(wake.payload.messages).filter(text => text === message.content), [message.content]);
+    assert.equal(typeof message.details.callback_id, "string");
+    callbacks.push(message.details.callback_id);
+    wake.reply("Callback consumed");
+    await pi.settled(frames);
+    assert.deepEqual(counts(), [0, mode ? 1 : 0]);
+  };
+  let requests = f.requests.length, frames = pi.frames.length;
+  worker.reply([tool(parentTool, { mode: "notify", message: notice })]);
+  worker = await f.provider(requests, '"status":"emitted"');
+  await consume(requests, frames, "larva-subagent-uplink", "notify");
+
+  requests = f.requests.length; frames = pi.frames.length;
+  worker.reply([tool(parentTool, { mode: "ask", message: question })]);
+  await consume(requests, frames, "larva-subagent-uplink", "ask");
+
+  requests = f.requests.length; frames = await pi.prompt("Answer the child question");
+  (await f.provider(requests, "Answer the child question")).reply([tool(send, { task_id, expected_run_epoch: run_epoch, message: answer })]);
+  worker = await f.provider(requests, answer);
+  (await f.provider(requests, '"status":"started"')).reply("Parent is idle again");
+  await pi.settled(frames);
+  requests = f.requests.length; frames = pi.frames.length;
+  worker.reply(output);
+  await consume(requests, frames, "larva-subagent-result");
+
+  const { sessionFile } = await pi.rpc("get_state");
+  requests = f.requests.length; frames = pi.frames.length;
+  assert.deepEqual(await pi.reload(), identity("parent", "confirm"));
+  assert.deepEqual(await pi.rpc("get_state").then(s => [s.sessionFile, s.isStreaming]), [sessionFile, false]);
+  assert.deepEqual(counts(), [0, 0]);
+  assert.equal(f.requests.length, requests, "a settled callback must not trigger a request on reload");
+  assert.ok(!pi.frames.slice(frames).some(e => e.type === "agent_start"));
+  const branch = SessionManager.open(sessionFile).getBranch();
+  assert.equal(new Set(callbacks).size, 3);
+  assert.deepEqual(branch.flatMap(e => e.type === "custom_message" && isRecord(e.details) && typeof e.details.callback_id === "string"
+    ? [e.details.callback_id] : []), callbacks);
+  assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+}));
+
 test("Pi RPC reuses an omitted notice on reload and retires it only after an exact request", { timeout: 20_000 }, () => fixture(async f => {
   const provider = join(dirname(f.modelCatalog), "provider.mjs"), original = join(dirname(f.modelCatalog), "original.mjs");
   await rename(provider, original);
@@ -477,6 +547,7 @@ for (const [delivery, waitId, cross] of [["same-route wait", longWaitId, false],
 }
 
 for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edited-callback", "hook-omitted-callback",
+    "upstream-omitted-callback", "upstream-edited-callback", "upstream-multi-block-callback", "upstream-image-callback",
     "metadata-wait", "prediction-wait", "metadata-callback", "prediction-callback",
     "persisted-callback", "before-settle-abort", "callback-abort", "normal"] as const) {
   test(`Pi RPC verifies exact consumption at final settlement: ${variant}`, { timeout: 20_000 }, () => fixture(async f => {
@@ -486,18 +557,31 @@ for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edite
     const replacement = "Provider received a replacement";
     const wait = "larva_subagent_wait", result = "larva-subagent-result";
     const field = variant.startsWith("metadata-") ? "metadata" : variant.startsWith("prediction-") ? "prediction" : undefined;
-    if (field) {
+    const upstream = variant.startsWith("upstream-");
+    const retainsText = variant === "upstream-multi-block-callback" || variant === "upstream-image-callback";
+    if (field || upstream) {
       // The fixture loads its provider before Larva. Keep child registration
       // unchanged and install the request transform only in the parent.
       const provider = join(dirname(f.modelCatalog), "provider.mjs");
       const original = join(dirname(f.modelCatalog), "original.mjs");
       await rename(provider, original);
       await f.config({ subagent: { extension_sources: [original] } });
+      const extraBlock = variant === "upstream-multi-block-callback" ? { type: "text", text: "Another block" }
+        : variant === "upstream-image-callback" ? { type: "image", mimeType: "image/png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX2cAAAAASUVORK5CYII=" } : undefined;
       await writeFile(provider, `import register from './original.mjs';
         export default pi => {
           register(pi);
           let masked = false;
-          pi.on('before_provider_request', ({ payload }) => {
+          ${upstream ? `pi.on('context_with_system', ({ messages }) => {
+            if (masked) return;
+            const target = messages.find(m => m.role === 'custom' && m.customType === '${result}' && typeof m.content === 'string');
+            if (!target) return;
+            masked = true;
+            const text = { type: 'text', text: ${retainsText ? "target.content" : JSON.stringify(replacement)} };
+            const content = [text, ...${JSON.stringify(extraBlock ? [extraBlock] : [])}];
+            return { messages: messages.flatMap(m => m !== target ? [m] : ${variant === "upstream-omitted-callback" ? "[]" : "[{ ...m, content }]"}) };
+          });` : `pi.on('before_provider_request', ({ payload }) => {
             if (masked) return;
             const bodyOf = m => typeof m.content === 'string' ? m.content : m.content?.find(p => p.type === 'text')?.text;
             const target = payload.messages.find(m => m.role === '${callback ? "user" : "tool"}' && bodyOf(m)?.includes(${JSON.stringify(output)}));
@@ -506,7 +590,7 @@ for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edite
             masked = ${callback};
             return { ...payload, ${field}: { ${field === "prediction" ? "type: 'content'," : ""} content: bodyOf(target) },
               messages: payload.messages.map(m => m === target ? { ...m, content: '${replacement}' } : m) };
-          });
+          });`}
         };`);
     }
     await writeFile(driver, `export default pi => {
@@ -559,8 +643,8 @@ for (const variant of ["context-edited-wait", "hook-edited-wait", "context-edite
     if (callback) parent.reply("Parent is busy until this boundary");
     const first = await f.provider(3, "");
     const hasOutput = (request: typeof first) => request.payload.messages.some(m => JSON.stringify(m.content).includes(output));
-    assert.equal(hasOutput(first), abort || variant === "normal");
-    if (!abort && variant !== "normal" && variant !== "hook-omitted-callback") assert.ok(first.last.includes(replacement));
+    assert.equal(hasOutput(first), abort || variant === "normal" || retainsText);
+    if (!abort && !retainsText && variant !== "normal" && !variant.includes("omitted")) assert.ok(first.last.includes(replacement));
     assert.equal(counts().inFlightTotal, 1);
     const payload: Record<string, unknown> = first.payload;
     const relocated = field && payload[field];

@@ -15613,6 +15613,12 @@ function waitRequest(args) {
 function sameWait(a, b) {
   return (a.return_when ?? "all") === (b.return_when ?? "all") && a.timeout_ms === b.timeout_ms && a.task_ids.length === b.task_ids.length && a.task_ids.every((task, i) => task === b.task_ids[i]);
 }
+function callbackText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content) || content.length !== 1) return;
+  const [part] = content;
+  if (isRecord(part) && part.type === "text" && typeof part.text === "string" && !("toolResult" in part || "functionResponse" in part)) return part.text;
+}
 function projectedBodies(messages, ctx) {
   const waits = /* @__PURE__ */ new Map();
   const callbacks = /* @__PURE__ */ new Map();
@@ -15620,8 +15626,9 @@ function projectedBodies(messages, ctx) {
   for (const message2 of messages) {
     if (message2.role === "assistant" && message2.stopReason !== "error" && message2.stopReason !== "aborted") {
       for (const part of message2.content ?? []) if (part.type === "toolCall" && part.name === waitName) originals.add(part.id);
-    } else if (message2.role === "custom" && isActionableCallback(message2) && typeof message2.details.callback_id === "string" && typeof message2.content === "string") {
-      callbacks.set(message2.details.callback_id, { customType: message2.customType, content: message2.content });
+    } else if (message2.role === "custom" && isActionableCallback(message2) && typeof message2.details.callback_id === "string") {
+      const content = callbackText(message2.content);
+      if (content !== void 0) callbacks.set(message2.details.callback_id, { customType: message2.customType, content });
     } else if (message2.role === "toolResult" && message2.toolName === waitName && !message2.isError && message2.content.length === 1 && message2.content[0].type === "text") {
       originals.add(message2.toolCallId);
       waits.set(message2.toolCallId, { text: message2.content[0].text });
@@ -15632,7 +15639,7 @@ function projectedBodies(messages, ctx) {
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type === "custom_message" && isActionableCallback(entry) && typeof entry.details.callback_id === "string") {
       const current = callbacks.get(entry.details.callback_id);
-      if (current?.customType === entry.customType && current.content === entry.content && (entry.customType === "larva-subagent-result" || entry.content === formatSubagentMessage(entry))) {
+      if (current?.customType === entry.customType && current.content === callbackText(entry.content) && (entry.customType === "larva-subagent-result" || current.content === formatSubagentMessage(entry))) {
         sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, customType: entry.customType, text: current.content });
       }
     }
@@ -15721,10 +15728,10 @@ function requestBodies(payload, projected) {
   for (const m of messages) {
     if (!isRecord(m) || m.isError) continue;
     if (m.role === "custom" && isRecord(m.details)) {
-      const id = m.details.callback_id;
-      match(m.content, (source) => {
+      const id = m.details.callback_id, text2 = callbackText(m.content);
+      if (text2 !== void 0) for (const source of byText.get(text2) ?? []) {
         if ("callbackId" in source && source.customType === m.customType && source.callbackId === id) matched.add(source.entryId);
-      });
+      }
     } else if (key2 === "messages" && m.role === "tool" && (m.name === void 0 || m.name === waitName)) {
       if (m.toolCallId === void 0 || m.tool_call_id === void 0 || m.toolCallId === m.tool_call_id) {
         match(m.content, wait(m.tool_call_id ?? m.toolCallId));
@@ -15776,7 +15783,7 @@ function nativeCallbacks(pi, ctx, child, isCurrent) {
   const branch = () => ctx.sessionManager.getBranch();
   const isCallback = (entry, { customType, details }) => entry.type === "custom_message" && entry.customType === customType && sameCallback(entry.details, details);
   const receipts = /* @__PURE__ */ new Map();
-  const projection = { receipts, matchesResult: (details, content) => content === formatSubagentMessage({ customType: "larva-subagent-result", details }) };
+  const projection = { receipts, matchesResult: (details, content) => callbackText(content) === formatSubagentMessage({ customType: "larva-subagent-result", details }) };
   function branchReceipts(selected) {
     let terminal;
     const last = selected.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
@@ -15804,7 +15811,7 @@ function nativeCallbacks(pi, ctx, child, isCurrent) {
       const status = (received ??= branchReceipts(getSelected()))(message2);
       if (status === "attempted" || entries.has(details.callback_id)) return "deferred";
       const content = formatSubagentMessage(message2);
-      const runnable = status === "recorded" && event.context?.canContinue && event.context.contextMessages.some((entry) => entry.role === "custom" && entry.customType === customType && sameCallback(entry.details, details) && entry.content === content);
+      const runnable = status === "recorded" && event.context?.canContinue && event.context.contextMessages.some((entry) => entry.role === "custom" && entry.customType === customType && sameCallback(entry.details, details) && callbackText(entry.content) === content);
       if (customType === "larva-subagent-uplink" && status === "recorded" && !runnable) return "deferred";
       if (!runnable) entries.set(details.callback_id, { type: "custom_message", customType, details, display: true, content });
       continueForCallback = true;
