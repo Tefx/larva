@@ -168338,7 +168338,7 @@ phases:
     - design/uplink-telemetry-and-watchdog-spec.md
     - design/runtime-state-and-artifact-boundary-spec.md
     depends_on:
-    - larva_parent_notify.sync_request_boundary_doc
+    - larva_parent_notify.fix_projected_text_blocks
     agent: gate-reviewer
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
@@ -168482,3 +168482,65 @@ phases:
       matching bodies can cause missed or repeated deliveries while filters Larva
       must observe MUST run before Larva. Verified git diff --check, git diff --exit-code
       plugins/codex/, and clean git status --porcelain.
+  - id: larva_parent_notify.fix_projected_text_blocks
+    name: 'Repair DELTA Gate Blocker NOTIFY-04: Projected Single Text-Block Callback
+      Settlement'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve blocking finding **NOTIFY-04** from the\
+      \ failed DELTA gate (`git:1a3e069d21c17c8ee553faeaedba3e782ee8af83`) across\
+      \ `src/pi-extension.ts`, coupled tests, and tracked Codex bundles:\n  1. **NOTIFY-04**\
+      \ (`src/pi-extension.ts:185-209` `projectedBodies` and sibling `stage` / `contextMessages`\
+      \ checks at `src/pi-extension.ts:404-405`, plus `matchesResult` at `src/pi-extension.ts:365-366`\
+      \ if applicable): A legal Pi `context_with_system` hook loaded before Larva\
+      \ normalizes a `custom` callback message string to a single native text block\
+      \ (`[{ type: \"text\", text }]`) with identical bytes, `customType`, and `details`.\
+      \ `projectedBodies` currently checks `typeof message.content === \"string\"\
+      ` only, dropping the candidate so `notify`, `ask`, and `larva-subagent-result`\
+      \ settle with missing request receipts (`pendingCallbacks=1` / replay on reload\
+      \ / `inFlightTotal=settling=1` after consumption).\n  2. **Required postcondition**:\
+      \ For the same callback identity and exact text, native `string` and single\
+      \ `[{ type: \"text\", text }]` block representations MUST settle identically\
+      \ across `projectedBodies` (and sibling `contextMessages` checks in `stage`\
+      \ / `matchesResult` if applicable) without interpreting image payloads, weakening\
+      \ exactness, or crediting metadata/prediction.\n  3. **Real packaged Pi RPC\
+      \ regression coverage**: Add regression coverage in `tests/e2e/pi-rpc.test.ts`\
+      \ with a pre-Larva `context_with_system` text-block normalization hook covering\
+      \ `notify`, `ask`, and `larva-subagent-result`, asserting `pendingCallbacks\
+      \ === 0`, `inFlightTotal === 0`, zero automatic replay on `/reload`, and preserving\
+      \ upstream omission, changed-body, and wait-substitution behavior.\n  4. **Build,\
+      \ Tracked Codex Bundles & Full Verification**: Rebuild `dist/` and tracked `plugins/codex/dist/*`\
+      \ cleanly (with zero `@earendil-works/pi-tui` references in `.mjs` bundles),\
+      \ and verify `npm run typecheck`, `npm run build && git diff --exit-code plugins/codex/`,\
+      \ `node scripts/build.mjs --check-only`, and full `npm test` with Chromium (`LARVA_TEST_CHROME`).\n\
+      \nImplementation Notes (Non-Binding):\n- Apply the `dse-closure` subgraph expansion\
+      \ protocol across `projectedBodies`, `stage` (`contextMessages`), `matchesResult`,\
+      \ and any sibling content-extraction checks in `src/pi-extension.ts` using a\
+      \ shared exact single-text extractor rather than duplicating inline predicates.\n\
+      - Keep exact text equality strict: accept only a plain `string` or a length-1\
+      \ array containing a single `{ type: \"text\", text: string }` block; reject\
+      \ multi-part arrays, image/non-text blocks, changed text, or metadata/prediction\
+      \ copies.\n- Keep `src/core/**` pure with zero runtime npm dependencies and\
+      \ zero host `~/.larva` or `~/.pi/agent` mutations.\n\nBoundary:\n- Owner: software-engineer.\
+      \ Repo: /Users/tefx/Projects/larva only.\n- scope.allowed_paths: [\"src/pi-extension.ts\"\
+      , \"tests/**\", \"plugins/codex/dist/**\"]\n- scope.blocked_paths: [\"plan.yaml\"\
+      , \"package.json\", \"tsconfig.json\"]\n- No release, version bump, or git push.\n\
+      \nAdmit:\n- `npm run typecheck`, `npm run build && git diff --exit-code plugins/codex/`,\
+      \ `node scripts/build.mjs --check-only`, and full `npm test` with Chromium (`LARVA_TEST_CHROME`)\
+      \ all pass on the committed tree, with packaged Pi RPC E2E coverage in `tests/e2e/pi-rpc.test.ts`\
+      \ proving identical settlement for `string` and `[{ type: \"text\", text }]`\
+      \ across `notify`, `ask`, and `larva-subagent-result` (`pendingCallbacks ===\
+      \ 0`, `inFlightTotal === 0`, zero `/reload` replay) while preserving omission,\
+      \ changed-body, and wait-substitution rejection.\n\nRecovery:\n- If native Pi\
+      \ `context_with_system` normalization or provider request serialization exposes\
+      \ a contract contradiction outside `scope.allowed_paths`, pause dependent work\
+      \ and raise an evidence-backed design objection with a minimal counterexample."
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node scripts/build.mjs --check-only && npm test
+    refs:
+    - src/pi-extension.ts
+    - tests/e2e/pi-rpc.test.ts
+    - plugins/codex/dist/pi-extension.js
+    depends_on:
+    - larva_parent_notify.sync_request_boundary_doc
+    agent: software-engineer
