@@ -98,7 +98,51 @@ test("Pi RPC preserves a terminal 0ms snapshot callback and substitutes only the
     }) : []), [[run_epoch, task_id, "Epoch one terminal text"]]);
 }));
 
-test("Pi RPC interrupts a positive wait for a cross-target ask without satisfying the wait", { timeout: 25_000 }, () => fixture(async f => {
+test("Pi RPC wakes an idle parent for a notice and retains exactly one delivery across reload", { timeout: 25_000 }, () => fixture(async f => {
+  const driver = join(f.cwd, "observe-terminal.mjs");
+  await writeFile(driver, `export default pi => {
+    let ui;
+    pi.on('session_start', (_, ctx) => { ui = ctx.ui; });
+    pi.events.on('larva:runtime-state-changed:v1', state => ui?.setStatus('fixture-pending', String(state.subagents.pendingResultCallbacks)));
+  };`);
+  const pi = f.pi(["-e", driver, "--larva-persona", "parent"]);
+  const spawn = "larva_subagent", uplink = "larva-subagent-uplink";
+  const from = await pi.prompt("Launch an idle notice sender");
+  (await f.provider(0, "Launch an idle notice sender")).reply([tool(spawn, { persona_id: "worker", task: "Send an idle notice" })]);
+  const receipt = await pi.toolResult(from, spawn);
+  (await f.provider(1, '"status":"accepted"')).reply("Parent is idle now");
+  await pi.settled(from);
+  const worker = await f.provider(1, "Send an idle notice");
+  const start = f.requests.length, wake = pi.frames.length;
+  worker.reply([tool("larva_parent", { mode: "notify", message: "Idle notice\n````text\npassword=fixture-secret" })]);
+  const continued = await f.provider(start, '"status":"emitted"');
+  assert.equal(continued.payload.model, "worker");
+  const consuming = await f.provider(start, "Continue with the recorded Larva subagent result, question, or notice.");
+  assert.equal(consuming.payload.model, "parent");
+  const { message } = await pi.frame(wake, "message_end", e => e.message?.customType === uplink);
+  assert.deepEqual([message.details.task_id, message.details.run_epoch, message.details.persona_id, message.details.mode],
+    [receipt.task_id, receipt.run_epoch, "worker", "notify"]);
+  assert.match(message.content, /still running; no reply required[^\n]*runtime event\/data/);
+  assert.ok(message.content.endsWith("\n`````text\nIdle notice\n````text\n[REDACTED]\n`````"));
+  assert.equal(consuming.payload.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes("Idle notice")).length, 1);
+  const terminal = f.requests.length;
+  continued.reply("Notice sender completed without a reply");
+  // Queue terminal settlement before the parent's notice turn ends. The same
+  // boundary must retire the notice receipt and deliver the independent result.
+  await pi.frame(wake, "extension_ui_request", e => e.statusKey === "fixture-pending" && e.statusText === "1");
+  consuming.reply("Parent observed the notice");
+  const completing = await f.provider(terminal, "Notice sender completed without a reply");
+  assert.equal(JSON.stringify(completing.payload.messages).split("Idle notice").length, 2);
+  completing.reply("Parent observed the terminal result");
+  await pi.settled(wake);
+  assert.deepEqual(await pi.reload(), identity("parent", "confirm"));
+  const { sessionFile } = await pi.rpc("get_state");
+  const notices = SessionManager.open(sessionFile).getBranch().flatMap(e => e.type === "custom_message" && e.customType === uplink ? [e.details] : []);
+  assert.deepEqual(notices, [message.details]);
+  assert.equal((await pi.rpc("get_messages")).messages.filter((e: any) => e.customType === uplink).length, 1);
+}));
+
+test("Pi RPC stages a notice burst during a positive wait and only an ask interrupts it", { timeout: 25_000 }, () => fixture(async f => {
   const pi = f.pi(["--larva-persona", "parent"]);
   const spawn = "larva_subagent", wait = "larva_subagent_wait", send = "larva_subagent_send";
   const from = await pi.prompt("Launch wait target and question sibling");
@@ -113,8 +157,15 @@ test("Pi RPC interrupts a positive wait for a cross-target ask without satisfyin
   const task_ids = [a.task_id];
   parent.reply([tool(wait, { task_ids, timeout_ms: 60_000 })]);
   await pi.frame(from, "tool_execution_update", e => e.toolName === wait);
+  const parentTool = "larva_parent", noticeTexts = ["Burst first\n```\npassword=fixture-secret", "Burst second"];
+  const burst = f.requests.length;
+  sibling.reply(noticeTexts.map(message => tool(parentTool, { mode: "notify", message })));
+  const continued = await f.provider(burst, '"status":"emitted"');
+  assert.equal(continued.payload.model, "worker");
+  assert.ok(!pi.frames.slice(from).some(e => e.type === "tool_execution_end" && e.toolName === wait));
+  assert.deepEqual(f.requests.slice(burst).map(r => r.payload.model), ["worker"]);
   const question = "Which isolated fixture should I use?";
-  sibling.reply([tool("larva_parent", { mode: "ask", message: question })]);
+  continued.reply([tool(parentTool, { mode: "ask", message: question })]);
   const { result } = await pi.frame(from, "tool_execution_end", e => e.toolName === wait, 5_000);
   const wire = JSON.parse(result.content[0].text);
   assert.deepEqual([wire.ready, wire.timed_out, wire.runs.map((r: typeof a) => [r.task_id, r.run_epoch, r.status])],
@@ -124,6 +175,12 @@ test("Pi RPC interrupts a positive wait for a cross-target ask without satisfyin
   const next = await f.provider(3, question);
   assert.equal(next.payload.model, "parent");
   assert.ok(next.payload.messages.some(m => m.content === result.content[0].text));
+  const request = JSON.stringify(next.payload.messages);
+  assert.match(request, /````text\\nBurst first\\n```\\n\[REDACTED\]\\n````/);
+  for (const text of ["Burst first", "Burst second"]) assert.equal(request.split(text).length, 2);
+  assert.equal(next.payload.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(question)).length, 1);
+  assert.ok(!request.includes("fixture-secret"));
+  assert.deepEqual(f.requests.slice(burst).map(r => r.payload.model), ["worker", "parent"]);
   next.reply([tool(send, { task_id: b.task_id, expected_run_epoch: b.run_epoch, message: "Use the smaller fixture" })]);
   const answered = await f.provider(3, "Use the smaller fixture");
   assert.equal(answered.payload.model, "worker");
@@ -139,11 +196,14 @@ test("Pi RPC interrupts a positive wait for a cross-target ask without satisfyin
   await pi.settled(from);
   const { sessionFile } = await pi.rpc("get_state");
   const branch = SessionManager.open(sessionFile).getBranch();
-  assert.deepEqual(branch.flatMap(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-uplink"
-    ? [entry.details].map(details => {
-      assert.ok(isRecord(details));
-      return [details.run_epoch, details.uplink_id, details.message];
-    }) : []), [[b.run_epoch, ask_unblock.pending_input.uplink_id, question]]);
+  const uplinks = branch.flatMap(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-uplink" && isRecord(entry.details)
+    ? [entry.details] : []);
+  assert.equal(uplinks.length, 3);
+  assert.ok(uplinks.every(row => row.run_epoch === b.run_epoch));
+  assert.deepEqual(new Set(uplinks.filter(row => row.mode === "notify").map(row => row.message)),
+    new Set(["Burst first\n```\n[REDACTED]", noticeTexts[1]]));
+  assert.deepEqual([uplinks[2].mode, uplinks[2].uplink_id, uplinks[2].message], ["ask", ask_unblock.pending_input.uplink_id, question]);
+  assert.equal(new Set(uplinks.map(row => row.callback_id)).size, 3);
   assert.ok(!branch.some(entry => entry.type === "custom_message" && entry.customType === "larva-subagent-result"));
 }));
 

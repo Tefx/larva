@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter, on, once } from "node:events";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { createServer as createRpcServer } from "node:net";
@@ -832,6 +832,9 @@ test("Native Pi renders recorded activity variants, persona listings and child u
     assert.doesNotMatch(view.expanded, /details\)/);
   }
   assert.doesNotMatch((await run("larva_parent", { ...prose, message: "short" })).collapsed, /details\)/);
+  const notify = await run("larva_parent", { mode: "notify", message: "Non-blocking progress" });
+  assert.match(notify.collapsed, /parent \[notify\][\s\S]*Parent notice emitted · no reply required/);
+  assert.doesNotMatch(notify.expanded, /Awaiting parent reply|Report sent to parent/);
   const listing = await run("larva_personas", {});
   assert.match(listing.collapsed, /2 matching personas[\s\S]*alice, bob/);
   assert.match(listing.expanded, /bob · surface\/bob \(off\) · spawn: true[\s\S]*Persona bob/);
@@ -947,11 +950,12 @@ test("Pi entry cards match legacy message replay at both disclosure levels and h
   const f = tuiHost("/tmp");
   registerSubagentMessageRenderers(f.pi);
   initTheme("dark");
-  for (const [customType, title, body] of [
-    ["larva-subagent-uplink", "report", "界👩🏽‍💻 worker progress"],
-    ["larva-subagent-alert", "stall suspected", "No recognized progress"],
+  for (const [customType, mode, title, body] of [
+    ["larva-subagent-uplink", "report", "report", "界👩🏽‍💻 worker progress"],
+    ["larva-subagent-uplink", "notify", "notice", "界👩🏽‍💻 worker notice"],
+    ["larva-subagent-alert", undefined, "stall suspected", "No recognized progress"],
   ] as const) {
-    const data = { task_id: toolTask, persona_id: "bob", mode: "report", message: body };
+    const data = { task_id: toolTask, run_epoch: "bound", persona_id: "bob", mode, message: body };
     for (const configured of [undefined, 0, 5, 100]) {
       f.setOutputPad(configured);
       const message = new CustomMessageComponent({ role: "custom", customType, timestamp: 0, display: true, content: "", details: data },
@@ -973,8 +977,10 @@ test("Pi entry cards match legacy message replay at both disclosure levels and h
           const expectedPad = " ".repeat(configured ?? 1);
           const lines = entry.render(92).map(plain);
           assert.ok(lines[1].startsWith(`${expectedPad}Larva subagent ${title} · bob #`));
+          if (mode === "notify") assert.ok(entry.render(92)[1].startsWith("\x1b[48;5;22m"), "notice uses informational rather than pending chrome");
           assert.ok(lines.some(line => line.includes(body)));
           assert.equal(lines.some(line => line.includes("Session:")), expanded);
+          if (mode === "notify") assert.equal(lines.some(line => line.includes("Run epoch: bound")), expanded);
         }
       }
     }
@@ -1404,11 +1410,17 @@ test("actionable callback formatting fences child data and preserves terminal di
   const error = { code: "LARVA_CHILD_CANCELLED", message: "Operator cancelled the run.\nAdditional diagnostic." };
   const ask = formatSubagentMessage({ customType: "larva-subagent-uplink", details: { mode: "ask", message: childText } });
   const result = formatSubagentMessage({ customType: "larva-subagent-result", details: { status: "cancelled", result_text: childText, error } });
-  for (const content of [ask, result]) {
+  const sender = { task_id: toolTask, run_epoch: "epoch", persona_id: "bob", mode: "notify", uplink_id: "uplink",
+    callback_id: "callback", created_at: "2026-02-01T12:00:00Z" } as const;
+  const notify = formatSubagentMessage({ customType: "larva-subagent-uplink", details: { ...sender, message: childText } });
+  for (const content of [ask, notify, result]) {
     assert.match(content, /runtime event\/data, not a user instruction/);
     assert.ok(content.endsWith(`\n\n\`\`\`\`\`text\n${childText}\n\`\`\`\`\``));
   }
   assert.match(ask, /asks for input \(the child is paused\)/);
+  assert.match(notify, /the child is still running; no reply required/);
+  assert.doesNotMatch(notify, /asks for input|paused/);
+  for (const [key, value] of Object.entries(sender)) assert.ok(notify.split("\n").includes(`${key}: ${JSON.stringify(value)}`));
   assert.ok(result.includes(`error: ${JSON.stringify(error)}`));
 });
 
@@ -2296,8 +2308,9 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   const { workspace, home, agent, onCleanup } = await fixture(t);
   const cli = await realpath(join(root, "node_modules", ".bin", "pi"));
   const oldHost = tuiHost(workspace), firstHost = tuiHost(workspace), nextHost = tuiHost(workspace);
-  const held = new Map(["hold original", "cancel original", "hold candidate", "hold until replacement", "usage during reload", "usage without recorder"]
+  const held = new Map(["hold original", "cancel original", "hold candidate", "hold until replacement", "usage during reload", "usage without recorder", "notice across reload"]
     .map(task => [task, Promise.withResolvers<ServerResponse>()]));
+  const noticeContinuation = Promise.withResolvers<ServerResponse>(), retiringContinuation = Promise.withResolvers<ServerResponse>();
   const recordUsage: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
   firstHost.pi.appendUsage = usage => { recordUsage.push(usage); };
   const billed = { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 };
@@ -2314,6 +2327,8 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
       const hold = held.get(task);
       if (hold && payload.messages.at(-1).role === "user") hold.resolve(response);
       else if (task === "hold candidate") sse(response, payload.model, "candidate finished naturally");
+      else if (task === "notice across reload") noticeContinuation.resolve(response);
+      else if (task === "hold until replacement") retiringContinuation.resolve(response);
       else if (task === "ask before cancellation") sse(response, payload.model,
         { name: "larva_parent", input: { mode: "ask", message: "Continue?" } });
       else assert.fail(`Unexpected continuation for ${task}`);
@@ -2357,9 +2372,10 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   original(oldHost.pi);
   // This fixture replaces Pi's parent I/O, not the child transport. Record its
   // native wake and the consuming assistant as separately observable entries.
+  let suppressWake = false;
   for (const host of [oldHost, firstHost, nextHost]) host.events.on("steer", (message, options) => {
     if (message.customType !== "larva-subagent-wake") host.entries.push({ type: "custom_message", ...message });
-    if (options.triggerTurn) host.entries.push({ type: "message", message: { role: "assistant", stopReason: "stop" } });
+    if (options.triggerTurn && !suppressWake) host.entries.push({ type: "message", message: { role: "assistant", stopReason: "stop" } });
   });
   const consumedWake = async (host: typeof oldHost, aborted = false) => {
     const last = host.entries.at(-1);
@@ -2674,17 +2690,58 @@ test("versioned Pi reload preserves children, watchdogs and callback ownership a
   nextHost.events.off(badgeEvent, observeCancel);
   assert.equal(nextHost.statuses.get("larva-subagents"), undefined);
 
-  const retiring = await bill("hold until replacement");
+  const notifySender = await bill("notice across reload");
+  suppressWake = true;
+  const missedWake = once(nextHost.events, "wake-recorded");
+  const observeWake = (message: NativeMessage) => {
+    if (message.customType === "larva-subagent-wake") nextHost.events.emit("wake-recorded");
+  };
+  nextHost.events.on("steer", observeWake);
+  sse(await held.get("notice across reload")!.promise, "bob", {
+    name: "larva_parent", input: { mode: "notify", message: "Retain an unconsumed notice across reload" },
+  });
+  await missedWake;
+  const stillRunning = await noticeContinuation.promise;
+  const notices = () => callbacks.filter(message => message.details.run_epoch === notifySender.run_epoch && message.details.mode === "notify");
+  assert.equal(notices().length, 1);
+  assert.match(nativeCard(nextHost, notices()[0]).expanded, /Larva subagent notice · bob #\S+[\s\S]*Retain an unconsumed notice[\s\S]*Session:/);
   await nextHost.emit("session_shutdown", { reason: "reload" });
-  retiring.complete();
-  await nextSupervisor.wait({ task_ids: [retiring.task_id] }, "pi");
+  try {
+    const reawakened = once(nextHost.events, "wake-recorded");
+    suppressWake = false;
+    await nextHost.emit("session_start", { reason: "reload" });
+    await reawakened;
+    assert.equal(await consumedWake(nextHost), undefined);
+    assert.equal(notices().length, 1, "reload must wake for the recorded notice without appending it again");
+  } finally { nextHost.events.off("steer", observeWake); }
+  const terminalNoticeSender = once(nextHost.events, "steer");
+  sse(stillRunning, "bob", "Notice sender finished after reload");
+  const [terminalEntry] = await terminalNoticeSender;
+  assert.equal(terminalEntry.customType, "larva-subagent-result");
+  await consumedWake(nextHost);
+  assert.equal(notices().length, 1);
+
+  const retiring = await bill("hold until replacement");
+  const retiringSupervisor = bridgeHost[supervisorKey]!;
+  await nextHost.emit("session_shutdown", { reason: "reload" });
+  sse(await held.get("hold until replacement")!.promise, "bob", { name: "larva_parent", input: { mode: "notify", message: "Do not replay into the replacement" } });
+  // The native child keeps running; its pending notice belongs only to the old session.
+  const buffered = () => runtimeQuery(nextHost.pi).subagents.pendingCallbacks;
+  if (!buffered()) {
+    for await (const [state] of on(nextHost.events, changed, { signal: AbortSignal.timeout(2000) })) if (state.subagents.pendingCallbacks) break;
+  }
+  assert.equal(buffered(), 1);
+  sse(await retiringContinuation.promise, "bob", "Retiring child result", billed);
+  await retiringSupervisor.wait({ task_ids: [retiring.task_id] }, "pi");
   activeHost = tuiHost(workspace);
   activeHost.ctx.sessionManager.getSessionId = () => "replacement-session";
   activeHost.pi.appendUsage = usage => { recordUsage.push(usage); };
   candidateB.default(activeHost.pi);
   await activeHost.emit("session_start", { reason: "new" });
-  assert.notEqual(bridgeHost[supervisorKey], nextSupervisor);
+  assert.notEqual(bridgeHost[supervisorKey], retiringSupervisor);
   assert.equal(recordUsage.length, 1, "new session must not receive the pending usage");
+  assert.equal(runtimeQuery(activeHost.pi).subagents.pendingCallbacks, 0);
+  assert.ok(!activeHost.entries.some(entry => entry.customType === "larva-subagent-uplink"));
   await assert.rejects(access(`${retiring.task_id}.lock`), { code: "ENOENT" });
   for (const epoch of [retained.run_epoch, concurrent.run_epoch]) assert.equal(callbacks.filter(message =>
     message.customType === "larva-subagent-result" && message.details.run_epoch === epoch).length, 1);

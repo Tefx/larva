@@ -25,16 +25,19 @@ export function registerSubagentMessageRenderers(pi: Pick<ExtensionAPI, "registe
     options: EntryRenderOptions & Partial<Pick<MessageRenderOptions, "outputPad">>, theme: Theme) => {
     const d = fields(data);
     const outputPad = options.outputPad ?? pi.getSettings?.()?.outputPad ?? 1;
-    const alert = type === "larva-subagent-alert", uplink = type === "larva-subagent-uplink", report = uplink && d.mode === "report";
-    const status = uplink ? report ? "report" : "needs input" : alert ? "stall suspected" : str(d.status) || "result";
+    const alert = type === "larva-subagent-alert", uplink = type === "larva-subagent-uplink";
+    const informational = uplink && (d.mode === "report" || d.mode === "notify");
+    const status = uplink ? d.mode === "notify" ? "notice" : d.mode === "report" ? "report" : "needs input"
+      : alert ? "stall suspected" : str(d.status) || "result";
     const diagnostics = [message(d.error), message(d.output_diagnostic)].filter(Boolean);
     const artifact = valueLine("Artifact", fields(d.full_output_artifact).path);
-    const footers = [artifact, artifact && "Full output: /larva-subagent → Output", valueLine("Session", d.task_id)].filter(Boolean);
+    const footers = [artifact, artifact && "Full output: /larva-subagent → Output", valueLine("Session", d.task_id),
+      uplink && valueLine("Run epoch", d.run_epoch)].filter((line): line is string => !!line);
     const title = join(`Larva subagent ${status}`, subagentIdentity(identity(d)));
     const failed = !uplink && (status === "failed" || !!d.output_diagnostic);
-    const pending = !failed && !report && status !== "success";
+    const pending = !failed && !informational && status !== "success";
     const bg = failed ? "toolErrorBg" : pending ? "toolPendingBg" : "toolSuccessBg";
-    const fg = failed ? "error" : pending ? "warning" : report ? "accent" : "success";
+    const fg = failed ? "error" : pending ? "warning" : informational ? "accent" : "success";
     const output = str(uplink ? d.message : d.result_text ?? d.result_preview);
     const presentation = presentSubagentResult(output || (alert ? "No recognized progress. The run can still recover."
       : uplink || diagnostics.length ? "" : "No final subagent output is available."));
@@ -338,8 +341,10 @@ function resultView(name: string, d: Fields, details: unknown, args: Fields, vie
       });
       break;
     }
-    case "larva_parent": add(d.status === "awaiting_parent" ? "Awaiting parent reply" : "Report sent to parent",
-      d.status === "awaiting_parent" ? "warning" : "accent"); break;
+    case "larva_parent":
+      if (d.status === "awaiting_parent") add("Awaiting parent reply", "warning");
+      else add(args.mode === "notify" ? "Parent notice emitted · no reply required" : "Report sent to parent", "accent");
+      break;
     default: add(partial ? "Working…" : human(d.status) || description, "accent");
   }
 }

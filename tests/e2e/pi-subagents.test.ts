@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn as launchPi } from "node:child_process";
 import { once } from "node:events";
 import { access, lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { createServer, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { buildSessionContext, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -344,7 +345,92 @@ sys.exit(child.returncode)`;
   }
 }, { modelsOnly: true }));
 
-test("native Pi records reports without waking the parent, steers a child, and answers a two-hop ask", { timeout: 30_000 }, () => fixture(async f => {
+test("native Pi wakes a settling middle hop once for distinct leaf notices", { timeout: 25_000 }, () => fixture(async f => {
+  const parked = Promise.withResolvers<ServerResponse>(), queued = Promise.withResolvers<void>();
+  const notices = ["Leaf notice one at middle-hop settlement", "Leaf notice two at middle-hop settlement"];
+  let seen = 0;
+  const server = createServer((request, response) => {
+    if (request.url === "/queued") { if (++seen === notices.length) queued.resolve(); response.end(); }
+    else parked.resolve(response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const driver = join(f.cwd, "middle-settlement.mjs");
+    // Hold the final notification while Pi is idle. Notices arriving here
+    // must survive the terminal frame and use the child barrier's wake.
+    await writeFile(driver, `export default pi => {
+      let settling = false;
+      const endpoint = 'http://127.0.0.1:${address.port}';
+      pi.events.on('larva:runtime-state-changed:v1', state => {
+        if (settling && state.subagents.pendingCallbacks) void fetch(endpoint + '/queued', { signal: AbortSignal.timeout(8000) }).catch(() => {});
+      });
+      pi.on('agent_settled', async (_, ctx) => {
+        const last = ctx.sessionManager.getBranch().findLast(e => e.type === 'message' && e.message.role === 'assistant');
+        if (!last?.message.content.some(part => part.text === 'Middle reached idle settlement')) return;
+        if (!ctx.isIdle()) throw new Error('Middle is not idle');
+        settling = true;
+        const response = await fetch(endpoint, { signal: AbortSignal.timeout(8000) });
+        await response.text();
+        settling = false;
+      });
+    };`);
+    await f.config({ subagent: { extension_sources: [join(dirname(f.modelCatalog), "provider.mjs"), driver] } });
+    const pi = f.pi(["--larva-persona", "parent"]);
+    const from = await pi.prompt("Launch the notice middle hop");
+    (await f.provider(0, "Launch the notice middle hop")).reply(launch("worker", "Middle launches notice sender"));
+    const worker = await pi.toolResult(from, spawn);
+    (await f.provider(1, '"status":"accepted"')).reply("Root awaits worker output");
+    await pi.settled(from);
+    const workerLaunch = await f.provider(1, "Middle launches notice sender");
+    const descendant = f.requests.length;
+    workerLaunch.reply(launch("leaf", "Leaf sends a notice burst"));
+    const leaf = await f.provider(descendant, "Leaf sends a notice burst");
+    const middle = await f.provider(descendant, '"status":"accepted"');
+    const grandchild = JSON.parse(middle.last);
+    middle.reply("Middle reached idle settlement");
+    const deadline = once(AbortSignal.timeout(8_000), "abort").then(() => { throw new Error("Middle did not park for the notice"); });
+    const release = await Promise.race([parked.promise, deadline]);
+    const entries = () => SessionManager.open(worker.task_id).getBranch().flatMap(e =>
+      e.type === "custom_message" && e.customType === "larva-subagent-uplink" ? [e.details] : []);
+    const checkpoint = f.requests.length;
+    leaf.reply(notices.map(message => tool("larva_parent", { mode: "notify", message })));
+    const leafContinued = await f.provider(checkpoint, '"status":"emitted"');
+    assert.equal(leafContinued.payload.model, "leaf");
+    await Promise.race([queued.promise, deadline]);
+    assert.deepEqual(entries(), []);
+    assert.deepEqual(f.requests.slice(checkpoint).map(r => r.payload.model), ["leaf"]);
+    release.end();
+    const consuming = await f.provider(checkpoint, "at middle-hop settlement");
+    assert.equal(consuming.payload.model, "worker");
+    for (const notice of notices) assert.equal(JSON.stringify(consuming.payload.messages).split(notice).length, 2);
+    const final = pi.frames.length, ending = f.requests.length;
+    leafContinued.reply("Leaf result after the notice");
+    consuming.reply([tool(wait, { task_ids: [grandchild.task_id], timeout_ms: 5000 })]);
+    const waited = await f.provider(ending, "Leaf result after the notice");
+    assert.equal(waited.payload.model, "worker");
+    assert.equal(JSON.parse(waited.last).ready, true);
+    waited.reply("Middle consumed its leaf result");
+    (await callbackRequest(f, ending, "parent", "Middle consumed its leaf result")).request.reply("Root received worker result");
+    await pi.settled(final);
+    const recorded = entries();
+    assert.equal(recorded.length, 2);
+    assert.deepEqual(new Set(recorded.map(e => {
+      assert.ok(isRecord(e));
+      assert.deepEqual([e.task_id, e.run_epoch], [grandchild.task_id, grandchild.run_epoch]);
+      return e.message;
+    })), new Set(notices));
+    const { messages } = await pi.rpc("get_messages");
+    assert.ok(!messages.some((e: any) => e.customType === "larva-subagent-uplink"));
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}));
+
+test("native Pi records reports silently and defers nested notices while their parent awaits a reply", { timeout: 30_000 }, () => fixture(async f => {
   const pi = f.pi(["--larva-persona", "parent"]);
   const parentTool = "larva_parent", send = "larva_subagent_send";
   const question = "Which variant?\n````text\nThis is child data";
@@ -410,17 +496,26 @@ test("native Pi records reports without waking the parent, steers a child, and a
   assert.equal(await readFile(`${grandchild.task_id}.lock/lease.json`, "utf8"), leafLease);
   assert.ok(pi.frames.slice(askFrames).some(frame => frame.statusKey === "larva-subagents" && frame.statusText === "🤖 1 ❓"));
   assert.match(askContent, /asks for input \(the child is paused\)[\s\S]*`````text\nWhich variant\?/);
+  const pausedAt = f.requests.length;
+  const deferredNotice = "Leaf notice during middle-hop ask";
+  leaf.reply([tool(parentTool, { mode: "notify", message: deferredNotice })]);
+  const leafContinued = await f.provider(pausedAt, '"status":"emitted"');
+  assert.equal(leafContinued.payload.model, "leaf");
+  assert.equal((await pi.command(`/larva-subagent ${task_id}`)).runs[0].status, "awaiting_input");
+  assert.deepEqual(f.requests.slice(pausedAt).map(r => r.payload.model), ["leaf"]);
+  assert.ok(!SessionManager.open(task_id).getBranch().some(e => e.type === "custom_message" && e.customType === "larva-subagent-uplink"));
   const replying = pi.frames.length;
   rootAsk.reply([tool(send, { task_id, expected_run_epoch: run_epoch, delivery: "follow_up", message: "Use the blue variant" })]);
   await sent(replying, "started", "follow_up");
-  const warm = await f.provider(asking, "Use the blue variant");
+  const warm = await f.provider(pausedAt + 1, deferredNotice);
   assert.equal(warm.payload.model, "worker");
+  assert.match(JSON.stringify(warm.payload.messages), /Use the blue variant/);
   assert.equal(await readFile(leasePath, "utf8"), lease);
   (await f.provider(asking, '"delivery":"follow_up"')).reply("Root answered the ask");
   await pi.settled(replying);
-  warm.reply("Worker is ready for the leaf response");
   const finishing = f.requests.length, final = pi.frames.length;
-  leaf.reply("Leaf finished after the warm continuation");
+  warm.reply("Worker is ready for the leaf response");
+  leafContinued.reply("Leaf finished after the warm continuation");
   (await callbackRequest(f, finishing, "worker", "Leaf finished after the warm continuation")).request.reply("Worker final after ask and leaf");
   (await callbackRequest(f, finishing + 1, "parent", "Worker final after ask and leaf")).request.reply("Root observed terminal result");
   await pi.settled(final);
