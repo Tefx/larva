@@ -168561,7 +168561,7 @@ phases:
   - id: larva_parent_notify.fix_edit_and_carrier_parity
     name: 'Repair DELTA Gate Blockers NOTIFY-04A & NOTIFY-04B: Context-Edit & Provider
       Carrier Parity'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking findings **NOTIFY-04A** and\
       \ **NOTIFY-04B** from the failed DELTA gate (`git:dc0ee5a024587589025cb4efef14dd8dc5fcdbd2`)\
@@ -168638,3 +168638,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T09:09:13.267305Z'
+    done_at: '2026-12-17T09:21:00.278267+00:00'
+    evidence: Commit ae2107126dfe7db7781fac627a6b8cf605e61051 fast-forward integrated
+      onto main (worktree removed cleanly). Closed NOTIFY-04A (exported shared callbackText
+      from src/runtime/settlement-barrier.ts to src/pi-extension.ts; branchCallbackEvidence.visible
+      treats string and single-text-block context_edit replacements identically for
+      callbacks while keeping queuedWaits strict isDeepStrictEqual) and NOTIFY-04B
+      (requestBodies serialized user arm requires single-carrier !Array.isArray(content)
+      || content.length === 1 for callback matching while preserving wait/toolResult
+      matching). Added packaged Pi RPC E2E tests (persisted representation-only edit
+      across reload for notify + result; [text, text] and [text, image] wire carriers)
+      and unit tests in tests/unit/supervisor.test.ts. Verified npm run typecheck,
+      npm run build && git diff --exit-code plugins/codex/, node scripts/build.mjs
+      --check-only, targeted checks (30/30), and full npm test with Chromium (432
+      passed, 0 failed, 0 skipped).
