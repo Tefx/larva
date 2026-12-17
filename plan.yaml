@@ -168265,7 +168265,7 @@ phases:
       (pass, clean tree).
   - id: larva_parent_notify.gate
     name: Independent Consolidated FULL Gate for Parent Notify Mode
-    status: pending
+    status: claimed
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Independent consolidated acceptance gate (DELTA re-verification following\
       \ `larva_parent_notify.repair_notify_gate_blockers` and `larva_parent_notify.sync_request_boundary_doc`,\
@@ -168340,6 +168340,8 @@ phases:
     depends_on:
     - larva_parent_notify.fix_projected_text_blocks
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-17T09:00:36.418776Z'
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
     status: done
