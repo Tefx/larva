@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { RunSnapshot } from "../../src/core/types.ts";
 import { captureProcessIdentity } from "../../src/store/process-identity.ts";
 import { fixture, tool } from "./fixture.ts";
 
@@ -291,8 +292,9 @@ try {
   }
 }));
 
-test("packaged MCP detaches from each actionable ask and delivers follow-up to the same live run", { timeout: 30_000 }, () => fixture(async f => {
-  const client = f.mcp(), send = "larva_subagent_send", parent = "larva_parent";
+test("packaged MCP detaches on ask, observes report and notify, and delivers follow-up to the same live run", { timeout: 30_000 }, () => fixture(async f => {
+  // Exercise the current dist-only package; the tracked Codex payload is rebuilt at consolidation.
+  const client = f.cliMcp(), send = "larva_subagent_send", parent = "larva_parent";
   await client.initialize();
   const task = "Ask two questions then accept a queued follow-up";
   const spawning = client.ok(spawn, { ...worker, cwd: f.cwd, task, wait_for_completion: true }, 7_000);
@@ -323,8 +325,18 @@ test("packaged MCP detaches from each actionable ask and delivers follow-up to t
   const live = await f.provider(2, "Second answer");
   const snapshot = (await client.ok(status, { task_id })).runs[0];
   assert.deepEqual([snapshot.status, snapshot.pending_input], ["running", null]);
-  live.reply([tool(parent, { mode: "report", message: "I have both answers" })]);
+  const notice = "Ready to integrate <review>";
+  live.reply([tool(parent, { mode: "report", message: "I have both answers" }), tool(parent, { mode: "notify", message: notice })]);
   const reported = await f.provider(3, '"status":"emitted"');
+  const observed = await client.ok(wait, { task_ids: [task_id], timeout_ms: 50 });
+  assert.deepEqual([observed.ready, observed.timed_out, observed.awaiting_input], [false, true, undefined]);
+  const continuing: RunSnapshot = observed.runs[0];
+  assert.deepEqual([continuing.status, continuing.pending_input], ["running", null]);
+  // The sibling tools may emit in either order.
+  const uplinkKinds = (run: RunSnapshot) => run.interactions?.map(({ kind }) => kind) ?? [];
+  const noticeEntry = continuing.interactions?.find(({ kind }) => kind === "notify");
+  assert.deepEqual([noticeEntry?.direction, noticeEntry?.message], ["child_to_parent", notice]);
+  assert.deepEqual(uplinkKinds(continuing).slice(-2).sort(), ["notify", "report"]);
   const queued = await client.ok(send, { ...reply, delivery: "follow_up", message: "Queued follow-up" });
   assert.deepEqual(queued, { task_id, run_epoch, status: "queued", delivery: "follow_up" });
   reported.reply("Working before follow-up");
@@ -339,7 +351,8 @@ test("packaged MCP detaches from each actionable ask and delivers follow-up to t
   assert.deepEqual(finished.runs[0].tool_snapshots, exact.tool_snapshots);
   assert.ok(exact.tool_snapshots.length >= 3);
   assert.deepEqual(exact.interactions, finished.runs[0].interactions);
-  assert.deepEqual(exact.interactions.map((row: { kind: string }) => row.kind), ["ask", "steer", "ask", "steer", "report", "follow_up"]);
+  assert.deepEqual(uplinkKinds(exact), [...uplinkKinds(continuing), "follow_up"]);
+  assert.deepEqual(uplinkKinds(continuing).slice(0, -2), ["ask", "steer", "ask", "steer"]);
   for (const name of [status, panel]) await client.error(name, { task_id, detail: "full" }, "LARVA_BAD_INPUT");
   const uplinks = SessionManager.open(task_id).getBranch().flatMap(entry => {
     if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== parent) return [];
@@ -347,10 +360,11 @@ test("packaged MCP detaches from each actionable ask and delivers follow-up to t
     assert.equal(content.type, "text");
     return [JSON.parse(content.text).status];
   });
-  assert.deepEqual(uplinks, ["awaiting_parent", "awaiting_parent", "emitted"]);
+  assert.deepEqual(uplinks, ["awaiting_parent", "awaiting_parent", "emitted", "emitted"]);
   await client.error(send, { ...reply, message: "Too late" }, "LARVA_SESSION_NOT_ACTIVE");
   await client.error(send, { task_id: join(f.sessions, "missing.jsonl"), message: "Not owned" }, "LARVA_SESSION_NOT_FOUND");
   assert.equal((await client.close()).code, 0);
+  assert.deepEqual(client.frames.filter(frame => frame.method !== undefined), []);
   assert.throws(() => process.kill(before.child_pid, 0), { code: "ESRCH" });
   await assert.rejects(access(`${task_id}.lock`), { code: "ENOENT" });
 }));

@@ -58,6 +58,10 @@ createInterface({input:process.stdin}).on('line', line => {
       if (q.streamingBehavior) return reply(q, {disposition:'queued'});
       task = q.message; reply(q, {disposition:'started'});
       if (task.startsWith('complete')) settled();
+      if (task === 'uplink-burst') {
+        for (let i = 0; i < 26; i++) send({type:'larva_child_uplink', mode:'report', uplink_id:'report-'+i, message:'Report '+i});
+        send({type:'larva_child_uplink', mode:'notify', uplink_id:'notice', message:'x'.repeat(601)});
+      }
       if (task === 'abort-task') send({type:'agent_settled', aborted:true});
       return;
     case 'get_last_assistant_text': if (task !== 'hold-output' || outputReleased) return output(q); outputRequest = q; return;
@@ -842,6 +846,35 @@ test("MCP panel pages disk sessions and merges live epochs into active and recen
       assert.equal((await panel(args)).structuredContent.error.code, "LARVA_BAD_INPUT");
     }
     assert.equal((await panel({ scope: "recent", cursor: next_cursor })).structuredContent.error.code, "LARVA_BAD_INPUT");
+  });
+}));
+
+test("MCP observes a notify only in the bounded live interaction history", () => fixture(async f => {
+  await withServer(f, server, async c => {
+    await c.request("initialize", init);
+    const accepted = await c.call("larva_subagent", { ...input, cwd: f.work, task: "uplink-burst" });
+    const { task_id, run_epoch } = accepted.structuredContent;
+    let status;
+    const deadline = performance.now() + 3_000;
+    for (;;) {
+      status = await c.call("larva_subagent_status", { task_id });
+      if (status.structuredContent.runs[0].interactions?.at(-1)?.kind === "notify") break;
+      assert.ok(performance.now() < deadline, "notify did not reach the run snapshot");
+      await delay(10);
+    }
+    const [live] = status.structuredContent.runs;
+    assert.equal(live.status, "running");
+    assert.equal(live.pending_input, undefined);
+    assert.deepEqual(live.interactions.map(({ uplink_id }: { uplink_id: string }) => uplink_id),
+      [...Array.from({ length: 24 }, (_, i) => `report-${i + 2}`), "notice"]);
+    const { kind, direction, message } = live.interactions.at(-1);
+    assert.deepEqual([kind, direction, message], ["notify", "child_to_parent", "x".repeat(600)]);
+    const waiting = await c.call("larva_subagent_wait", { task_ids: [task_id], timeout_ms: 50 });
+    assert.deepEqual(waiting.structuredContent, { runs: [live], ready: false, timed_out: true, terminal_outputs: {} });
+    const pinned = await c.call("larva_subagent_panel", { run_epochs: [{ task_id, run_epoch }] });
+    assert.deepEqual(pinned.structuredContent, { runs: [live], startup_failures: [], row_errors: [] });
+    assert.equal((await c.request("ping")).error, undefined);
+    assert.deepEqual(c.replies.filter(({ message }) => message.method !== undefined), []);
   });
 }));
 

@@ -651,7 +651,7 @@ const app = String.raw`function (surface, modes, version) {
     element('h3', 'Interactions', parent);
     const list = element('ol', undefined, parent);
     list.className = 'telemetry interactions';
-    const labels = { report: 'Report', ask: 'Question', steer: 'Steer', follow_up: 'Follow-up' };
+    const labels = { report: 'Report', notify: 'Notice', ask: 'Question', steer: 'Steer', follow_up: 'Follow-up' };
     for (const interaction of run.interactions) {
       const item = element('li', undefined, list);
       const direction = interaction.direction === 'child_to_parent' ? 'Child → Parent' : 'Parent → Child';

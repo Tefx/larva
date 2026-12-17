@@ -40,7 +40,11 @@ For a named file, its stem is the persona ID. Equivalent Markdown (`.md`) and JS
 
 In Pi and MCP, use `larva_subagent_send` to steer an active child or reply to a child paused in `awaiting_input`. A known but inactive session returns `LARVA_SESSION_NOT_ACTIVE`. Both consoles let you inspect pending input and cancel the paused run; neither provides a reply input.
 
-In native Pi, child questions and terminal results can wake the parent model. A bounded `larva_subagent_wait` can deliver the terminal result instead of a separate callback. Prefer push to polling in interactive Pi; in `pi -p` or JSON mode, collect dependent results before exit. Progress reports and soft stall warnings appear as transcript cards without entering model context or interrupting a turn. By default the soft watchdog fires after half the hard silence deadline (30 minutes of 60); bounded child tools can defer only the inherited soft warning, not cancellation.
+A launched child uses `larva_parent` with `report` for silent progress, `notify` when its immediate parent should act but the child can keep working, or `ask` when it needs a reply before continuing. Only `ask` must be a solo call and can park the child in `awaiting_input`. In native Pi, notices, questions, and terminal results can wake the parent model. Progress reports and soft stall warnings appear as transcript cards without entering model context or interrupting a turn. A bounded `larva_subagent_wait` can deliver the terminal result instead of a separate callback. Prefer push to polling in interactive Pi; in `pi -p` or JSON mode, collect dependent results before exit.
+
+The Pi and Codex Timeline tabs show notices separately from pending questions. External MCP does not push notices or wake Codex: observe them in the run's bounded `interactions` via status, wait, or the panel, not as pending input. See [Pi delivery rules](docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md#steering-and-pending-input) for reload, suspension, and bursts.
+
+By default the soft watchdog fires after half the hard silence deadline (30 minutes of 60); bounded child tools can defer only the inherited soft warning, not cancellation.
 
 Start with the [user guide](docs/guides/USER_GUIDE.md) or the [operator guide](docs/guides/USAGE.md). See the [documentation index](docs/README.md) for all guides and reference documents. The [0.9 architecture specification](design/larva-0.9-architecture.md) is the binding contract.
 

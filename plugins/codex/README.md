@@ -6,4 +6,8 @@ Install **Larva Subagents** from the Larva marketplace. The plugin runs the bund
 
 Open **Larva Subagents** from the thread to inspect active, recent, or recorded sessions. Spawn and wait cards follow the original run, even if its session is later resumed. Closing a view does not cancel a child. See [the skill](skills/larva-subagent/SKILL.md) for workspace selection and delegation rules.
 
-In Codex, inspect progress reports in the Timeline or with `larva_subagent_status`; use wait or status to observe pending input, stalls, and results. Native Pi's transcript cards and model-waking question/result callbacks are not Codex notifications. Both hosts default the soft stall warning to half the hard silence deadline (30 minutes of 60). Bounded child `bash` and subagent `wait` calls can defer an inherited soft warning without extending the hard deadline.
+In Codex, inspect progress reports and actionable **Notice** entries in the Timeline or in `RunSnapshot.interactions` returned by status or wait. The Timeline shows the sender direction, timestamp, and redacted message preview. These are the latest 25 interactions per run, not a complete transcript or a push channel.
+
+Launched Pi children can use `larva_parent` to `report` progress silently, `notify` the immediate parent without pausing, or `ask` for a reply. This is a child tool, not a Codex tool. Native Pi can wake its parent model on a notice, question, or result; MCP does not wake Codex. Only a confirmed `ask` parks the child and appears as **Pending input**; `notify` does not make wait return early. Use `larva_subagent_send` to reply to a paused child.
+
+Both hosts default the soft stall warning to half the hard silence deadline (30 minutes of 60). Bounded child `bash` and subagent `wait` calls can defer an inherited soft warning without extending the hard deadline.

@@ -173,10 +173,10 @@ function accept(app: ReturnType<typeof mount>) {
 
 const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as Theme;
 
-function overlay(rows = 30, requestRender = () => {}) {
+function overlay(rows = 30, requestRender = () => {}, colors: Pick<Theme, "fg" | "bold"> = theme) {
   let component: { render(width: number): string[]; handleInput(data: string): void };
   const ctx = { ui: { custom: (factory: Function) => new Promise(resolve => {
-    component = factory({ terminal: { rows }, requestRender }, theme, {}, resolve);
+    component = factory({ terminal: { rows }, requestRender }, colors, {}, resolve);
   }) } } as unknown as ExtensionContext;
   return { ctx, key: (data: string) => component.handleInput(data),
     render: (width = 80) => component.render(width).map(terminalText) };
@@ -283,6 +283,44 @@ test("Pi wait distinguishes a settled first_error non-match from a non-consuming
   const snapshot = waitCard({ runs, ready: true, timed_out: false }, false, { timeout_ms: 0 })(100, false);
   assert.match(snapshot, /Snapshot · Ready · 1\/1 ready \(execution\)[\s\S]*Completed fixture/);
   assert.doesNotMatch(snapshot, /No errors|Waiting…/);
+});
+
+const notice = {
+  id: "notice-1", direction: "child_to_parent", kind: "notify", message: "Review <em>ready</em> for integration",
+  created_at: "2026-01-01T00:00:02Z",
+} as const;
+
+test("Pi Timeline renders a notice without pending-input state", async () => {
+  const warnings: string[] = [];
+  const app = overlay(30, undefined, { bold: theme.bold, fg(color, text) {
+    if (color === "warning") warnings.push(text);
+    return text;
+  } });
+  const current = run({ interactions: [
+    { ...notice, id: "report-1", kind: "report", message: "Progress report" },
+    { ...notice, id: "ask-1", kind: "ask", message: "Previously answered question?" },
+    notice,
+  ] });
+  const closing = openSubagentConsole(app.ctx, {
+    status: async () => ({ runs: [current], startup_failures: [] }),
+    subscribe: () => () => {},
+  } as unknown as SubagentSupervisor, current.task_id);
+  try {
+    await turn();
+    const summary = app.render(100).join("\n");
+    assert.match(summary, /running · waiting_for_child/);
+    assert.doesNotMatch(summary, /Pending input|awaiting.input/);
+    app.key("4");
+    const timeline = app.render(100).join("\n");
+    assert.match(timeline, /Child → parent · report · Progress report/);
+    assert.match(timeline, /Child → parent · ask · Previously answered question\?/);
+    assert.match(timeline, /Child → parent · notice · Review <em>ready<\/em> for integration/);
+    assert.doesNotMatch(timeline, /Pending input|awaiting.input|needs input/i);
+    assert.deepEqual(warnings, ["⇄ Child → parent · ask"]);
+  } finally {
+    app.key("\x1b");
+    await closing;
+  }
 });
 
 test("Pi console aligns status badges and shows local start times and short run handles", async t => {
@@ -528,6 +566,7 @@ test("paused spawn and wait receipts pin their epoch and show pending input befo
   const pause = { task_id: id, run_epoch: "old", cwd: "/repo", status: "awaiting_input", phase: "awaiting_input", pending_input } as const;
   const paused = run({ ...pause, interactions: [
     { id: "z-report", direction: "child_to_parent", kind: "report", message: "Initial report <b>[REDACTED]</b>", created_at: pending_input.created_at },
+    notice,
     { id: "a-reply", direction: "parent_to_child", kind: "steer", message: "Previous directive", created_at: pending_input.created_at },
     { id: "m-question", direction: "child_to_parent", kind: "ask", message: "Fixture question", created_at: pending_input.created_at },
   ] });
@@ -550,7 +589,7 @@ test("paused spawn and wait receipts pin their epoch and show pending input befo
     app.notify("ui/notifications/host-context-changed", { displayMode: "fullscreen" });
     assert.match(app.text, /Active · 1.*Pending input/);
     app.click("Timeline");
-    assert.match(app.text, /Interactions.*Child → Parent · Report.*Initial report <b>\[REDACTED\]<\/b>.*Parent → Child · Steer.*Previous directive.*Child → Parent · Question.*Fixture question/);
+    assert.match(app.text, /Interactions.*Child → Parent · Report.*Initial report <b>\[REDACTED\]<\/b>.*Child → Parent · Notice.*Review <em>ready<\/em> for integration.*Parent → Child · Steer.*Previous directive.*Child → Parent · Question.*Fixture question/);
     assert.equal(app.root.querySelector("b"), undefined);
     assert.equal(app.root.querySelector("input"), undefined);
     assert.equal(app.root.querySelector("textarea"), undefined);
@@ -1172,7 +1211,7 @@ test("Chrome renders the ported workbench and measures widget growth and shrinka
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = join(home, "browser.html");
   const literal = (value: unknown) => JSON.stringify(value).replaceAll("<", "\\u003c");
-  const running = { ...telemetry, task_preview: "Preview\n".repeat(30), tool_call_count: 1 };
+  const running = { ...telemetry, task_preview: "Preview\n".repeat(30), tool_call_count: 1, interactions: [notice] };
   const completed = (["success", "failed", "cancelled"] as const).map(status => run({
     task_id: `/example/${status}.jsonl`, persona_id: status, status, phase: status,
     output_state: status === "success" ? "artifactized" : "inline",
@@ -1300,6 +1339,11 @@ function mount(html, displayMode, width, recent = [running, stalled, paused, ...
     .every(call => call.args.slice.run_epoch === running.run_epoch), 'Prompt pages combined for the selected epoch');
   panel.click('Timeline', '.tabs');
   assert(!panel.get('.prompt-box') && panel.button('Recorded args'), 'Isolated Timeline tab');
+  const notice = panel.get('.interactions li'), noticeTime = notice.querySelector('time');
+  assert(notice.querySelector('strong').textContent === 'Child → Parent · Notice', 'Notice label and direction');
+  assert(noticeTime.dateTime === running.interactions[0].created_at && noticeTime.textContent === noticeTime.dateTime, 'Notice timestamp');
+  assert(notice.querySelector('pre').textContent === running.interactions[0].message && !notice.querySelector('em'), 'Notice is literal text');
+  assert(!panel.get('.inspector .pending-input') && !/needs input|awaiting input/i.test(panel.get('.inspector').textContent), 'Notice does not request a reply');
   panel.get('.tool-row').click();
   assert(panel.get('.tool-row').getAttribute('aria-expanded') === 'false' && !panel.get('.tool-content'), 'Collapsed tool row');
   panel.get('.tool-row').click();
