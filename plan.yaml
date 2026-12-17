@@ -168157,7 +168157,7 @@ phases:
       to consolidate).
   - id: larva_parent_notify.consolidate
     name: Consolidate Surfaces, Rebuild Tracked Codex Bundles & Run Full Suite
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168226,6 +168226,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T08:00:10.391767Z'
+    done_at: '2026-12-17T08:12:25.938148+00:00'
+    evidence: Commit 0ed1d7c52bde480cbcf7f25fd83f6b9a5e5ea2f6 fast-forward integrated
+      onto main. Aligned Pi UI copy (notice/question/report labels, emitted vs delivery
+      honesty) and English docs (design/{pi-1.8-and-tui-hierarchy,runtime-state-and-artifact-boundary}-spec.md,
+      docs/guides/USAGE.md), rebuilt dist/ and tracked plugins/codex/dist/* bundles.
+      Verified `npm run typecheck`, `LARVA_TEST_CHROME=... npm test` (421 passed,
+      0 failed, 0 skipped), `node scripts/build.mjs --check-only`, and post-commit
+      `npm run build && git diff --exit-code plugins/codex/ && git status --porcelain`
+      (pass, clean tree).
   - id: larva_parent_notify.gate
     name: Independent Consolidated FULL Gate for Parent Notify Mode
     status: pending
