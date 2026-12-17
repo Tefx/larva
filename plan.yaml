@@ -167949,7 +167949,7 @@ phases:
       outer actionable gate.'
   - id: larva_parent_notify.pi_native_surface
     name: Native Pi Callback Delivery, Formatting, Message Views & Real Pi E2E
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168039,6 +168039,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T07:44:42.068502Z'
+    done_at: '2026-12-17T08:00:07.518739+00:00'
+    evidence: 'Commit 5100c53f7401e8bbd5b08fa58906337c36bf8bcd cleanly rebased onto
+      main (rebased commit 331fad8fe56277e467a9764cd823fc80bebad0d1; ui_mcp_docs touched
+      only disjoint UI/docs/Codex-MCP files) and fast-forward integrated onto main.
+      Updated src/pi-extension.ts (isActionableCallback, formatSubagentMessage, wakeSubagentTurn,
+      branchReceipts, childUplink middle-hop nextTurn queuing) and src/ui/pi-message-views.ts
+      (notice card/tool rendering). Ran `npm run typecheck`, `npm run build:dist`,
+      and `node --test tests/integration/pi-extension-surface.test.ts tests/e2e/pi-subagents.test.ts
+      tests/e2e/pi-rpc.test.ts` (95 passed, 0 failed, 0 skipped), plus `git diff --exit-code
+      -- plugins/codex/` (pass). [DEFER_TO_CONSOLIDATE]: regenerate and verify tracked
+      plugins/codex/dist/* bundles.'
   - id: larva_parent_notify.ui_mcp_docs
     name: Console TUI, Codex Panel, MCP Observation & English Docs Sync
     status: done
