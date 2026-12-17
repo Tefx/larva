@@ -168440,7 +168440,7 @@ phases:
       0 failed, 0 skipped).
   - id: larva_parent_notify.sync_request_boundary_doc
     name: Sync Request-Hook Boundary Prose in Runtime-State Spec
-    status: pending
+    status: claimed
     description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
       Deliver:\n- Synchronize `design/runtime-state-and-artifact-boundary-spec.md:125`\
       \ (English prose) to document the exact `before_provider_request` delivery-receipt\
@@ -168471,3 +168471,5 @@ phases:
     depends_on:
     - larva_parent_notify.repair_notify_gate_blockers
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T08:46:47.984009Z'
