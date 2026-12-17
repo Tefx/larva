@@ -168338,7 +168338,7 @@ phases:
     - design/uplink-telemetry-and-watchdog-spec.md
     - design/runtime-state-and-artifact-boundary-spec.md
     depends_on:
-    - larva_parent_notify.fix_projected_text_blocks
+    - larva_parent_notify.fix_edit_and_carrier_parity
     agent: gate-reviewer
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
@@ -168558,3 +168558,81 @@ phases:
       Verified npm run typecheck, npm run build && git diff --exit-code plugins/codex/,
       node scripts/build.mjs --check-only, targeted settlement tests (19 passed),
       and full npm test with Chromium (429 passed, 0 failed, 0 skipped).'
+  - id: larva_parent_notify.fix_edit_and_carrier_parity
+    name: 'Repair DELTA Gate Blockers NOTIFY-04A & NOTIFY-04B: Context-Edit & Provider
+      Carrier Parity'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve blocking findings **NOTIFY-04A** and\
+      \ **NOTIFY-04B** from the failed DELTA gate (`git:dc0ee5a024587589025cb4efef14dd8dc5fcdbd2`)\
+      \ across `src/runtime/settlement-barrier.ts`, `src/pi-extension.ts`, coupled\
+      \ tests, and tracked Codex bundles:\n  1. **NOTIFY-04A** (`src/runtime/settlement-barrier.ts:75-119`\
+      \ `branchCallbackEvidence` + shared `callbackText` helper): A supported `agent_before_settle`\
+      \ `context_edit` converts the persisted callback from a `string` to an exact\
+      \ single text block (`[{ type: \"text\", text }]`) with identical text and identity.\
+      \ `branchCallbackEvidence.visible` currently compares `edits.get(row.index)`\
+      \ against `row.content` via `isDeepStrictEqual`, rejecting the representation-only\
+      \ edit so `notify` remains pending and replays on reload, and a terminal `larva-subagent-result`\
+      \ duplicates in the transcript (`two entries sharing one callback_id`).\n  \
+      \   - Required postcondition: share `callbackText` between `src/runtime/settlement-barrier.ts`\
+      \ and `src/pi-extension.ts` (`Pi_down`), treating `string` and exact single\
+      \ text-block representations as equivalent in callback `visible` (while keeping\
+      \ `queuedWaits` `isDeepStrictEqual`, true text edits, omissions, and multi-block/image\
+      \ replacements rejected).\n     - Real packaged Pi RPC regression coverage (`tests/e2e/pi-rpc.test.ts`):\
+      \ prove a representation-only `context_edit` leaves one callback entry, one\
+      \ consuming request, retires its obligation, and does not redrive on reload\
+      \ (covering `notify` and `larva-subagent-result`).\n  2. **NOTIFY-04B** (`src/pi-extension.ts:275-344`\
+      \ `requestBodies` serialized `user` conversation arm): A `before_provider_request`\
+      \ hook running *before* Larva changes the serialized `user` callback carrier\
+      \ to two wire parts (`[text, text]` or `[text, image_url]`). The serialized\
+      \ `user` arm currently scans parts via `match()` and credits the first matching\
+      \ text part.\n     - Required postcondition: require an exact single valid callback\
+      \ carrier (`string` or 1-element part array with valid text type for that container)\
+      \ for `\"callbackId\"` matching in the `user` arm (while preserving all valid\
+      \ provider formats `user`/`blocks`/`input`/`parts`/`pi-user` and wait/tool-result\
+      \ matching).\n     - Negative provider-side E2E/integration assertions (`tests/e2e/pi-rpc.test.ts`\
+      \ and/or `tests/integration/pi-extension-surface.test.ts`): verify `[text, text]`\
+      \ and `[text, image_url]` carriers in pre-Larva `before_provider_request` are\
+      \ NOT receipted until a later eligible exact request.\n  3. **Build, Tracked\
+      \ Codex Bundles & Full Verification**: Rebuild `dist/` and `plugins/codex/dist/*`\
+      \ cleanly (with zero `@earendil-works/pi-tui` references in `.mjs` bundles);\
+      \ verify `npm run typecheck`, `npm run build && git diff --exit-code plugins/codex/`,\
+      \ `node scripts/build.mjs --check-only`, and full `npm test` with Chromium (`LARVA_TEST_CHROME`).\n\
+      \nImplementation Notes (Non-Binding):\n- Apply the `dse-closure` subgraph expansion\
+      \ protocol across `branchCallbackEvidence` (`src/runtime/settlement-barrier.ts`),\
+      \ `callbackText`, `projectedBodies`, `requestBodies`, `matchesResult`, and `stage`\
+      \ (`src/pi-extension.ts`). Project downward (`Pi_down`) by exporting and sharing\
+      \ one authoritative `callbackText` helper from `src/runtime/settlement-barrier.ts`\
+      \ rather than duplicating representation checks across modules.\n- Preserve\
+      \ strict `isDeepStrictEqual` visibility for `queuedWaits`, and preserve all\
+      \ valid provider formats (`user`, `blocks`, `input`, `parts`, `pi-user`) and\
+      \ wait/tool-result matching in `requestBodies`.\n- Keep `src/core/**` pure with\
+      \ zero runtime npm dependencies and zero host `~/.larva` or `~/.pi/agent` mutations.\n\
+      \nBoundary:\n- Owner: software-engineer. Repo: /Users/tefx/Projects/larva only.\n\
+      - scope.allowed_paths: [\"src/runtime/settlement-barrier.ts\", \"src/pi-extension.ts\"\
+      , \"tests/**\", \"plugins/codex/dist/**\"]\n- scope.blocked_paths: [\"plan.yaml\"\
+      , \"package.json\", \"tsconfig.json\"]\n- No release, version bump, or git push.\n\
+      \nAdmit:\n- `npm run typecheck`, `npm run build && git diff --exit-code plugins/codex/`,\
+      \ `node scripts/build.mjs --check-only`, and full `npm test` with Chromium (`LARVA_TEST_CHROME`)\
+      \ all pass on the committed tree, with packaged Pi RPC E2E / integration coverage\
+      \ proving: (a) representation-only `context_edit` leaves one callback entry,\
+      \ one consuming request, retires its obligation, and does not redrive on reload\
+      \ for `notify` and `larva-subagent-result` while rejecting true text edits,\
+      \ omissions, multi-block/image replacements, and `queuedWaits` mutations; and\
+      \ (b) pre-Larva `before_provider_request` `[text, text]` and `[text, image_url]`\
+      \ serialized `user` carriers are NOT receipted until a later eligible exact\
+      \ request while preserving valid provider formats and wait/tool-result matching.\n\
+      \nRecovery:\n- If native Pi `context_edit` or provider request serialization\
+      \ exposes a contract contradiction outside `scope.allowed_paths`, pause dependent\
+      \ work and raise an evidence-backed design objection with a minimal counterexample."
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node scripts/build.mjs --check-only && npm test
+    refs:
+    - src/runtime/settlement-barrier.ts
+    - src/pi-extension.ts
+    - tests/e2e/pi-rpc.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - plugins/codex/dist/pi-extension.js
+    depends_on:
+    - larva_parent_notify.fix_projected_text_blocks
+    agent: software-engineer
