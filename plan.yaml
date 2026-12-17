@@ -168157,7 +168157,7 @@ phases:
       to consolidate).
   - id: larva_parent_notify.consolidate
     name: Consolidate Surfaces, Rebuild Tracked Codex Bundles & Run Full Suite
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168224,6 +168224,8 @@ phases:
     - larva_parent_notify.pi_native_surface
     - larva_parent_notify.ui_mcp_docs
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T08:00:10.391767Z'
   - id: larva_parent_notify.gate
     name: Independent Consolidated FULL Gate for Parent Notify Mode
     status: pending
