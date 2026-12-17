@@ -167949,7 +167949,7 @@ phases:
       outer actionable gate.'
   - id: larva_parent_notify.pi_native_surface
     name: Native Pi Callback Delivery, Formatting, Message Views & Real Pi E2E
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168037,9 +168037,11 @@ phases:
     depends_on:
     - larva_parent_notify.runtime_and_tool
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T07:44:42.068502Z'
   - id: larva_parent_notify.ui_mcp_docs
     name: Console TUI, Codex Panel, MCP Observation & English Docs Sync
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168128,6 +168130,8 @@ phases:
     depends_on:
     - larva_parent_notify.runtime_and_tool
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T07:44:42.069248Z'
   - id: larva_parent_notify.consolidate
     name: Consolidate Surfaces, Rebuild Tracked Codex Bundles & Run Full Suite
     status: pending
