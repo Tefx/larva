@@ -181,7 +181,7 @@ function childSettlementBarrier() {
         }
         if (frame.type === "agent_start") {
           retire();
-          hooks?.resumed();
+          hooks?.resumed("agent_start");
           return [frame];
         }
         if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {

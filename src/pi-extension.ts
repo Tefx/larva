@@ -12,8 +12,8 @@ import { evaluateEffectiveCanSpawn } from "./core/spawn-policy.ts";
 import { composeToolPolicy, evaluateToolInvocation } from "./core/tool-policy.ts";
 import type { EffectiveCanSpawn, LarvaRuntimeStateV1, PersonaSpec, SubagentWaitToolInput } from "./core/types.ts";
 import { entryData, reloadSessionProjection, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
-import { branchCallbackEvidence, type FrameBridge } from "./runtime/settlement-barrier.ts";
-import { isActionableUplink, runtimeSubagents, SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
+import { branchCallbackEvidence, isActionableUplink, type FrameBridge } from "./runtime/settlement-barrier.ts";
+import { runtimeSubagents, SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
 import { canonicalPath } from "./store/session-index.ts";
 import { LARVA_RESOLVE_SYSTEM_PROMPT_EVENT, projectTranscript, replyToSystemPrompt } from "./runtime/system-prompt.ts";
 import { loadDiskModelMap } from "./store/model-map.ts";
@@ -39,8 +39,8 @@ type ActionableCallback =
   | { customType: "larva-subagent-result"; details: SubagentMessage["details"] }
   | { customType: "larva-subagent-uplink"; details: SubagentMessage["details"] & { mode: "ask" | "notify" } };
 
-function isActionableCallback(message: SubagentMessage): message is ActionableCallback {
-  return message.customType === "larva-subagent-result" || isActionableUplink(message);
+function isActionableCallback(message: { customType: string; details?: unknown }): message is ActionableCallback {
+  return (message.customType === "larva-subagent-result" && isRecord(message.details)) || isActionableUplink(message);
 }
 type ProfileTransition = {
   session: SessionContext;
@@ -167,7 +167,8 @@ function wakeSubagentTurn(pi: ExtensionAPI) {
 // A provider may render a callback as plain user text, but a wait must
 // remain a tool result. Keep the branch identity through both projections.
 const waitName = "larva_subagent_wait";
-type ProjectedBody = { entryId: string; text: string } & ({ toolCallId: string; request?: SubagentWaitToolInput } | { callbackId: string });
+type ProjectedBody = { entryId: string; text: string } & ({ toolCallId: string; request?: SubagentWaitToolInput }
+  | { callbackId: string; customType: ActionableCallback["customType"] });
 type BodyProjection = { sources: ProjectedBody[]; originals: Set<string> };
 
 function waitRequest(args: unknown): SubagentWaitToolInput | undefined {
@@ -182,14 +183,15 @@ function sameWait(a: SubagentWaitToolInput, b: SubagentWaitToolInput) {
 }
 
 function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): BodyProjection | undefined {
-  const waits = new Map<string, { text: string; request?: SubagentWaitToolInput }>(), results = new Map<string, string>();
+  const waits = new Map<string, { text: string; request?: SubagentWaitToolInput }>();
+  const callbacks = new Map<string, { customType: string; content: string }>();
   const originals = new Set<string>();
   for (const message of messages) {
     if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
       for (const part of message.content ?? []) if (part.type === "toolCall" && part.name === waitName) originals.add(part.id);
-    } else if (message.role === "custom" && message.customType === "larva-subagent-result" && isRecord(message.details)
-        && typeof message.details.callback_id === "string" && typeof message.content === "string") {
-      results.set(message.details.callback_id, message.content);
+    } else if (message.role === "custom" && isActionableCallback(message) && typeof message.details.callback_id === "string"
+        && typeof message.content === "string") {
+      callbacks.set(message.details.callback_id, { customType: message.customType, content: message.content });
     } else if (message.role === "toolResult" && message.toolName === waitName && !message.isError
         && message.content.length === 1 && message.content[0].type === "text") {
       originals.add(message.toolCallId);
@@ -197,12 +199,14 @@ function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: Exte
     }
   }
   const sources: ProjectedBody[] = [];
-  if (!waits.size && !results.size) return;
+  if (!waits.size && !callbacks.size) return;
   for (const entry of ctx.sessionManager.getBranch()) {
-    if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details)
-        && typeof entry.details.callback_id === "string" && typeof entry.content === "string"
-        && results.get(entry.details.callback_id) === entry.content) {
-      sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, text: entry.content });
+    if (entry.type === "custom_message" && isActionableCallback(entry) && typeof entry.details.callback_id === "string") {
+      const current = callbacks.get(entry.details.callback_id);
+      if (current?.customType === entry.customType && current.content === entry.content
+          && (entry.customType === "larva-subagent-result" || entry.content === formatSubagentMessage(entry))) {
+        sources.push({ entryId: entry.id, callbackId: entry.details.callback_id, customType: entry.customType, text: current.content });
+      }
     }
     if (entry.type !== "message") continue;
     const message = entry.message;
@@ -300,9 +304,11 @@ function requestBodies(payload: unknown, projected: BodyProjection | undefined) 
   };
   for (const m of messages) {
     if (!isRecord(m) || m.isError) continue;
-    if (m.role === "custom" && m.customType === "larva-subagent-result" && isRecord(m.details)) {
+    if (m.role === "custom" && isRecord(m.details)) {
       const id = m.details.callback_id;
-      match(m.content, source => { if ("callbackId" in source && source.callbackId === id) matched.add(source.entryId); });
+      match(m.content, source => {
+        if ("callbackId" in source && source.customType === m.customType && source.callbackId === id) matched.add(source.entryId);
+      });
     } else if (key === "messages" && m.role === "tool" && (m.name === undefined || m.name === waitName)) {
       // Mistral exposes camelCase before converting to the Chat wire spelling.
       if (m.toolCallId === undefined || m.tool_call_id === undefined || m.toolCallId === m.tool_call_id) {
@@ -364,8 +370,6 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
     content === formatSubagentMessage({ customType: "larva-subagent-result", details }) };
   function branchReceipts(selected: ReturnType<typeof branch>) {
     let terminal: ReturnType<typeof branchCallbackEvidence> | undefined;
-    const assistant = selected.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant"
-      && entry.message.stopReason !== "error" && entry.message.stopReason !== "aborted");
     const last = selected.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant");
     return (message: ActionableCallback) => {
       const id = message.details.callback_id;
@@ -379,7 +383,9 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
         return row.index < last ? "attempted" : "recorded";
       }
       const index = selected.findLastIndex(entry => isCallback(entry, message));
-      return index < 0 ? "missing" : index < assistant ? "received" : index < last ? "attempted" : "recorded";
+      // Ordering proves an attempt, never request visibility. Keep even an
+      // edited or compacted uplink single-entry on the selected branch.
+      return index < 0 ? "missing" : index < last ? "attempted" : "recorded";
     };
   }
   function flush(supervisor: SubagentSupervisor, event: CallbackBoundary) {
@@ -391,9 +397,7 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
     stage = message => {
       const { customType, details } = message;
       const status = (received ??= branchReceipts(getSelected()))(message);
-      if (status === "received") return;
-      if (status === "attempted") return "deferred";
-      if (entries.has(details.callback_id)) return "deferred";
+      if (status === "attempted" || entries.has(details.callback_id)) return "deferred";
       // Reuse an already runnable callback if a previous boundary persisted it
       // without continuing. A native preview can schedule a turn, never prove delivery.
       const content = formatSubagentMessage(message);
@@ -418,15 +422,16 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
     complete(assistant: string, entries: Set<string>) {
       for (const id of entries) if (!receipts.has(id)) receipts.set(id, assistant);
     },
-    steer(message: ActionableCallback): void | "deferred" {
-      const draft = () => ({ ...message, content: formatSubagentMessage(message), display: true });
+    steer(message: ActionableCallback, boundary?: "agent_start" | "rebind"): void | "deferred" {
+      if (stage) return stage(message);
       const childUplink = child && message.customType === "larva-subagent-uplink";
-      if (!childUplink && stage) return stage(message);
       const idle = ctx.isIdle();
-      if (!childUplink && !idle) return "deferred";
+      // Pi drains steering at agent_start before its first request. Later
+      // steering could override a solo ask, so stage it at a turn boundary.
+      if (!idle && !(childUplink && boundary === "agent_start")) return "deferred";
       const status = branchReceipts(branch())(message);
-      if (status === "received") return;
-      if (status === "attempted") return "deferred";
+      if (status === "attempted" && !(boundary === "rebind" && message.customType === "larva-subagent-uplink")) return "deferred";
+      const draft = () => ({ ...message, content: formatSubagentMessage(message), display: true });
       if (childUplink) {
         // Queue idle middle-hop notices in Pi for the barrier's single wake.
         // Appending immediately would emit a lifecycle receipt before any turn
@@ -797,10 +802,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
         appendUsage(record) {
           if (live === state && typeof pi.appendUsage === "function") pi.appendUsage(record);
         },
-        steer(message) {
+        steer(message, boundary) {
           if (live !== state) throw new Error("Inactive Pi session.");
           const { customType, details } = message;
-          if (isActionableCallback(message)) return callbacks.steer(message);
+          if (isActionableCallback(message)) return callbacks.steer(message, boundary);
           if (customType === "larva-subagent-alert" && ctx.mode === "tui" && !ctx.isIdle()) {
             ctx.ui.notify(`Larva subagent stall suspected: ${terminalText(String(details.persona_id ?? "unknown"))}`, "warning");
           }

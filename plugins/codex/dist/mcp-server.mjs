@@ -7574,6 +7574,7 @@ function isValidPersonaId(value) {
 
 // src/runtime/supervisor.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
+import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 import { addAbortListener } from "node:events";
 import { constants as constants8 } from "node:fs";
 import { lstat as lstat7, open as open6, realpath as realpath6, rename as rename5, rm as rm4, stat as stat5, writeFile as writeFile2 } from "node:fs/promises";
@@ -9435,6 +9436,9 @@ function parentUplinkBody({ uplink_id, message }) {
   if (typeof uplink_id !== "string" || !uplink_id || uplink_id.length > 256 || !uplink_id.isWellFormed() || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message || message.length > 32e3 || !message.isWellFormed() || [...message].length > 16e3) return;
   return { uplink_id, message };
 }
+function isActionableUplink(message) {
+  return message.customType === "larva-subagent-uplink" && isRecord(message.details) && (message.details.mode === "ask" || message.details.mode === "notify");
+}
 function parentStatus(raw) {
   if (typeof raw !== "string") return;
   let parsed;
@@ -9492,7 +9496,7 @@ function branchCallbackEvidence(entries, waitIds, callbackIds, projection) {
       const first = typeof entry.firstKeptEntryId === "string" ? entryIndices.get(entry.firstKeptEntryId) ?? index : index;
       for (const [id, row] of recorded) if (row.index < first) recorded.delete(id);
       for (const [id, row] of queuedWaits) if (row.index < first) queuedWaits.delete(id);
-    } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id)) && (!projection || projection.matchesResult(entry.details, entry.content))) {
+    } else if (entry.type === "custom_message" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id)) && (isActionableUplink(entry) || entry.customType === "larva-subagent-result" && (!projection || projection.matchesResult(entry.details, entry.content)))) {
       recorded.set(entry.details.callback_id, { index, id: entry.id, content: entry.content, details: entry.details });
     } else if (entry.type === "message" && isRecord(entry.message)) {
       const { role, stopReason, toolName, toolCallId, content, isError } = entry.message;
@@ -9580,7 +9584,7 @@ function childSettlementBarrier() {
         }
         if (frame.type === "agent_start") {
           retire();
-          hooks?.resumed();
+          hooks?.resumed("agent_start");
           return [frame];
         }
         if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
@@ -10274,9 +10278,6 @@ async function discoverPiPackage(env) {
 }
 
 // src/runtime/supervisor.ts
-function isActionableUplink(message) {
-  return message.customType === "larva-subagent-uplink" && (message.details.mode === "ask" || message.details.mode === "notify");
-}
 function isPredecessorBarrier(value) {
   return isRecord(value) && !value.changed && typeof value.delivery === "function";
 }
@@ -10668,8 +10669,8 @@ var SubagentSupervisor = class {
       }
     }
     const epoch = fleet.sessionEpoch;
-    const bound = { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: (message) => {
-      const sent = binding.steer(message);
+    const bound = !binding.childSession ? binding : { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: (message, boundary) => {
+      const sent = binding.steer(message, boundary);
       const id = message.details.callback_id;
       if (!isActionableUplink(message) || typeof id !== "string") return sent;
       const wake = (value) => {
@@ -10724,15 +10725,15 @@ var SubagentSupervisor = class {
         settle: (outcome, branch) => {
           if (fleet.binding === bound && !bound.projection) this.settleCallbacks(outcome, branch);
         },
-        resumed: () => {
-          if (fleet.binding === bound) this.flushCallbacks();
+        resumed: (boundary) => {
+          if (fleet.binding === bound) this.#deliver(boundary);
         }
       });
     } else this.barrier.unbind();
     for (const { sessionKey, record: record2 } of fleet.usageQueue.splice(0)) {
       if (!fleet.closing && fleet.binding === bound && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record2);
     }
-    this.#deliver();
+    this.#deliver("rebind");
     this.#notify();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
@@ -10777,15 +10778,18 @@ var SubagentSupervisor = class {
     ) : void 0;
     for (const [id, cb] of callbacks.entries()) {
       const row = evidence?.callbacks.get(id);
-      if (!("kind" in cb)) {
+      if ("message" in cb) {
         const { customType, details } = cb.message;
         if (outcome === "normal" && customType === "larva-subagent-result" && row && row.task_id === details.task_id && row.run_epoch === details.run_epoch) {
           callbacks.delete(id);
           this.#fleet.predecessorBarrier?.delivery(id, "delivered");
+        } else if (binding.projection && isActionableUplink(cb.message)) {
+          if (outcome === "normal" && row && isDeepStrictEqual2(row, { ...details, callback_id: id })) callbacks.delete(id);
+          else if (evidence?.recorded.has(id)) delete cb.sending;
         }
         continue;
       }
-      if (cb.kind !== "result" || !cb.snapshot) continue;
+      if (!cb.snapshot) continue;
       const s = cb.snapshot;
       if (outcome === "normal" && row?.task_id === s.task_id && row.run_epoch === s.run_epoch) {
         callbacks.delete(id);
@@ -10813,49 +10817,48 @@ var SubagentSupervisor = class {
   flushCallbacks() {
     this.#deliver();
   }
-  #deliver() {
+  #deliver(boundary) {
     const fleet = this.#fleet, binding = fleet.binding;
     if (!binding || fleet.reloading || fleet.closing) return;
     let changed = false;
     for (const [id, cb] of fleet.callbacks.entries()) {
       if (fleet.binding !== binding || fleet.reloading || fleet.closing) break;
-      if (cb.key !== binding.sessionKey) continue;
-      if (!("kind" in cb)) {
-        const actionable2 = isActionableUplink(cb.message), result2 = cb.message.customType === "larva-subagent-result";
-        if (cb.sending || this.barrier.suspended && (result2 || actionable2)) continue;
+      if (cb.key !== binding.sessionKey || "kind" in cb && cb.sessionEpoch !== fleet.sessionEpoch) continue;
+      if ("message" in cb) {
+        const actionable = isActionableUplink(cb.message), result2 = cb.message.customType === "larva-subagent-result";
+        if (cb.sending || this.barrier.suspended && (result2 || actionable)) continue;
         changed = true;
         cb.sending = true;
         const finish2 = (settlement) => {
           if (fleet.callbacks.get(id) !== cb) return;
-          if (settlement === "deferred" || actionable2 && settlement === "failed" || result2 && binding.projection) delete cb.sending;
-          else {
+          if (settlement === "deferred" || actionable && settlement === "failed" || result2 && binding.projection) delete cb.sending;
+          else if (!actionable || !binding.projection) {
             fleet.callbacks.delete(id);
             if (result2) fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
           }
         };
         try {
-          const sent = binding.steer({ ...cb.message, details: { ...cb.message.details, callback_id: id } });
-          if (sent instanceof Promise) void sent.then(finish2, () => finish2("failed")).finally(() => this.#notify());
+          const sent = binding.steer({ ...cb.message, details: { ...cb.message.details, callback_id: id } }, boundary);
+          if (sent instanceof Promise) void sent.then(finish2, () => finish2("failed")).finally(() => {
+            this.barrier.changed();
+            this.#notify();
+          });
           else finish2(sent);
         } catch {
           finish2("failed");
         }
         continue;
       }
-      if (cb.sessionEpoch !== fleet.sessionEpoch) continue;
-      if (cb.kind === "result" && (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended)) continue;
-      const actionable = cb.kind === "notice" && isActionableUplink(cb.message);
-      if (cb.kind === "notice" && (cb.sending || actionable && this.barrier.suspended)) continue;
-      const message = cb.kind === "notice" ? cb.message : {
+      if (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended) continue;
+      const message = {
         customType: "larva-subagent-result",
         details: { ...terminalOutput(cb.snapshot), ...cb.snapshot.cleanup_unconfirmed && { cleanup_unconfirmed: true } }
       };
-      if (cb.kind === "result") cb.stage = "sending";
-      else cb.sending = true;
+      cb.stage = "sending";
       changed = true;
-      const finish = (sent, deferred = false) => {
+      const finish = (sent) => {
         if (fleet.closing || cb.sessionEpoch !== fleet.sessionEpoch) return;
-        if (cb.kind === "result" && fleet.callbacks.get(id) === cb && cb.stage === "sending") {
+        if (fleet.callbacks.get(id) === cb && cb.stage === "sending") {
           const recorded = !sent && fleet.binding && branchCallbackEvidence(
             selectedBranch(fleet.binding) ?? [],
             /* @__PURE__ */ new Set(),
@@ -10865,18 +10868,15 @@ var SubagentSupervisor = class {
           if (!sent && !recorded) cb.stage = "ready";
           else if (binding.childSession || binding.branch) cb.stage = "committed";
           else fleet.callbacks.delete(id);
-        } else if (cb.kind === "notice" && fleet.callbacks.get(id) === cb) {
-          if (deferred || actionable && !sent) delete cb.sending;
-          else fleet.callbacks.delete(id);
         }
       };
       try {
         const sent = binding.steer({ ...message, details: { ...message.details, callback_id: id } });
-        if (sent instanceof Promise) void sent.then((value) => finish(value !== "deferred", value === "deferred"), () => finish(false)).finally(() => {
+        if (sent instanceof Promise) void sent.then((value) => finish(value !== "deferred"), () => finish(false)).finally(() => {
           this.barrier.changed();
           this.#notify();
         });
-        else finish(sent !== "deferred", sent === "deferred");
+        else finish(sent !== "deferred");
       } catch {
         finish(false);
       }
@@ -11137,7 +11137,7 @@ var SubagentSupervisor = class {
     const pending = run.s.pending_input;
     if (!pending) return;
     for (const [id, cb] of this.#fleet.callbacks.entries()) {
-      if ("kind" in cb && cb.kind === "notice" && cb.message.customType === "larva-subagent-uplink" && cb.message.details.mode === "ask" && cb.message.details.run_epoch === run.s.run_epoch && cb.message.details.uplink_id === pending.uplink_id) this.#fleet.callbacks.delete(id);
+      if ("message" in cb && cb.message.customType === "larva-subagent-uplink" && cb.message.details.mode === "ask" && cb.message.details.run_epoch === run.s.run_epoch && cb.message.details.uplink_id === pending.uplink_id) this.#fleet.callbacks.delete(id);
     }
     run.s.pending_input = null;
   }

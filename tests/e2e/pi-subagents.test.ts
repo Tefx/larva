@@ -345,7 +345,9 @@ sys.exit(child.returncode)`;
   }
 }, { modelsOnly: true }));
 
-test("native Pi wakes a settling middle hop once for distinct leaf notices", { timeout: 25_000 }, () => fixture(async f => {
+for (const streaming of [false, true]) test(streaming
+  ? "native Pi parks a middle-hop ask ahead of leaf notices received while streaming"
+  : "native Pi wakes a settling middle hop once for distinct leaf notices", { timeout: 25_000 }, () => fixture(async f => {
   const parked = Promise.withResolvers<ServerResponse>(), queued = Promise.withResolvers<void>();
   const notices = ["Leaf notice one at middle-hop settlement", "Leaf notice two at middle-hop settlement"];
   let seen = 0;
@@ -359,10 +361,10 @@ test("native Pi wakes a settling middle hop once for distinct leaf notices", { t
     const address = server.address();
     assert.ok(address && typeof address !== "string");
     const driver = join(f.cwd, "middle-settlement.mjs");
-    // Hold the final notification while Pi is idle. Notices arriving here
-    // must survive the terminal frame and use the child barrier's wake.
+    // Observe the middle hop's real queue before releasing either its held
+    // provider response (solo ask) or its idle settlement (barrier wake).
     await writeFile(driver, `export default pi => {
-      let settling = false;
+      let settling = ${streaming};
       const endpoint = 'http://127.0.0.1:${address.port}';
       pi.events.on('larva:runtime-state-changed:v1', state => {
         if (settling && state.subagents.pendingCallbacks) void fetch(endpoint + '/queued', { signal: AbortSignal.timeout(8000) }).catch(() => {});
@@ -390,9 +392,9 @@ test("native Pi wakes a settling middle hop once for distinct leaf notices", { t
     const leaf = await f.provider(descendant, "Leaf sends a notice burst");
     const middle = await f.provider(descendant, '"status":"accepted"');
     const grandchild = JSON.parse(middle.last);
-    middle.reply("Middle reached idle settlement");
+    if (!streaming) middle.reply("Middle reached idle settlement");
     const deadline = once(AbortSignal.timeout(8_000), "abort").then(() => { throw new Error("Middle did not park for the notice"); });
-    const release = await Promise.race([parked.promise, deadline]);
+    const release = streaming ? undefined : await Promise.race([parked.promise, deadline]);
     const entries = () => SessionManager.open(worker.task_id).getBranch().flatMap(e =>
       e.type === "custom_message" && e.customType === "larva-subagent-uplink" ? [e.details] : []);
     const checkpoint = f.requests.length;
@@ -402,9 +404,23 @@ test("native Pi wakes a settling middle hop once for distinct leaf notices", { t
     await Promise.race([queued.promise, deadline]);
     assert.deepEqual(entries(), []);
     assert.deepEqual(f.requests.slice(checkpoint).map(r => r.payload.model), ["leaf"]);
-    release.end();
+    if (release) release.end();
+    else {
+      const question = "Which version should I use?";
+      const asking = pi.frames.length;
+      middle.reply([tool("larva_parent", { mode: "ask", message: question })]);
+      const { request: root } = await callbackRequest(f, checkpoint, "parent", question);
+      const paused = (await pi.command(`/larva-subagent ${worker.task_id}`)).runs[0];
+      assert.deepEqual([paused.status, paused.pending_input.message], ["awaiting_input", question]);
+      assert.deepEqual(entries(), []);
+      assert.deepEqual(f.requests.slice(checkpoint).map(r => r.payload.model), ["leaf", "parent"]);
+      root.reply([tool("larva_subagent_send", { task_id: worker.task_id, message: "Use version two" })]);
+      (await f.provider(checkpoint, '"status":"started"')).reply("Root replied");
+      await pi.settled(asking);
+    }
     const consuming = await f.provider(checkpoint, "at middle-hop settlement");
     assert.equal(consuming.payload.model, "worker");
+    if (streaming) assert.match(JSON.stringify(consuming.payload.messages), /Use version two/);
     for (const notice of notices) assert.equal(JSON.stringify(consuming.payload.messages).split(notice).length, 2);
     const final = pi.frames.length, ending = f.requests.length;
     leafContinued.reply("Leaf result after the notice");
@@ -423,7 +439,8 @@ test("native Pi wakes a settling middle hop once for distinct leaf notices", { t
       return e.message;
     })), new Set(notices));
     const { messages } = await pi.rpc("get_messages");
-    assert.ok(!messages.some((e: any) => e.customType === "larva-subagent-uplink"));
+    assert.deepEqual(messages.filter((e: any) => e.customType === "larva-subagent-uplink").map((e: any) => e.details.mode),
+      streaming ? ["ask"] : []);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

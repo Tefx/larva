@@ -23,8 +23,15 @@ type CallbackHooks = {
   pending(): boolean;
   takeWake(): boolean;
   settle(outcome: PiCallbackSettlement, branch: PiSelectedBranch): void;
-  resumed(): void;
+  resumed(boundary?: "agent_start"): void;
 };
+
+export function isActionableUplink<T extends { customType?: unknown; details?: unknown }>(message: T): message is T & {
+  customType: "larva-subagent-uplink"; details: Frame & { mode: "ask" | "notify" };
+} {
+  return message.customType === "larva-subagent-uplink" && isRecord(message.details)
+    && (message.details.mode === "ask" || message.details.mode === "notify");
+}
 
 function parentStatus(raw: unknown): ({ mode: ParentUplinkMode } & UplinkBody) | undefined {
   if (typeof raw !== "string") return;
@@ -88,9 +95,10 @@ export function branchCallbackEvidence(entries: readonly unknown[], waitIds: Rea
       const first = typeof entry.firstKeptEntryId === "string" ? entryIndices.get(entry.firstKeptEntryId) ?? index : index;
       for (const [id, row] of recorded) if (row.index < first) recorded.delete(id);
       for (const [id, row] of queuedWaits) if (row.index < first) queuedWaits.delete(id);
-    } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details)
+    } else if (entry.type === "custom_message" && isRecord(entry.details)
         && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id))
-        && (!projection || projection.matchesResult(entry.details, entry.content))) {
+        && (isActionableUplink(entry) || (entry.customType === "larva-subagent-result"
+          && (!projection || projection.matchesResult(entry.details, entry.content))))) {
       recorded.set(entry.details.callback_id, { index, id: entry.id, content: entry.content, details: entry.details });
     } else if (entry.type === "message" && isRecord(entry.message)) {
       const { role, stopReason, toolName, toolCallId, content, isError } = entry.message;
@@ -176,7 +184,7 @@ export function childSettlementBarrier() {
         if (frame.type === "agent_start") {
           // Do not release the previous terminal while this new turn is active.
           retire();
-          hooks?.resumed();
+          hooks?.resumed("agent_start");
           return [frame];
         }
         if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {

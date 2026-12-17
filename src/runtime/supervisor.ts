@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { addAbortListener } from "node:events";
 import { constants } from "node:fs";
 import { lstat, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -29,7 +30,7 @@ import { createSessionLeaseStore } from "../store/session-lease.ts";
 import { boundedUsageIdentity, canonicalUsage, fitsPrompt, GRACE_MS, launchChild, previewToolArgs, sanitizeRpcError, sanitizeUsageNote, selectAssistantModel, type ChildRpcClient } from "./child-rpc-client.ts";
 import { classifyRun, completionOutput, isTerminal, mcpWaitOutput, RunOutbox, terminalOutput, terminalOutputSettled, waitReady } from "./outbox.ts";
 import { discoverPiInstallation } from "./pi-binary.ts";
-import { branchCallbackEvidence, childSettlementBarrier, equivalentWaitRow, type CallbackKind, type CallbackProjection, type FrameBridge } from "./settlement-barrier.ts";
+import { branchCallbackEvidence, childSettlementBarrier, equivalentWaitRow, isActionableUplink, type CallbackKind, type CallbackProjection, type FrameBridge } from "./settlement-barrier.ts";
 
 type AdmissionContext = { selfTaskId?: string; signal?: AbortSignal } & (
   | { surface: "pi"; cwd: string; activePersona: Pick<PersonaSpec, "can_spawn"> | null; sessionKey: string }
@@ -46,15 +47,10 @@ export type NativeBinding = {
   /** Launched Pi supplies its preload bridge and actual current session/persona. */
   childSession?: { bridge: FrameBridge; branch: PiSelectedBranch; activePersona(): string | null;
     isIdle(): boolean; triggerTurn(): void | Promise<void> };
-  /** "deferred" means nothing was queued natively; flushCallbacks may try at the next boundary. */
-  steer(message: { customType: CallbackKind; details: Record<string, unknown> }): void | "deferred" | Promise<void | "deferred">;
+  /** "deferred" leaves delivery with the fleet for the next eligible boundary. */
+  steer(message: { customType: CallbackKind; details: Record<string, unknown> }, boundary?: "agent_start" | "rebind"):
+    void | "deferred" | Promise<void | "deferred">;
 };
-type NativeCallback = Parameters<NativeBinding["steer"]>[0];
-export function isActionableUplink(message: NativeCallback): message is {
-  customType: "larva-subagent-uplink"; details: NativeCallback["details"] & { mode: "ask" | "notify" };
-} {
-  return message.customType === "larva-subagent-uplink" && (message.details.mode === "ask" || message.details.mode === "notify");
-}
 
 type Scope = { key: string; sessionEpoch: number };
 type ScopedAsk = Scope & { request: PiWaitAskUnblock };
@@ -496,8 +492,8 @@ export class SubagentSupervisor {
       }
     }
     const epoch = fleet.sessionEpoch;
-    const bound: NativeBinding = { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: message => {
-      const sent = binding.steer(message);
+    const bound: NativeBinding = !binding.childSession ? binding : { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: (message, boundary) => {
+      const sent = binding.steer(message, boundary);
       const id = message.details.callback_id;
       if (!isActionableUplink(message) || typeof id !== "string") return sent;
       const wake = (value: void | "deferred") => {
@@ -545,13 +541,13 @@ export class SubagentSupervisor {
         // Native Pi runs the extension's agent_settled handler before emitting
         // this RPC frame. Never reconcile a second time against raw history.
         settle: (outcome, branch) => { if (fleet.binding === bound && !bound.projection) this.settleCallbacks(outcome, branch); },
-        resumed: () => { if (fleet.binding === bound) this.flushCallbacks(); },
+        resumed: boundary => { if (fleet.binding === bound) this.#deliver(boundary); },
       });
     } else this.barrier.unbind();
     for (const { sessionKey, record } of fleet.usageQueue.splice(0)) {
       if (!fleet.closing && fleet.binding === bound && !fleet.reloading && sessionKey === binding.sessionKey) appendUsage(binding, record);
     }
-    this.#deliver();
+    this.#deliver("rebind");
     this.#notify();
   }
   /** Observe lifecycle and batched live updates without resetting child deadlines. */
@@ -587,15 +583,18 @@ export class SubagentSupervisor {
       ids, new Set(callbacks.keys()), binding.projection) : undefined;
     for (const [id, cb] of callbacks.entries()) {
       const row = evidence?.callbacks.get(id);
-      if (!("kind" in cb)) {
+      if ("message" in cb) {
         const { customType, details } = cb.message;
         if (outcome === "normal" && customType === "larva-subagent-result" && row && row.task_id === details.task_id && row.run_epoch === details.run_epoch) {
           callbacks.delete(id);
           this.#fleet.predecessorBarrier?.delivery(id, "delivered");
+        } else if (binding.projection && isActionableUplink(cb.message)) {
+          if (outcome === "normal" && row && isDeepStrictEqual(row, { ...details, callback_id: id })) callbacks.delete(id);
+          else if (evidence?.recorded.has(id)) delete cb.sending;
         }
         continue;
       }
-      if (cb.kind !== "result" || !cb.snapshot) continue;
+      if (!cb.snapshot) continue;
       const s = cb.snapshot;
       if (outcome === "normal" && row?.task_id === s.task_id && row.run_epoch === s.run_epoch) {
         callbacks.delete(id);
@@ -624,14 +623,14 @@ export class SubagentSupervisor {
 
   flushCallbacks() { this.#deliver(); }
 
-  #deliver() {
+  #deliver(boundary?: "agent_start" | "rebind") {
     const fleet = this.#fleet, binding = fleet.binding;
     if (!binding || fleet.reloading || fleet.closing) return;
     let changed = false;
     for (const [id, cb] of fleet.callbacks.entries()) {
       if (fleet.binding !== binding || fleet.reloading || fleet.closing) break;
-      if (cb.key !== binding.sessionKey) continue;
-      if (!("kind" in cb)) {
+      if (cb.key !== binding.sessionKey || ("kind" in cb && cb.sessionEpoch !== fleet.sessionEpoch)) continue;
+      if ("message" in cb) {
         const actionable = isActionableUplink(cb.message), result = cb.message.customType === "larva-subagent-result";
         if (cb.sending || (this.barrier.suspended && (result || actionable))) continue;
         changed = true;
@@ -639,46 +638,41 @@ export class SubagentSupervisor {
         const finish = (settlement: void | "deferred" | "failed") => {
           if (fleet.callbacks.get(id) !== cb) return;
           if (settlement === "deferred" || (actionable && settlement === "failed") || (result && binding.projection)) delete cb.sending;
-          else {
+          // A native nextTurn/steer is still in transit until its branch entry
+          // appears. Keep it single-flight across sibling deliveries and reload.
+          else if (!actionable || !binding.projection) {
             fleet.callbacks.delete(id);
             if (result) fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
           }
         };
         try {
-          const sent = binding.steer({ ...cb.message, details: { ...cb.message.details, callback_id: id } });
-          if (sent instanceof Promise) void sent.then(finish, () => finish("failed")).finally(() => this.#notify());
+          const sent = binding.steer({ ...cb.message, details: { ...cb.message.details, callback_id: id } }, boundary);
+          if (sent instanceof Promise) void sent.then(finish, () => finish("failed")).finally(() => { this.barrier.changed(); this.#notify(); });
           else finish(sent);
         } catch { finish("failed"); }
         continue;
       }
-      if (cb.sessionEpoch !== fleet.sessionEpoch) continue;
-      if (cb.kind === "result" && (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended)) continue;
-      const actionable = cb.kind === "notice" && isActionableUplink(cb.message);
-      if (cb.kind === "notice" && (cb.sending || (actionable && this.barrier.suspended))) continue;
-      const message = cb.kind === "notice" ? cb.message : { customType: "larva-subagent-result" as const,
+      if (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended) continue;
+      const message = { customType: "larva-subagent-result" as const,
         details: { ...terminalOutput(cb.snapshot!), ...(cb.snapshot!.cleanup_unconfirmed && { cleanup_unconfirmed: true }) } };
-      if (cb.kind === "result") cb.stage = "sending";
-      else cb.sending = true;
+      cb.stage = "sending";
       changed = true;
-      const finish = (sent: boolean, deferred = false) => {
+      const finish = (sent: boolean) => {
         if (fleet.closing || cb.sessionEpoch !== fleet.sessionEpoch) return;
-        if (cb.kind === "result" && fleet.callbacks.get(id) === cb && cb.stage === "sending") {
+        if (fleet.callbacks.get(id) === cb && cb.stage === "sending") {
           // A rejected transport may already have appended a native entry.
           const recorded = !sent && fleet.binding && branchCallbackEvidence(selectedBranch(fleet.binding) ?? [],
             new Set(), new Set([id]), fleet.binding.projection).recorded.has(id);
           if (!sent && !recorded) cb.stage = "ready";
           else if (binding.childSession || binding.branch) cb.stage = "committed";
           else fleet.callbacks.delete(id);
-        } else if (cb.kind === "notice" && fleet.callbacks.get(id) === cb) {
-          if (deferred || (actionable && !sent)) delete cb.sending;
-          else fleet.callbacks.delete(id);
         }
       };
       try {
         const sent = binding.steer({ ...message, details: { ...message.details, callback_id: id } });
-        if (sent instanceof Promise) void sent.then(value => finish(value !== "deferred", value === "deferred"), () => finish(false))
+        if (sent instanceof Promise) void sent.then(value => finish(value !== "deferred"), () => finish(false))
           .finally(() => { this.barrier.changed(); this.#notify(); });
-        else finish(sent !== "deferred", sent === "deferred");
+        else finish(sent !== "deferred");
       } catch { finish(false); }
     }
     if (changed) { this.barrier.changed(); this.#notify(); }
@@ -879,7 +873,7 @@ export class SubagentSupervisor {
     const pending = run.s.pending_input;
     if (!pending) return;
     for (const [id, cb] of this.#fleet.callbacks.entries()) {
-      if ("kind" in cb && cb.kind === "notice" && cb.message.customType === "larva-subagent-uplink"
+      if ("message" in cb && cb.message.customType === "larva-subagent-uplink"
           && cb.message.details.mode === "ask" && cb.message.details.run_epoch === run.s.run_epoch
           && cb.message.details.uplink_id === pending.uplink_id) this.#fleet.callbacks.delete(id);
     }

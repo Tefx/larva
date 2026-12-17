@@ -1829,6 +1829,30 @@ test("reloaded fleets route paused replies and retain callback, publication, and
   } finally { publish.resolve(); await rm(evidence, { force: true }); }
 }));
 
+test("root actionable deliveries leave no child wake across reload", { timeout: 5_000 }, () => fixture(async f => {
+  const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "root", activePersona: { can_spawn: true } };
+  const delivered: unknown[] = [];
+  const binding: NativeBinding = { sessionKey: ctx.sessionKey, steer({ details }) { delivered.push(details.mode); } };
+  const s = f.supervisor;
+  s.rebind(binding);
+  const { task_id } = await s.spawn(input, ctx);
+  f.peers[0].emitMany([{ type: "larva_child_uplink", mode: "notify", uplink_id: "one", message: "update" },
+    { type: "larva_child_paused", uplink_id: "two", message: "question?" }]);
+  assert.equal((await s.wait({ task_ids: [task_id] }, "pi")).awaiting_input, true);
+  assert.deepEqual(delivered, ["notify", "ask"]);
+  s.beginReload();
+  const next = f.make();
+  next.adoptReloadSource(s);
+  next.rebind(binding);
+  assert.equal(runtimeSubagents(next, ctx.sessionKey).pendingCallbacks, 0);
+  // A retained wake would intercept this clean settlement even without a
+  // terminal reservation in the bridge. Exercise the public frame adapter.
+  let transform!: (frame: Frame) => readonly Frame[];
+  next.barrier.bind({ configure(f) { transform = f; }, emit() {} }, () => []);
+  const end = { type: "agent_settled", aborted: false };
+  assert.deepEqual(transform(end), [end]);
+}));
+
 test("notify bursts survive parent ask suspension, failed delivery, reload, and a concurrent terminal wait", { timeout: 5000 }, () => fixture(async f => {
   let s = f.supervisor;
   const ctx = { surface: "pi" as const, cwd: f.work, sessionKey: "middle", activePersona: { can_spawn: true } };
