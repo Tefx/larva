@@ -682,7 +682,13 @@ test("branch proof distinguishes native entries, compaction, and a subsequent su
     isError: false, content: [{ type: "text", text: JSON.stringify({ ready: true, timed_out: false, runs: [details] }) }] } };
   const edit = (targetId: string, content: unknown) => ({ type: "context_edit", targetId, replacement: content === null ? null : { content } });
   const proof = (...entries: unknown[]) => branchCallbackEvidence([result, wait, ...entries], new Set(["call"]), new Set(["one"]));
-  for (const replacement of [null, "different output"]) {
+  const text = (text: string) => ({ type: "text", text });
+  const representationOnly = proof(edit("result", [text(result.content)]), edit("wait", wait.message.content[0].text), assistant);
+  assert.deepEqual([representationOnly.callbacks.get("one"), representationOnly.recorded.size, representationOnly.waits.size], [details, 1, 0]);
+  const reverse = branchCallbackEvidence([{ ...result, content: [text(result.content)] }, edit("result", result.content), assistant], new Set());
+  assert.equal(reverse.callbacks.get("one"), details);
+  for (const replacement of [null, "different output", [text(result.content), text("extra")],
+      [text(result.content), { type: "image", mimeType: "image/png", data: "" }]]) {
     const hidden = proof(edit("result", replacement), edit("wait", replacement), assistant);
     assert.deepEqual([hidden.callbacks.size, hidden.recorded.size, hidden.waits.size], [0, 0, 0]);
     const after = proof(assistant, edit("result", replacement), edit("wait", replacement));

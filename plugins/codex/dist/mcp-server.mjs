@@ -9466,6 +9466,12 @@ function equivalentWaitRow(run, row) {
       return false;
   }
 }
+function callbackText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content) || content.length !== 1) return;
+  const [part] = content;
+  if (isRecord(part) && part.type === "text" && typeof part.text === "string" && !("toolResult" in part || "functionResponse" in part)) return part.text;
+}
 function visibleWaitRows(content) {
   if (!Array.isArray(content) || content.length !== 1 || !isRecord(content[0]) || content[0].type !== "text" || typeof content[0].text !== "string") return;
   let data;
@@ -9484,7 +9490,13 @@ function branchCallbackEvidence(entries, waitIds, callbackIds, projection) {
   const entryIndices = /* @__PURE__ */ new Map();
   const edits = /* @__PURE__ */ new Map();
   const consumers = projection && new Set(projection.receipts.values());
-  const visible = (row) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
+  const visible = (row) => {
+    if (!edits.has(row.index)) return true;
+    const replacement = edits.get(row.index);
+    if (!("details" in row)) return isDeepStrictEqual(replacement, row.content);
+    const text2 = callbackText(row.content);
+    return text2 !== void 0 && callbackText(replacement) === text2;
+  };
   const consumed = (row, assistant) => visible(row) && (!projection || typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant);
   for (const [index, entry] of entries.entries()) {
     if (!isRecord(entry)) continue;

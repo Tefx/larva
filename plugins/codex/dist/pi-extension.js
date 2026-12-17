@@ -9671,6 +9671,12 @@ function equivalentWaitRow(run, row) {
       return false;
   }
 }
+function callbackText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content) || content.length !== 1) return;
+  const [part] = content;
+  if (isRecord(part) && part.type === "text" && typeof part.text === "string" && !("toolResult" in part || "functionResponse" in part)) return part.text;
+}
 function visibleWaitRows(content) {
   if (!Array.isArray(content) || content.length !== 1 || !isRecord(content[0]) || content[0].type !== "text" || typeof content[0].text !== "string") return;
   let data;
@@ -9689,7 +9695,13 @@ function branchCallbackEvidence(entries, waitIds, callbackIds, projection) {
   const entryIndices = /* @__PURE__ */ new Map();
   const edits = /* @__PURE__ */ new Map();
   const consumers = projection && new Set(projection.receipts.values());
-  const visible = (row) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
+  const visible = (row) => {
+    if (!edits.has(row.index)) return true;
+    const replacement = edits.get(row.index);
+    if (!("details" in row)) return isDeepStrictEqual(replacement, row.content);
+    const text2 = callbackText(row.content);
+    return text2 !== void 0 && callbackText(replacement) === text2;
+  };
   const consumed = (row, assistant) => visible(row) && (!projection || typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant);
   for (const [index, entry] of entries.entries()) {
     if (!isRecord(entry)) continue;
@@ -15613,12 +15625,6 @@ function waitRequest(args) {
 function sameWait(a, b) {
   return (a.return_when ?? "all") === (b.return_when ?? "all") && a.timeout_ms === b.timeout_ms && a.task_ids.length === b.task_ids.length && a.task_ids.every((task, i) => task === b.task_ids[i]);
 }
-function callbackText(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content) || content.length !== 1) return;
-  const [part] = content;
-  if (isRecord(part) && part.type === "text" && typeof part.text === "string" && !("toolResult" in part || "functionResponse" in part)) return part.text;
-}
 function projectedBodies(messages, ctx) {
   const waits = /* @__PURE__ */ new Map();
   const callbacks = /* @__PURE__ */ new Map();
@@ -15742,9 +15748,11 @@ function requestBodies(payload, projected) {
       match(m.output, wait(m.call_id));
     } else if (m.role === "user" && (m.type === void 0 || m.type === "message")) {
       const content = key2 === "contents" ? m.parts : m.content;
-      match(content, (source) => {
-        if ("callbackId" in source) matched.add(source.entryId);
-      });
+      if (!Array.isArray(content) || content.length === 1) {
+        match(content, (source) => {
+          if ("callbackId" in source) matched.add(source.entryId);
+        });
+      }
       if (key2 === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {
         if (!isRecord(part)) continue;

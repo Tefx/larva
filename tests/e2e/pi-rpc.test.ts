@@ -321,53 +321,128 @@ test("Pi RPC settles text-block callbacks projected before Larva without replay 
   assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
 }));
 
-test("Pi RPC reuses an omitted notice on reload and retires it only after an exact request", { timeout: 20_000 }, () => fixture(async f => {
-  const provider = join(dirname(f.modelCatalog), "provider.mjs"), original = join(dirname(f.modelCatalog), "original.mjs");
-  await rename(provider, original);
-  await f.config({ subagent: { extension_sources: [original] } });
-  const notice = "Notice omitted on the first wake", wake = "Continue with the recorded Larva subagent result";
-  await writeFile(provider, `import register from './original.mjs';
-    export default pi => {
-      register(pi);
-      ${observeFleet}
-      pi.on('before_provider_request', ({ payload }) => {
-        const has = text => m => m.role === 'user' && JSON.stringify(m.content).includes(text);
-        if (payload.messages.filter(has('${wake}')).length !== 1) return;
-        return { ...payload, messages: payload.messages.filter(m => !has('${notice}')(m)) };
-      });
-    };`);
-  const pi = f.pi(["--larva-persona", "parent"]);
+for (const variant of ["omitted", "text + text", "text + image"] as const) {
+  test(`Pi RPC keeps a notice pending until an exact request: ${variant}`, { timeout: 20_000 }, () => fixture(async f => {
+    const provider = join(dirname(f.modelCatalog), "provider.mjs"), original = join(dirname(f.modelCatalog), "original.mjs");
+    await rename(provider, original);
+    await f.config({ subagent: { extension_sources: [original] } });
+    const notice = "Notice without an exact first carrier", wake = "Continue with the recorded Larva subagent result";
+    const extra = variant === "omitted" ? undefined : variant === "text + text" ? { type: "text", text: "Another block" }
+      : { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX2cAAAAASUVORK5CYII=" } };
+    // The fixture provider's hook runs before Larva inspects the serialized request.
+    await writeFile(provider, `import register from './original.mjs';
+      export default pi => {
+        register(pi);
+        ${observeFleet}
+        pi.on('before_provider_request', ({ payload }) => {
+          const has = text => m => m.role === 'user' && JSON.stringify(m.content).includes(text);
+          if (payload.messages.filter(has('${wake}')).length !== 1) return;
+          const extra = ${JSON.stringify(extra)};
+          return { ...payload, messages: payload.messages.flatMap(m => {
+            if (!has('${notice}')(m)) return [m];
+            if (!extra) return [];
+            const parts = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content;
+            return [{ ...m, content: [...parts, extra] }];
+          }) };
+        });
+      };`);
+    const pi = f.pi(["--larva-persona", "parent"]);
+    const counts = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
+    const from = await pi.prompt("Launch a notice sender");
+    (await f.provider(0, "Launch a notice sender")).reply([tool("larva_subagent", { persona_id: "worker", task: "Notify the idle parent" })]);
+    const { run_epoch } = await pi.toolResult(from, "larva_subagent");
+    (await f.provider(1, '"status":"accepted"')).reply("Root is idle");
+    await pi.settled(from);
+    const start = pi.frames.length;
+    (await f.provider(1, "Notify the idle parent")).reply([tool("larva_parent", { mode: "notify", message: notice })]);
+    const worker = await f.provider(3, '"status":"emitted"');
+    const filtered = await f.provider(3, wake);
+    const { message } = await pi.frame(start, "message_end", e => e.message?.customType === "larva-subagent-uplink");
+    assert.deepEqual([message.details.run_epoch, message.details.message], [run_epoch, notice]);
+    const carriers = filtered.payload.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(notice));
+    assert.deepEqual(carriers.map(m => m.content), extra ? [[{ type: "text", text: message.content }, extra]] : []);
+    filtered.reply("Parent finished the first wake");
+    await pi.settled(start);
+    assert.deepEqual([counts().pendingCallbacks, counts().pendingResultCallbacks, counts().inFlightTotal], [1, 0, 1]);
+    assert.equal(f.requests.length, 5, "a persistent filter must not spin the idle parent");
+    const reloading = pi.frames.length;
+    assert.deepEqual(await pi.reload(), identity("parent", "confirm"));
+    const retry = await f.provider(5, wake);
+    assert.deepEqual(userTexts(retry.payload.messages).filter(t => t.includes(notice)), [message.content]);
+    retry.reply("Now I received the notice");
+    await pi.settled(reloading);
+    assert.deepEqual([counts().pendingCallbacks, counts().inFlightTotal], [0, 1]);
+    const ending = pi.frames.length;
+    worker.reply("Worker finished");
+    (await f.provider(6, wake)).reply("Consumed the terminal result");
+    await pi.settled(ending);
+    assert.deepEqual([counts().pendingCallbacks, counts().inFlightTotal], [0, 0]);
+    const branch = SessionManager.open((await pi.rpc("get_state")).sessionFile).getBranch();
+    assert.deepEqual(branch.flatMap(e => e.type === "custom_message" && e.customType === "larva-subagent-uplink" ? [e.details] : []), [message.details]);
+    assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+  }));
+}
+
+test("Pi RPC consumes representation-only persisted notice and result edits exactly once across reload", { timeout: 20_000 }, () => fixture(async f => {
+  const driver = join(f.cwd, "edit-callbacks.mjs");
+  const uplink = "larva-subagent-uplink", result = "larva-subagent-result";
+  await writeFile(driver, `export default pi => {
+    ${observeFleet}
+    let edited = false;
+    const isCallback = e => e.type === 'custom_message' && (e.customType === '${uplink}' || e.customType === '${result}');
+    pi.on('turn_end', event => {
+      if (!edited && event.entries.some(isCallback)) return { continue: false };
+    });
+    pi.on('agent_before_settle', (event, ctx) => {
+      if (edited) return;
+      const targets = ctx.sessionManager.getBranch().filter(isCallback);
+      if (!targets.length) return;
+      edited = true;
+      return { entries: [...event.entries, ...targets.map(e => ({ type: 'context_edit', targetId: e.id,
+        replacement: { content: [{ type: 'text', text: e.content }] } }))], continue: true };
+    });
+  };`);
+  const pi = f.pi(["-e", driver, "--larva-persona", "parent"]);
   const counts = () => JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
-  const from = await pi.prompt("Launch a notice sender");
-  (await f.provider(0, "Launch a notice sender")).reply([tool("larva_subagent", { persona_id: "worker", task: "Notify the idle parent" })]);
-  const { run_epoch } = await pi.toolResult(from, "larva_subagent");
-  (await f.provider(1, '"status":"accepted"')).reply("Root is idle");
+  const spawn = "larva_subagent", notice = "Persisted exact notice", output = "Persisted exact result";
+  const from = await pi.prompt("Launch a worker with two callback obligations");
+  (await f.provider(0, "Launch a worker with two callback obligations")).reply([tool(spawn, { persona_id: "worker", task: "Notify and complete" })]);
+  const { task_id, run_epoch } = await pi.toolResult(from, spawn);
+  const parent = await f.provider(1, '"status":"accepted"');
+  (await f.provider(1, "Notify and complete")).reply([tool("larva_parent", { mode: "notify", message: notice })]);
+  (await f.provider(3, '"status":"emitted"')).reply(output);
+  await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingCallbacks === 2);
+  parent.reply("Parent reaches the callback boundary");
+  const consuming = await f.provider(4, output);
+  assert.equal(consuming.payload.model, "parent");
+  const { sessionFile } = await pi.rpc("get_state");
+  const selected = () => SessionManager.open(sessionFile).getBranch();
+  const callbacks = (branch: ReturnType<typeof selected>) => branch.flatMap(e =>
+    e.type === "custom_message" && (e.customType === uplink || e.customType === result) ? [e] : []);
+  const branch = selected(), rows = callbacks(branch), ids = new Set<string>();
+  assert.equal(rows.length, 2);
+  for (const [customType, text] of [[uplink, notice], [result, output]]) {
+    const row = rows.find(e => e.customType === customType);
+    assert.ok(row && isRecord(row.details) && typeof row.content === "string" && row.content.includes(text));
+    assert.deepEqual([row.details.task_id, row.details.run_epoch], [task_id, run_epoch]);
+    assert.ok(typeof row.details.callback_id === "string");
+    ids.add(row.details.callback_id);
+    assert.deepEqual(branch.flatMap(e => e.type === "context_edit" && e.targetId === row.id ? [e.replacement?.content] : []),
+      [[{ type: "text", text: row.content }]]);
+    assert.deepEqual(userTexts(consuming.payload.messages).filter(body => body === row.content), [row.content]);
+  }
+  assert.equal(ids.size, 2);
+  consuming.reply("Parent consumed both exact callbacks");
   await pi.settled(from);
-  const start = pi.frames.length;
-  (await f.provider(1, "Notify the idle parent")).reply([tool("larva_parent", { mode: "notify", message: notice })]);
-  const worker = await f.provider(3, '"status":"emitted"');
-  const filtered = await f.provider(3, wake);
-  const { message } = await pi.frame(start, "message_end", e => e.message?.customType === "larva-subagent-uplink");
-  assert.deepEqual([message.details.run_epoch, message.details.message], [run_epoch, notice]);
-  assert.ok(!JSON.stringify(filtered.payload.messages).includes(notice));
-  filtered.reply("I received only the wake");
-  await pi.settled(start);
-  assert.deepEqual([counts().pendingCallbacks, counts().pendingResultCallbacks, counts().inFlightTotal], [1, 0, 1]);
-  assert.equal(f.requests.length, 5, "a persistent filter must not spin the idle parent");
-  const reloading = pi.frames.length;
-  assert.deepEqual(await pi.reload(), identity("parent", "confirm"));
-  const retry = await f.provider(5, wake);
-  assert.deepEqual(userTexts(retry.payload.messages).filter(t => t.includes(notice)), [message.content]);
-  retry.reply("Now I received the notice");
-  await pi.settled(reloading);
-  assert.deepEqual([counts().pendingCallbacks, counts().inFlightTotal], [0, 1]);
-  const ending = pi.frames.length;
-  worker.reply("Worker finished");
-  (await f.provider(6, wake)).reply("Consumed the terminal result");
-  await pi.settled(ending);
   assert.deepEqual([counts().pendingCallbacks, counts().inFlightTotal], [0, 0]);
-  const branch = SessionManager.open((await pi.rpc("get_state")).sessionFile).getBranch();
-  assert.deepEqual(branch.flatMap(e => e.type === "custom_message" && e.customType === "larva-subagent-uplink" ? [e.details] : []), [message.details]);
+  assert.equal(f.requests.length, 5, "one request consumes both edited callbacks");
+  const reloadFrom = pi.frames.length;
+  assert.deepEqual(await pi.reload(), identity("parent", "confirm"));
+  assert.deepEqual(await pi.rpc("get_state").then(s => [s.sessionFile, s.isStreaming]), [sessionFile, false]);
+  assert.deepEqual([counts().pendingCallbacks, counts().inFlightTotal], [0, 0]);
+  assert.equal(f.requests.length, 5, "no callback request on reload");
+  assert.ok(!pi.frames.slice(reloadFrom).some(e => e.type === "agent_start"));
+  assert.deepEqual(callbacks(selected()), rows);
   assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
 }));
 

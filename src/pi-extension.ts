@@ -12,7 +12,7 @@ import { evaluateEffectiveCanSpawn } from "./core/spawn-policy.ts";
 import { composeToolPolicy, evaluateToolInvocation } from "./core/tool-policy.ts";
 import type { EffectiveCanSpawn, LarvaRuntimeStateV1, PersonaSpec, SubagentWaitToolInput } from "./core/types.ts";
 import { entryData, reloadSessionProjection, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
-import { branchCallbackEvidence, isActionableUplink, type FrameBridge } from "./runtime/settlement-barrier.ts";
+import { branchCallbackEvidence, callbackText, isActionableUplink, type FrameBridge } from "./runtime/settlement-barrier.ts";
 import { runtimeSubagents, SubagentSupervisor, type NativeBinding } from "./runtime/supervisor.ts";
 import { canonicalPath } from "./store/session-index.ts";
 import { LARVA_RESOLVE_SYSTEM_PROMPT_EVENT, projectTranscript, replyToSystemPrompt } from "./runtime/system-prompt.ts";
@@ -182,15 +182,6 @@ function sameWait(a: SubagentWaitToolInput, b: SubagentWaitToolInput) {
     && a.task_ids.length === b.task_ids.length && a.task_ids.every((task, i) => task === b.task_ids[i]);
 }
 
-// A native callback can carry its exact text as a string or one text block.
-function callbackText(content: unknown): string | undefined {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content) || content.length !== 1) return;
-  const [part] = content;
-  if (isRecord(part) && part.type === "text" && typeof part.text === "string"
-      && !("toolResult" in part || "functionResponse" in part)) return part.text;
-}
-
 function projectedBodies(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): BodyProjection | undefined {
   const waits = new Map<string, { text: string; request?: SubagentWaitToolInput }>();
   const callbacks = new Map<string, { customType: string; content: string }>();
@@ -329,7 +320,10 @@ function requestBodies(payload: unknown, projected: BodyProjection | undefined) 
       match(m.output, wait(m.call_id));
     } else if (m.role === "user" && (m.type === undefined || m.type === "message")) {
       const content = key === "contents" ? m.parts : m.content;
-      match(content, source => { if ("callbackId" in source) matched.add(source.entryId); });
+      // A callback must occupy the entire carrier; wait results can share a user message.
+      if (!Array.isArray(content) || content.length === 1) {
+        match(content, source => { if ("callbackId" in source) matched.add(source.entryId); });
+      }
       if (key === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {
         if (!isRecord(part)) continue;

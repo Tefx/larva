@@ -55,6 +55,15 @@ export function equivalentWaitRow(run: RunSnapshot, row: unknown): boolean {
   }
 }
 
+// A native callback can carry its exact text as a string or one text block.
+export function callbackText(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content) || content.length !== 1) return;
+  const [part] = content;
+  if (isRecord(part) && part.type === "text" && typeof part.text === "string"
+      && !("toolResult" in part || "functionResponse" in part)) return part.text;
+}
+
 function visibleWaitRows(content: unknown): unknown[] | undefined {
   // The tool emits one complete JSON result in model-facing content. Details,
   // UI updates and a clipped/invalid JSON preview cannot testify to delivery.
@@ -77,13 +86,20 @@ export function branchCallbackEvidence(entries: readonly unknown[], waitIds: Rea
   const callbacks = new Map<string, Frame>();
   const waits = new Map<string, { index: number; rows: unknown[] }>();
   type Source = { index: number; content: unknown; id: unknown };
-  const recorded = new Map<string, Source & { details: Frame }>();
+  type CallbackSource = Source & { details: Frame };
+  const recorded = new Map<string, CallbackSource>();
   const queuedWaits = new Map<string, Source>();
   const entryIndices = new Map<string, number>();
   const edits = new Map<number, unknown>();
   const consumers = projection && new Set(projection.receipts.values());
-  const visible = (row: Source) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
-  const consumed = (row: Source, assistant: unknown) => visible(row) && (!projection ||
+  const visible = (row: Source | CallbackSource) => {
+    if (!edits.has(row.index)) return true;
+    const replacement = edits.get(row.index);
+    if (!("details" in row)) return isDeepStrictEqual(replacement, row.content);
+    const text = callbackText(row.content);
+    return text !== undefined && callbackText(replacement) === text;
+  };
+  const consumed = (row: Source | CallbackSource, assistant: unknown) => visible(row) && (!projection ||
     (typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant));
   for (const [index, entry] of entries.entries()) {
     if (!isRecord(entry)) continue;
