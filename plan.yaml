@@ -168485,7 +168485,7 @@ phases:
   - id: larva_parent_notify.fix_projected_text_blocks
     name: 'Repair DELTA Gate Blocker NOTIFY-04: Projected Single Text-Block Callback
       Settlement'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking finding **NOTIFY-04** from the\
       \ failed DELTA gate (`git:1a3e069d21c17c8ee553faeaedba3e782ee8af83`) across\
@@ -168544,3 +168544,5 @@ phases:
     depends_on:
     - larva_parent_notify.sync_request_boundary_doc
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T08:51:56.900459Z'
