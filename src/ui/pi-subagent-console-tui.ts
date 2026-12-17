@@ -262,7 +262,7 @@ export async function openSubagentConsole(ctx: ExtensionContext, supervisor: Sub
               ]),
               ...(run?.interactions ?? []).flatMap(item => {
                 const direction = item.direction === "child_to_parent" ? "Child → parent" : "Parent → child";
-                const kind = item.kind === "notify" ? "notice" : item.kind.replaceAll("_", " ");
+                const kind = item.kind === "notify" ? "notice" : item.kind === "ask" ? "question" : item.kind.replaceAll("_", "-");
                 const label = `⇄ ${direction} · ${kind}`;
                 return wrapTextWithAnsi(`${theme.fg(item.kind === "ask" ? "warning" : "accent", label)} · ${terminalText(item.message)}`, inner);
               }),

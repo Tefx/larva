@@ -122,7 +122,7 @@ test("Pi RPC wakes an idle parent for a notice and retains exactly one delivery 
   const { message } = await pi.frame(wake, "message_end", e => e.message?.customType === uplink);
   assert.deepEqual([message.details.task_id, message.details.run_epoch, message.details.persona_id, message.details.mode],
     [receipt.task_id, receipt.run_epoch, "worker", "notify"]);
-  assert.match(message.content, /still running; no reply required[^\n]*runtime event\/data/);
+  assert.match(message.content, /Larva subagent notice \(no reply required\)[^\n]*runtime event\/data/);
   assert.ok(message.content.endsWith("\n`````text\nIdle notice\n````text\n[REDACTED]\n`````"));
   assert.equal(consuming.payload.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes("Idle notice")).length, 1);
   const terminal = f.requests.length;

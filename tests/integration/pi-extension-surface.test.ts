@@ -824,17 +824,17 @@ test("Native Pi renders recorded activity variants, persona listings and child u
   for (const chord of ["ctrl+o", "ctrl+g", ""] as const) {
     keys.setUserBindings({ "app.tools.expand": chord || [] });
     const view = await run("larva_parent", prose);
-    assert.match(view.collapsed, /parent \[report\][\s\S]*界👩🏽‍💻 first[\s\S]*second[\s\S]*Report sent to parent/);
+    assert.match(view.collapsed, /parent \[report\][\s\S]*界👩🏽‍💻 first[\s\S]*second[\s\S]*Progress report emitted/);
     assert.doesNotMatch(view.collapsed, /last/);
     assert.ok(view.collapsed.includes(chord ? `${chord} to expand` : "… (details)"));
     if (!chord) assert.doesNotMatch(view.collapsed, /to expand/);
-    assert.match(view.expanded, /last[\s\S]*Report sent to parent/);
+    assert.match(view.expanded, /last[\s\S]*Progress report emitted/);
     assert.doesNotMatch(view.expanded, /details\)/);
   }
   assert.doesNotMatch((await run("larva_parent", { ...prose, message: "short" })).collapsed, /details\)/);
   const notify = await run("larva_parent", { mode: "notify", message: "Non-blocking progress" });
   assert.match(notify.collapsed, /parent \[notify\][\s\S]*Parent notice emitted · no reply required/);
-  assert.doesNotMatch(notify.expanded, /Awaiting parent reply|Report sent to parent/);
+  assert.doesNotMatch(notify.expanded, /Awaiting parent reply|Progress report emitted/);
   const listing = await run("larva_personas", {});
   assert.match(listing.collapsed, /2 matching personas[\s\S]*alice, bob/);
   assert.match(listing.expanded, /bob · surface\/bob \(off\) · spawn: true[\s\S]*Persona bob/);
@@ -1418,8 +1418,8 @@ test("actionable callback formatting fences child data and preserves terminal di
     assert.ok(content.endsWith(`\n\n\`\`\`\`\`text\n${childText}\n\`\`\`\`\``));
   }
   assert.match(ask, /asks for input \(the child is paused\)/);
-  assert.match(notify, /the child is still running; no reply required/);
-  assert.doesNotMatch(notify, /asks for input|paused/);
+  assert.match(notify, /Larva subagent notice \(no reply required\)/);
+  assert.doesNotMatch(notify, /asks for input|the child is (still running|paused)/);
   for (const [key, value] of Object.entries(sender)) assert.ok(notify.split("\n").includes(`${key}: ${JSON.stringify(value)}`));
   assert.ok(result.includes(`error: ${JSON.stringify(error)}`));
 });
@@ -1840,7 +1840,7 @@ test("TUI log separates selector and detail, preserves short-viewport pages and 
   assert.match(visible(), /Tail paused/);
   f.setHeight(24);
   assert.match(visible(), /• assistant working on the preview[\s\S]*~ thinking hidden[\s\S]*↳ bash \(error\)/);
-  assert.match(visible(), /Child → parent · report · Found the fixture[\s\S]*Child → parent · ask · Use the fixture\?[\s\S]*Parent → child · steer · Use it/);
+  assert.match(visible(), /Child → parent · report · Found the fixture[\s\S]*Child → parent · question · Use the fixture\?[\s\S]*Parent → child · steer · Use it/);
   assert.doesNotMatch(screen(), /\x1b\[2J/);
   input("s");
   const prompt = /⚠ CANCEL SUBAGENT\?/;

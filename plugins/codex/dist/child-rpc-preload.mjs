@@ -91,6 +91,150 @@ import { homedir } from "node:os";
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/runtime/settlement-barrier.ts
+import { isDeepStrictEqual } from "node:util";
+var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
+function parentUplinkBody({ uplink_id, message }) {
+  if (typeof uplink_id !== "string" || !uplink_id || uplink_id.length > 256 || !uplink_id.isWellFormed() || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message || message.length > 32e3 || !message.isWellFormed() || [...message].length > 16e3) return;
+  return { uplink_id, message };
+}
+function parentStatus(raw) {
+  if (typeof raw !== "string") return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed)) return;
+  const { mode: mode2 } = parsed;
+  if (mode2 !== "report" && mode2 !== "notify" && mode2 !== "ask") return;
+  const body = parentUplinkBody(parsed);
+  if (body) return { mode: mode2, ...body };
+}
+function childSettlementBarrier() {
+  let continuation;
+  let hooks;
+  let scheduled = false;
+  const uplinkWakes = /* @__PURE__ */ new Set();
+  let parked;
+  let pendingAsk;
+  let lastAssistantStopReason;
+  let bridge;
+  let lastHeartbeat = -Infinity;
+  function retire() {
+    parked = void 0;
+    pendingAsk = void 0;
+    lastAssistantStopReason = void 0;
+    uplinkWakes.clear();
+  }
+  function wake() {
+    if (scheduled || !continuation || !parked || pendingAsk) return;
+    scheduled = true;
+    setImmediate(() => {
+      scheduled = false;
+      if (!parked || pendingAsk || !continuation?.isIdle()) return;
+      const terminalWake = hooks?.takeWake();
+      if (!terminalWake && !uplinkWakes.size) return;
+      uplinkWakes.clear();
+      try {
+        void Promise.resolve(continuation.triggerTurn()).catch(() => {
+        });
+      } catch {
+      }
+    });
+  }
+  return {
+    get suspended() {
+      return pendingAsk !== void 0;
+    },
+    // Keep the existing Fleet barrier method across in-process reloads.
+    deliveredAsk(callbackId) {
+      uplinkWakes.add(callbackId);
+      wake();
+    },
+    changed() {
+      if (parked && !pendingAsk && !hooks?.pending() && !uplinkWakes.size) {
+        const frame = parked;
+        parked = void 0;
+        bridge?.emit([frame]);
+      } else wake();
+    },
+    unbind() {
+      continuation = void 0;
+    },
+    retire,
+    relayProgress() {
+      const time = performance.now();
+      if (!bridge || time - lastHeartbeat < 1e3) return;
+      lastHeartbeat = time;
+      bridge.emit([{ type: "larva_descendant_progress" }]);
+    },
+    bind(next, branch, getActivePersona, idleContinuation, callbacks) {
+      bridge = next;
+      continuation = idleContinuation;
+      hooks = callbacks;
+      this.changed();
+      next.configure((frame) => {
+        if (getActivePersona && frame.type === "response" && frame.command === "get_state" && frame.success === true && isRecord(frame.data)) {
+          return [{ ...frame, data: { ...frame.data, persona_id: getActivePersona() } }];
+        }
+        if (frame.type === "agent_start") {
+          retire();
+          hooks?.resumed();
+          return [frame];
+        }
+        if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
+          const parsed = parentStatus(frame.statusText);
+          if (!parsed) return [{ type: "larva_rpc_frame_error", error: { message: "Malformed parent uplink." } }];
+          if (parsed.mode !== "ask") return [{ type: "larva_child_uplink", ...parsed }];
+          pendingAsk = { uplink_id: parsed.uplink_id, message: parsed.message };
+          return [];
+        }
+        if (frame.type === "turn_start") {
+          if (pendingAsk) {
+            pendingAsk = void 0;
+            hooks?.resumed();
+          }
+          lastAssistantStopReason = void 0;
+        }
+        if ((frame.type === "message_start" || frame.type === "message_end") && isRecord(frame.message)) {
+          const { role, details, toolName, isError, stopReason } = frame.message;
+          if (role === "custom" && isRecord(details) && typeof details.callback_id === "string") uplinkWakes.delete(details.callback_id);
+          if (pendingAsk && (role === "user" || role === "toolResult" && toolName === "larva_parent" && isError === true)) {
+            pendingAsk = void 0;
+            hooks?.resumed();
+          } else if (frame.type === "message_end" && role === "assistant" && typeof stopReason === "string") lastAssistantStopReason = stopReason;
+          return [frame];
+        }
+        if (frame.type === "agent_end" && Array.isArray(frame.messages)) {
+          const assistant = frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
+          if (isRecord(assistant) && typeof assistant.stopReason === "string") lastAssistantStopReason = assistant.stopReason;
+          return [frame];
+        }
+        if (hooks?.pending() && frame.type === "extension_error" && frame.extensionPath === "<runtime>" && frame.event === "send_message") {
+          retire();
+          hooks.settle("abnormal", branch);
+          return [{ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message: "Could not correlate a child callback delivery error." } }];
+        }
+        if (frame.type !== "agent_settled") return [frame];
+        if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
+          retire();
+          hooks?.settle("abnormal", branch);
+          return [frame];
+        }
+        const firstPause = !parked && pendingAsk;
+        parked = void 0;
+        hooks?.settle("normal", branch);
+        if (!pendingAsk && !hooks?.pending() && !uplinkWakes.size) return [frame];
+        parked = frame;
+        wake();
+        return firstPause ? [{ type: "larva_child_paused", ...firstPause }] : [];
+      });
+    }
+  };
+}
+
 // src/runtime/child-rpc-client.ts
 function selectAssistantModel(message) {
   const { responseModel } = message;
@@ -127,144 +271,6 @@ function canonicalUsage(value) {
       cacheWrite: cost.cacheWrite,
       total: cost.total,
       ...typeof cost.totalFromProvider === "boolean" && { totalFromProvider: cost.totalFromProvider }
-    }
-  };
-}
-
-// src/runtime/settlement-barrier.ts
-import { isDeepStrictEqual } from "node:util";
-var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
-function parentStatus(raw) {
-  if (typeof raw !== "string") return;
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (!isRecord(parsed)) return;
-  const { mode: mode2, uplink_id, message } = parsed;
-  if (mode2 !== "report" && mode2 !== "ask" || typeof uplink_id !== "string" || !uplink_id || typeof message !== "string" || !message) return;
-  return { mode: mode2, uplink_id, message };
-}
-function childSettlementBarrier() {
-  let continuation;
-  let hooks;
-  let scheduled = false;
-  let askWake;
-  let parked;
-  let pendingAsk;
-  let lastAssistantStopReason;
-  let bridge;
-  let lastHeartbeat = -Infinity;
-  function retire() {
-    parked = void 0;
-    pendingAsk = void 0;
-    lastAssistantStopReason = void 0;
-    askWake = void 0;
-  }
-  function wake() {
-    if (scheduled || !continuation || !parked || pendingAsk) return;
-    scheduled = true;
-    setImmediate(() => {
-      scheduled = false;
-      if (!parked || pendingAsk || !continuation?.isIdle()) return;
-      const terminalWake = hooks?.takeWake();
-      if (!terminalWake && !askWake) return;
-      askWake = void 0;
-      try {
-        void Promise.resolve(continuation.triggerTurn()).catch(() => {
-        });
-      } catch {
-      }
-    });
-  }
-  return {
-    get suspended() {
-      return pendingAsk !== void 0;
-    },
-    deliveredAsk(callbackId) {
-      askWake = callbackId;
-      wake();
-    },
-    changed() {
-      if (parked && !pendingAsk && !hooks?.pending() && !askWake) {
-        const frame = parked;
-        parked = void 0;
-        bridge?.emit([frame]);
-      } else wake();
-    },
-    unbind() {
-      continuation = void 0;
-    },
-    retire,
-    relayProgress() {
-      const time = performance.now();
-      if (!bridge || time - lastHeartbeat < 1e3) return;
-      lastHeartbeat = time;
-      bridge.emit([{ type: "larva_descendant_progress" }]);
-    },
-    bind(next, branch, getActivePersona, idleContinuation, callbacks) {
-      bridge = next;
-      continuation = idleContinuation;
-      hooks = callbacks;
-      this.changed();
-      next.configure((frame) => {
-        if (getActivePersona && frame.type === "response" && frame.command === "get_state" && frame.success === true && isRecord(frame.data)) {
-          return [{ ...frame, data: { ...frame.data, persona_id: getActivePersona() } }];
-        }
-        if (frame.type === "agent_start") {
-          retire();
-          hooks?.resumed();
-          return [frame];
-        }
-        if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
-          const parsed = parentStatus(frame.statusText);
-          if (!parsed) return [{ type: "larva_rpc_frame_error", error: { message: "Malformed parent uplink." } }];
-          if (parsed.mode === "report") return [{ type: "larva_child_uplink", ...parsed }];
-          pendingAsk = { uplink_id: parsed.uplink_id, message: parsed.message };
-          return [];
-        }
-        if (frame.type === "turn_start") {
-          if (pendingAsk) {
-            pendingAsk = void 0;
-            hooks?.resumed();
-          }
-          lastAssistantStopReason = void 0;
-        }
-        if ((frame.type === "message_start" || frame.type === "message_end") && isRecord(frame.message)) {
-          const { role, details, toolName, isError, stopReason } = frame.message;
-          if (role === "custom" && isRecord(details) && details.callback_id === askWake) askWake = void 0;
-          if (pendingAsk && (role === "user" || role === "toolResult" && toolName === "larva_parent" && isError === true)) {
-            pendingAsk = void 0;
-            hooks?.resumed();
-          } else if (frame.type === "message_end" && role === "assistant" && typeof stopReason === "string") lastAssistantStopReason = stopReason;
-          return [frame];
-        }
-        if (frame.type === "agent_end" && Array.isArray(frame.messages)) {
-          const assistant = frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
-          if (isRecord(assistant) && typeof assistant.stopReason === "string") lastAssistantStopReason = assistant.stopReason;
-          return [frame];
-        }
-        if (hooks?.pending() && frame.type === "extension_error" && frame.extensionPath === "<runtime>" && frame.event === "send_message") {
-          retire();
-          hooks.settle("abnormal", branch);
-          return [{ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message: "Could not correlate a child callback delivery error." } }];
-        }
-        if (frame.type !== "agent_settled") return [frame];
-        if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
-          retire();
-          hooks?.settle("abnormal", branch);
-          return [frame];
-        }
-        const firstPause = !parked && pendingAsk;
-        parked = void 0;
-        hooks?.settle("normal", branch);
-        if (!pendingAsk && !hooks?.pending() && !askWake) return [frame];
-        parked = frame;
-        wake();
-        return firstPause ? [{ type: "larva_child_paused", ...firstPause }] : [];
-      });
     }
   };
 }

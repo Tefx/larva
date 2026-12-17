@@ -9427,18 +9427,225 @@ import { spawn } from "node:child_process";
 import { dirname as dirname8 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect, stripVTControlCharacters } from "node:util";
+
+// src/runtime/settlement-barrier.ts
+import { isDeepStrictEqual } from "node:util";
+var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
+function parentUplinkBody({ uplink_id, message }) {
+  if (typeof uplink_id !== "string" || !uplink_id || uplink_id.length > 256 || !uplink_id.isWellFormed() || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message || message.length > 32e3 || !message.isWellFormed() || [...message].length > 16e3) return;
+  return { uplink_id, message };
+}
+function parentStatus(raw) {
+  if (typeof raw !== "string") return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed)) return;
+  const { mode } = parsed;
+  if (mode !== "report" && mode !== "notify" && mode !== "ask") return;
+  const body = parentUplinkBody(parsed);
+  if (body) return { mode, ...body };
+}
+function equivalentWaitRow(run, row) {
+  if (!isRecord(row) || row.task_id !== run.task_id || row.run_epoch !== run.run_epoch || row.status !== run.status || row.output_state !== run.output_state || !isDeepStrictEqual(row.error, run.error)) return false;
+  switch (run.output_state) {
+    case "inline":
+      return typeof run.result_text === "string" && row.result_text === run.result_text;
+    case "artifactized":
+      return run.full_output_artifact !== void 0 && isDeepStrictEqual(row.full_output_artifact, run.full_output_artifact);
+    case "delivery_failed":
+      return run.output_diagnostic !== void 0 && isDeepStrictEqual(row.output_diagnostic, run.output_diagnostic);
+    default:
+      return false;
+  }
+}
+function visibleWaitRows(content) {
+  if (!Array.isArray(content) || content.length !== 1 || !isRecord(content[0]) || content[0].type !== "text" || typeof content[0].text !== "string") return;
+  let data;
+  try {
+    data = JSON.parse(content[0].text);
+  } catch {
+    return;
+  }
+  if (isRecord(data) && typeof data.ready === "boolean" && typeof data.timed_out === "boolean" && Array.isArray(data.runs)) return data.runs;
+}
+function branchCallbackEvidence(entries, waitIds, callbackIds, projection) {
+  const callbacks = /* @__PURE__ */ new Map();
+  const waits = /* @__PURE__ */ new Map();
+  const recorded = /* @__PURE__ */ new Map();
+  const queuedWaits = /* @__PURE__ */ new Map();
+  const entryIndices = /* @__PURE__ */ new Map();
+  const edits = /* @__PURE__ */ new Map();
+  const consumers = projection && new Set(projection.receipts.values());
+  const visible = (row) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
+  const consumed = (row, assistant) => visible(row) && (!projection || typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant);
+  for (const [index, entry] of entries.entries()) {
+    if (!isRecord(entry)) continue;
+    if (typeof entry.id === "string") entryIndices.set(entry.id, index);
+    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
+      const target = entryIndices.get(entry.targetId);
+      if (target !== void 0) edits.set(target, isRecord(entry.replacement) ? entry.replacement.content : null);
+    } else if (entry.type === "compaction") {
+      const first = typeof entry.firstKeptEntryId === "string" ? entryIndices.get(entry.firstKeptEntryId) ?? index : index;
+      for (const [id, row] of recorded) if (row.index < first) recorded.delete(id);
+      for (const [id, row] of queuedWaits) if (row.index < first) queuedWaits.delete(id);
+    } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id)) && (!projection || projection.matchesResult(entry.details, entry.content))) {
+      recorded.set(entry.details.callback_id, { index, id: entry.id, content: entry.content, details: entry.details });
+    } else if (entry.type === "message" && isRecord(entry.message)) {
+      const { role, stopReason, toolName, toolCallId, content, isError } = entry.message;
+      if (role === "toolResult" && toolName === "larva_subagent_wait" && isError === false && typeof toolCallId === "string" && waitIds.has(toolCallId)) queuedWaits.set(toolCallId, { index, id: entry.id, content });
+      if (role !== "assistant" || typeof stopReason !== "string" || stopReason === "error" || stopReason === "aborted") continue;
+      if (consumers && (typeof entry.id !== "string" || !consumers.has(entry.id))) continue;
+      for (const [id, row] of recorded) if (consumed(row, entry.id)) callbacks.set(id, row.details);
+      for (const [id, row] of queuedWaits) {
+        if (!consumed(row, entry.id)) continue;
+        const rows = visibleWaitRows(row.content);
+        if (rows) waits.set(id, { index: row.index, rows });
+        queuedWaits.delete(id);
+      }
+    }
+  }
+  for (const [id, row] of recorded) if (!visible(row)) recorded.delete(id);
+  return { callbacks, recorded, waits, entryIndices };
+}
+function childSettlementBarrier() {
+  let continuation;
+  let hooks;
+  let scheduled = false;
+  const uplinkWakes = /* @__PURE__ */ new Set();
+  let parked;
+  let pendingAsk;
+  let lastAssistantStopReason;
+  let bridge;
+  let lastHeartbeat = -Infinity;
+  function retire() {
+    parked = void 0;
+    pendingAsk = void 0;
+    lastAssistantStopReason = void 0;
+    uplinkWakes.clear();
+  }
+  function wake() {
+    if (scheduled || !continuation || !parked || pendingAsk) return;
+    scheduled = true;
+    setImmediate(() => {
+      scheduled = false;
+      if (!parked || pendingAsk || !continuation?.isIdle()) return;
+      const terminalWake = hooks?.takeWake();
+      if (!terminalWake && !uplinkWakes.size) return;
+      uplinkWakes.clear();
+      try {
+        void Promise.resolve(continuation.triggerTurn()).catch(() => {
+        });
+      } catch {
+      }
+    });
+  }
+  return {
+    get suspended() {
+      return pendingAsk !== void 0;
+    },
+    // Keep the existing Fleet barrier method across in-process reloads.
+    deliveredAsk(callbackId) {
+      uplinkWakes.add(callbackId);
+      wake();
+    },
+    changed() {
+      if (parked && !pendingAsk && !hooks?.pending() && !uplinkWakes.size) {
+        const frame = parked;
+        parked = void 0;
+        bridge?.emit([frame]);
+      } else wake();
+    },
+    unbind() {
+      continuation = void 0;
+    },
+    retire,
+    relayProgress() {
+      const time = performance.now();
+      if (!bridge || time - lastHeartbeat < 1e3) return;
+      lastHeartbeat = time;
+      bridge.emit([{ type: "larva_descendant_progress" }]);
+    },
+    bind(next, branch, getActivePersona, idleContinuation, callbacks) {
+      bridge = next;
+      continuation = idleContinuation;
+      hooks = callbacks;
+      this.changed();
+      next.configure((frame) => {
+        if (getActivePersona && frame.type === "response" && frame.command === "get_state" && frame.success === true && isRecord(frame.data)) {
+          return [{ ...frame, data: { ...frame.data, persona_id: getActivePersona() } }];
+        }
+        if (frame.type === "agent_start") {
+          retire();
+          hooks?.resumed();
+          return [frame];
+        }
+        if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
+          const parsed = parentStatus(frame.statusText);
+          if (!parsed) return [{ type: "larva_rpc_frame_error", error: { message: "Malformed parent uplink." } }];
+          if (parsed.mode !== "ask") return [{ type: "larva_child_uplink", ...parsed }];
+          pendingAsk = { uplink_id: parsed.uplink_id, message: parsed.message };
+          return [];
+        }
+        if (frame.type === "turn_start") {
+          if (pendingAsk) {
+            pendingAsk = void 0;
+            hooks?.resumed();
+          }
+          lastAssistantStopReason = void 0;
+        }
+        if ((frame.type === "message_start" || frame.type === "message_end") && isRecord(frame.message)) {
+          const { role, details, toolName, isError, stopReason } = frame.message;
+          if (role === "custom" && isRecord(details) && typeof details.callback_id === "string") uplinkWakes.delete(details.callback_id);
+          if (pendingAsk && (role === "user" || role === "toolResult" && toolName === "larva_parent" && isError === true)) {
+            pendingAsk = void 0;
+            hooks?.resumed();
+          } else if (frame.type === "message_end" && role === "assistant" && typeof stopReason === "string") lastAssistantStopReason = stopReason;
+          return [frame];
+        }
+        if (frame.type === "agent_end" && Array.isArray(frame.messages)) {
+          const assistant = frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
+          if (isRecord(assistant) && typeof assistant.stopReason === "string") lastAssistantStopReason = assistant.stopReason;
+          return [frame];
+        }
+        if (hooks?.pending() && frame.type === "extension_error" && frame.extensionPath === "<runtime>" && frame.event === "send_message") {
+          retire();
+          hooks.settle("abnormal", branch);
+          return [{ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message: "Could not correlate a child callback delivery error." } }];
+        }
+        if (frame.type !== "agent_settled") return [frame];
+        if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
+          retire();
+          hooks?.settle("abnormal", branch);
+          return [frame];
+        }
+        const firstPause = !parked && pendingAsk;
+        parked = void 0;
+        hooks?.settle("normal", branch);
+        if (!pendingAsk && !hooks?.pending() && !uplinkWakes.size) return [frame];
+        parked = frame;
+        wake();
+        return firstPause ? [{ type: "larva_child_paused", ...firstPause }] : [];
+      });
+    }
+  };
+}
+
+// src/runtime/child-rpc-client.ts
 var MAX_RECORD = 1048576;
 var GRACE_MS = 1500;
 var protocol = (message) => new LarvaError("LARVA_CHILD_PROTOCOL_FAILED", message);
 var STDERR_LIMIT = 8192;
 function decodeUplink(frame) {
   if (frame.type !== "larva_child_uplink" && frame.type !== "larva_child_paused") return;
-  const { uplink_id, message } = frame;
-  const mode = frame.type === "larva_child_paused" ? "ask" : "report";
-  if (mode === "report" && frame.mode !== mode || typeof uplink_id !== "string" || !uplink_id || Buffer.byteLength(uplink_id) > 256 || typeof message !== "string" || !message.length || message.length > 32e3 || !message.isWellFormed() || [...message].length > 16e3) {
-    throw protocol("Invalid child uplink.");
-  }
-  return { mode, uplink_id, message };
+  const { mode } = frame;
+  const body = parentUplinkBody(frame);
+  if (body && frame.type === "larva_child_paused" && (mode === void 0 || mode === "ask")) return { mode: "ask", ...body };
+  if (body && frame.type === "larva_child_uplink" && (mode === "notify" || mode === "report")) return { mode, ...body };
+  throw protocol("Invalid child uplink.");
 }
 function sanitizeRpcError(raw) {
   const clean = redactCredentials(raw.replace(/\s+/g, " ").trim());
@@ -9711,7 +9918,7 @@ var ChildRpcClient = class {
       if (!this.#promptSent || this.#settlement === "closed") return;
       const uplink = decodeUplink(frame);
       telemetry(frame, uplink);
-      if (uplink?.mode === "report") progress();
+      if (uplink && uplink.mode !== "ask") progress();
       else if (frame.type === "agent_settled") {
         if (typeof frame.aborted !== "boolean") throw protocol("Malformed terminal frame.");
         if (frame.aborted || assistantEnd?.stopReason === "aborted") this.#fail(new LarvaError("LARVA_CHILD_CANCELLED", "Child aborted."));
@@ -10066,207 +10273,10 @@ async function discoverPiPackage(env) {
   throw new LarvaError("LARVA_CHILD_START_FAILED", "No verified Pi installation found on PATH; set LARVA_PI_CLI_SCRIPT to the package bin.pi script.");
 }
 
-// src/runtime/settlement-barrier.ts
-import { isDeepStrictEqual } from "node:util";
-var PARENT_UPLINK_STATUS_KEY = "larva:parent-uplink";
-function parentStatus(raw) {
-  if (typeof raw !== "string") return;
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (!isRecord(parsed)) return;
-  const { mode, uplink_id, message } = parsed;
-  if (mode !== "report" && mode !== "ask" || typeof uplink_id !== "string" || !uplink_id || typeof message !== "string" || !message) return;
-  return { mode, uplink_id, message };
-}
-function equivalentWaitRow(run, row) {
-  if (!isRecord(row) || row.task_id !== run.task_id || row.run_epoch !== run.run_epoch || row.status !== run.status || row.output_state !== run.output_state || !isDeepStrictEqual(row.error, run.error)) return false;
-  switch (run.output_state) {
-    case "inline":
-      return typeof run.result_text === "string" && row.result_text === run.result_text;
-    case "artifactized":
-      return run.full_output_artifact !== void 0 && isDeepStrictEqual(row.full_output_artifact, run.full_output_artifact);
-    case "delivery_failed":
-      return run.output_diagnostic !== void 0 && isDeepStrictEqual(row.output_diagnostic, run.output_diagnostic);
-    default:
-      return false;
-  }
-}
-function visibleWaitRows(content) {
-  if (!Array.isArray(content) || content.length !== 1 || !isRecord(content[0]) || content[0].type !== "text" || typeof content[0].text !== "string") return;
-  let data;
-  try {
-    data = JSON.parse(content[0].text);
-  } catch {
-    return;
-  }
-  if (isRecord(data) && typeof data.ready === "boolean" && typeof data.timed_out === "boolean" && Array.isArray(data.runs)) return data.runs;
-}
-function branchCallbackEvidence(entries, waitIds, callbackIds, projection) {
-  const callbacks = /* @__PURE__ */ new Map();
-  const waits = /* @__PURE__ */ new Map();
-  const recorded = /* @__PURE__ */ new Map();
-  const queuedWaits = /* @__PURE__ */ new Map();
-  const entryIndices = /* @__PURE__ */ new Map();
-  const edits = /* @__PURE__ */ new Map();
-  const consumers = projection && new Set(projection.receipts.values());
-  const visible = (row) => !edits.has(row.index) || isDeepStrictEqual(edits.get(row.index), row.content);
-  const consumed = (row, assistant) => visible(row) && (!projection || typeof row.id === "string" && typeof assistant === "string" && projection.receipts.get(row.id) === assistant);
-  for (const [index, entry] of entries.entries()) {
-    if (!isRecord(entry)) continue;
-    if (typeof entry.id === "string") entryIndices.set(entry.id, index);
-    if (entry.type === "context_edit" && typeof entry.targetId === "string") {
-      const target = entryIndices.get(entry.targetId);
-      if (target !== void 0) edits.set(target, isRecord(entry.replacement) ? entry.replacement.content : null);
-    } else if (entry.type === "compaction") {
-      const first = typeof entry.firstKeptEntryId === "string" ? entryIndices.get(entry.firstKeptEntryId) ?? index : index;
-      for (const [id, row] of recorded) if (row.index < first) recorded.delete(id);
-      for (const [id, row] of queuedWaits) if (row.index < first) queuedWaits.delete(id);
-    } else if (entry.type === "custom_message" && entry.customType === "larva-subagent-result" && isRecord(entry.details) && typeof entry.details.callback_id === "string" && (!callbackIds || callbackIds.has(entry.details.callback_id)) && (!projection || projection.matchesResult(entry.details, entry.content))) {
-      recorded.set(entry.details.callback_id, { index, id: entry.id, content: entry.content, details: entry.details });
-    } else if (entry.type === "message" && isRecord(entry.message)) {
-      const { role, stopReason, toolName, toolCallId, content, isError } = entry.message;
-      if (role === "toolResult" && toolName === "larva_subagent_wait" && isError === false && typeof toolCallId === "string" && waitIds.has(toolCallId)) queuedWaits.set(toolCallId, { index, id: entry.id, content });
-      if (role !== "assistant" || typeof stopReason !== "string" || stopReason === "error" || stopReason === "aborted") continue;
-      if (consumers && (typeof entry.id !== "string" || !consumers.has(entry.id))) continue;
-      for (const [id, row] of recorded) if (consumed(row, entry.id)) callbacks.set(id, row.details);
-      for (const [id, row] of queuedWaits) {
-        if (!consumed(row, entry.id)) continue;
-        const rows = visibleWaitRows(row.content);
-        if (rows) waits.set(id, { index: row.index, rows });
-        queuedWaits.delete(id);
-      }
-    }
-  }
-  for (const [id, row] of recorded) if (!visible(row)) recorded.delete(id);
-  return { callbacks, recorded, waits, entryIndices };
-}
-function childSettlementBarrier() {
-  let continuation;
-  let hooks;
-  let scheduled = false;
-  let askWake;
-  let parked;
-  let pendingAsk;
-  let lastAssistantStopReason;
-  let bridge;
-  let lastHeartbeat = -Infinity;
-  function retire() {
-    parked = void 0;
-    pendingAsk = void 0;
-    lastAssistantStopReason = void 0;
-    askWake = void 0;
-  }
-  function wake() {
-    if (scheduled || !continuation || !parked || pendingAsk) return;
-    scheduled = true;
-    setImmediate(() => {
-      scheduled = false;
-      if (!parked || pendingAsk || !continuation?.isIdle()) return;
-      const terminalWake = hooks?.takeWake();
-      if (!terminalWake && !askWake) return;
-      askWake = void 0;
-      try {
-        void Promise.resolve(continuation.triggerTurn()).catch(() => {
-        });
-      } catch {
-      }
-    });
-  }
-  return {
-    get suspended() {
-      return pendingAsk !== void 0;
-    },
-    deliveredAsk(callbackId) {
-      askWake = callbackId;
-      wake();
-    },
-    changed() {
-      if (parked && !pendingAsk && !hooks?.pending() && !askWake) {
-        const frame = parked;
-        parked = void 0;
-        bridge?.emit([frame]);
-      } else wake();
-    },
-    unbind() {
-      continuation = void 0;
-    },
-    retire,
-    relayProgress() {
-      const time = performance.now();
-      if (!bridge || time - lastHeartbeat < 1e3) return;
-      lastHeartbeat = time;
-      bridge.emit([{ type: "larva_descendant_progress" }]);
-    },
-    bind(next, branch, getActivePersona, idleContinuation, callbacks) {
-      bridge = next;
-      continuation = idleContinuation;
-      hooks = callbacks;
-      this.changed();
-      next.configure((frame) => {
-        if (getActivePersona && frame.type === "response" && frame.command === "get_state" && frame.success === true && isRecord(frame.data)) {
-          return [{ ...frame, data: { ...frame.data, persona_id: getActivePersona() } }];
-        }
-        if (frame.type === "agent_start") {
-          retire();
-          hooks?.resumed();
-          return [frame];
-        }
-        if (frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === PARENT_UPLINK_STATUS_KEY) {
-          const parsed = parentStatus(frame.statusText);
-          if (!parsed) return [{ type: "larva_rpc_frame_error", error: { message: "Malformed parent uplink." } }];
-          if (parsed.mode === "report") return [{ type: "larva_child_uplink", ...parsed }];
-          pendingAsk = { uplink_id: parsed.uplink_id, message: parsed.message };
-          return [];
-        }
-        if (frame.type === "turn_start") {
-          if (pendingAsk) {
-            pendingAsk = void 0;
-            hooks?.resumed();
-          }
-          lastAssistantStopReason = void 0;
-        }
-        if ((frame.type === "message_start" || frame.type === "message_end") && isRecord(frame.message)) {
-          const { role, details, toolName, isError, stopReason } = frame.message;
-          if (role === "custom" && isRecord(details) && details.callback_id === askWake) askWake = void 0;
-          if (pendingAsk && (role === "user" || role === "toolResult" && toolName === "larva_parent" && isError === true)) {
-            pendingAsk = void 0;
-            hooks?.resumed();
-          } else if (frame.type === "message_end" && role === "assistant" && typeof stopReason === "string") lastAssistantStopReason = stopReason;
-          return [frame];
-        }
-        if (frame.type === "agent_end" && Array.isArray(frame.messages)) {
-          const assistant = frame.messages.findLast((m) => isRecord(m) && m.role === "assistant");
-          if (isRecord(assistant) && typeof assistant.stopReason === "string") lastAssistantStopReason = assistant.stopReason;
-          return [frame];
-        }
-        if (hooks?.pending() && frame.type === "extension_error" && frame.extensionPath === "<runtime>" && frame.event === "send_message") {
-          retire();
-          hooks.settle("abnormal", branch);
-          return [{ type: "larva_rpc_frame_error", error: { code: "LARVA_CHILD_PROTOCOL_FAILED", message: "Could not correlate a child callback delivery error." } }];
-        }
-        if (frame.type !== "agent_settled") return [frame];
-        if (frame.aborted === true || lastAssistantStopReason === "error" || lastAssistantStopReason === "aborted") {
-          retire();
-          hooks?.settle("abnormal", branch);
-          return [frame];
-        }
-        const firstPause = !parked && pendingAsk;
-        parked = void 0;
-        hooks?.settle("normal", branch);
-        if (!pendingAsk && !hooks?.pending() && !askWake) return [frame];
-        parked = frame;
-        wake();
-        return firstPause ? [{ type: "larva_child_paused", ...firstPause }] : [];
-      });
-    }
-  };
-}
-
 // src/runtime/supervisor.ts
+function isActionableUplink(message) {
+  return message.customType === "larva-subagent-uplink" && (message.details.mode === "ask" || message.details.mode === "notify");
+}
 function isPredecessorBarrier(value) {
   return isRecord(value) && !value.changed && typeof value.delivery === "function";
 }
@@ -10661,7 +10671,7 @@ var SubagentSupervisor = class {
     const bound = { ...binding, appendUsage: binding.appendUsage?.bind(binding), steer: (message) => {
       const sent = binding.steer(message);
       const id = message.details.callback_id;
-      if (message.customType !== "larva-subagent-uplink" || message.details.mode !== "ask" || typeof id !== "string") return sent;
+      if (!isActionableUplink(message) || typeof id !== "string") return sent;
       const wake = (value) => {
         if (value !== "deferred" && !fleet.closing && fleet.sessionEpoch === epoch) fleet.barrier.deliveredAsk(id);
         return value;
@@ -10811,15 +10821,16 @@ var SubagentSupervisor = class {
       if (fleet.binding !== binding || fleet.reloading || fleet.closing) break;
       if (cb.key !== binding.sessionKey) continue;
       if (!("kind" in cb)) {
-        if (cb.sending || this.barrier.suspended && (cb.message.customType === "larva-subagent-result" || cb.message.details.mode === "ask")) continue;
+        const actionable2 = isActionableUplink(cb.message), result2 = cb.message.customType === "larva-subagent-result";
+        if (cb.sending || this.barrier.suspended && (result2 || actionable2)) continue;
         changed = true;
         cb.sending = true;
         const finish2 = (settlement) => {
           if (fleet.callbacks.get(id) !== cb) return;
-          if (settlement === "deferred" || binding.projection && cb.message.customType === "larva-subagent-result") delete cb.sending;
+          if (settlement === "deferred" || actionable2 && settlement === "failed" || result2 && binding.projection) delete cb.sending;
           else {
             fleet.callbacks.delete(id);
-            if (cb.message.customType === "larva-subagent-result") fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
+            if (result2) fleet.predecessorBarrier?.delivery(id, settlement === "failed" ? "failed" : "delivered");
           }
         };
         try {
@@ -10833,8 +10844,8 @@ var SubagentSupervisor = class {
       }
       if (cb.sessionEpoch !== fleet.sessionEpoch) continue;
       if (cb.kind === "result" && (cb.stage !== "ready" || cb.waits?.size || this.barrier.suspended)) continue;
-      const ask = cb.kind === "notice" && cb.message.customType === "larva-subagent-uplink" && cb.message.details.mode === "ask";
-      if (cb.kind === "notice" && (cb.sending || ask && this.barrier.suspended)) continue;
+      const actionable = cb.kind === "notice" && isActionableUplink(cb.message);
+      if (cb.kind === "notice" && (cb.sending || actionable && this.barrier.suspended)) continue;
       const message = cb.kind === "notice" ? cb.message : {
         customType: "larva-subagent-result",
         details: { ...terminalOutput(cb.snapshot), ...cb.snapshot.cleanup_unconfirmed && { cleanup_unconfirmed: true } }
@@ -10855,7 +10866,7 @@ var SubagentSupervisor = class {
           else if (binding.childSession || binding.branch) cb.stage = "committed";
           else fleet.callbacks.delete(id);
         } else if (cb.kind === "notice" && fleet.callbacks.get(id) === cb) {
-          if (deferred || ask && !sent) delete cb.sending;
+          if (deferred || actionable && !sent) delete cb.sending;
           else fleet.callbacks.delete(id);
         }
       };
@@ -13086,7 +13097,7 @@ var app = String.raw`function (surface, modes, version) {
     element('h3', 'Interactions', parent);
     const list = element('ol', undefined, parent);
     list.className = 'telemetry interactions';
-    const labels = { report: 'Report', ask: 'Question', steer: 'Steer', follow_up: 'Follow-up' };
+    const labels = { report: 'Report', notify: 'Notice', ask: 'Question', steer: 'Steer', follow_up: 'Follow-up' };
     for (const interaction of run.interactions) {
       const item = element('li', undefined, list);
       const direction = interaction.direction === 'child_to_parent' ? 'Child → Parent' : 'Parent → Child';
@@ -13661,7 +13672,10 @@ var commonToolSchemas = {
   }, "task_ids", "reason")
 };
 var parentToolSchema = object3({
-  mode: described(choice("report", "ask"), "Report progress or ask the parent for input."),
+  mode: described(
+    choice("report", "notify", "ask"),
+    "report: silent progress telemetry; notify: get the parent's attention without pausing; ask: pause for a reply (solo tool call)."
+  ),
   message: described(
     { ...text, maxLength: 16e3 },
     "Well-formed message to the parent, up to 16,000 code points."

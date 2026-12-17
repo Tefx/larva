@@ -313,10 +313,10 @@ test("Pi Timeline renders a notice without pending-input state", async () => {
     app.key("4");
     const timeline = app.render(100).join("\n");
     assert.match(timeline, /Child → parent · report · Progress report/);
-    assert.match(timeline, /Child → parent · ask · Previously answered question\?/);
+    assert.match(timeline, /Child → parent · question · Previously answered question\?/);
     assert.match(timeline, /Child → parent · notice · Review <em>ready<\/em> for integration/);
     assert.doesNotMatch(timeline, /Pending input|awaiting.input|needs input/i);
-    assert.deepEqual(warnings, ["⇄ Child → parent · ask"]);
+    assert.deepEqual(warnings, ["⇄ Child → parent · question"]);
   } finally {
     app.key("\x1b");
     await closing;

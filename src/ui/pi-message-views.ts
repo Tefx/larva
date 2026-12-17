@@ -343,7 +343,7 @@ function resultView(name: string, d: Fields, details: unknown, args: Fields, vie
     }
     case "larva_parent":
       if (d.status === "awaiting_parent") add("Awaiting parent reply", "warning");
-      else add(args.mode === "notify" ? "Parent notice emitted · no reply required" : "Report sent to parent", "accent");
+      else add(args.mode === "notify" ? "Parent notice emitted · no reply required" : "Progress report emitted", "accent");
       break;
     default: add(partial ? "Working…" : human(d.status) || description, "accent");
   }
