@@ -168338,7 +168338,7 @@ phases:
     - design/uplink-telemetry-and-watchdog-spec.md
     - design/runtime-state-and-artifact-boundary-spec.md
     depends_on:
-    - larva_parent_notify.fix_edit_and_carrier_parity
+    - larva_parent_notify.fix_bedrock_cache_point
     agent: gate-reviewer
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
@@ -168652,3 +168652,69 @@ phases:
       npm run build && git diff --exit-code plugins/codex/, node scripts/build.mjs
       --check-only, targeted checks (30/30), and full npm test with Chromium (432
       passed, 0 failed, 0 skipped).
+  - id: larva_parent_notify.fix_bedrock_cache_point
+    name: 'Repair DELTA Gate Blocker NOTIFY-05: Bedrock cachePoint Carrier Parity'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve blocking finding **NOTIFY-05** from the\
+      \ failed DELTA gate (`git:dc6244f10343fa44b59fb6ea93902e8e4110d5c6`) across\
+      \ `src/pi-extension.ts`, coupled tests, and tracked Codex bundles:\n  1. **NOTIFY-05**\
+      \ (`src/pi-extension.ts:321-339` `requestBodies` serialized `user` arm): For\
+      \ cache-enabled Claude models on AWS Bedrock, Pi 1.8.0's `bedrock-converse-stream.js:943-954`\
+      \ natively serializes a callback message as `[{ text: exactCallbackBody }, {\
+      \ cachePoint: { type: \"default\" } }]` (or with `ttl`). The `content.length\
+      \ === 1` cardinality check introduced in `ae210712` rejects that two-element\
+      \ array, leaving `settling=1` and `inFlightTotal=1` at normal settlement until\
+      \ a subsequent user turn moves the cache point.\n     - Required postcondition:\
+      \ In `requestBodies`'s serialized `user` arm, ignore pure Bedrock `cachePoint`\
+      \ metadata blocks (elements in `key === \"messages\"` where `isRecord(p) &&\
+      \ Object.keys(p).length === 1 && isRecord(p.cachePoint)`—never matching elements\
+      \ with extra text/image keys) when checking single-carrier callback cardinality,\
+      \ so `[{ text: exactCallbackBody }, { cachePoint: { type: \"default\" } }]`\
+      \ settles identically to `[text]`, while `[text, text]`, `[text, image_url]`,\
+      \ omitted, changed-body, multi-block, and metadata/prediction decoys remain\
+      \ rejected, and strict persisted wait / tool-result matching remains intact.\n\
+      \  2. **Regression Coverage**: Add regression coverage (`tests/integration/pi-extension-surface.test.ts`\
+      \ and/or `tests/e2e/pi-rpc.test.ts` with a real packaged Pi or native Bedrock-shaped\
+      \ cached Claude carrier) proving `[exactCallbackBody, { cachePoint: { type:\
+      \ \"default\" } }]` retires at first normal settlement (`pendingResultCallbacks\
+      \ === 0`, `inFlightTotal === 0`) while `[text, text]` and `[text, image_url]`\
+      \ stay pending.\n  3. **Build, Tracked Codex Bundles & Full Verification**:\
+      \ Rebuild `dist/` and `plugins/codex/dist/*` cleanly (with zero `@earendil-works/pi-tui`\
+      \ references in `.mjs` bundles); verify `npm run typecheck`, `npm run build\
+      \ && git diff --exit-code plugins/codex/`, `node scripts/build.mjs --check-only`,\
+      \ and full `npm test` with Chromium (`LARVA_TEST_CHROME`).\n\nImplementation\
+      \ Notes (Non-Binding):\n- Apply the `dse-closure` subgraph expansion protocol\
+      \ across `requestBodies` (`src/pi-extension.ts`) and its sibling provider wire-format\
+      \ arms (`messages`, `contents`, `input`, `context.messages`), ensuring only\
+      \ pure Bedrock `cachePoint` metadata blocks in `key === \"messages\"` are ignored\
+      \ for callback single-carrier cardinality—never ignoring blocks carrying extra\
+      \ keys (such as `text` or `image`) or loosening non-Bedrock arms.\n- Preserve\
+      \ all valid provider formats, strict persisted wait / tool-result matching,\
+      \ and the existing `SCOPE_BOUNDARY_CLOSE` boundary.\n- Keep `src/core/**` pure\
+      \ with zero runtime npm dependencies and zero host `~/.larva` or `~/.pi/agent`\
+      \ mutations.\n\nBoundary:\n- Owner: software-engineer. Repo: /Users/tefx/Projects/larva\
+      \ only.\n- scope.allowed_paths: [\"src/pi-extension.ts\", \"tests/**\", \"plugins/codex/dist/**\"\
+      ]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ]\n- No release, version bump, or git push.\n\nAdmit:\n- `npm run typecheck`,\
+      \ `npm run build && git diff --exit-code plugins/codex/`, `node scripts/build.mjs\
+      \ --check-only`, and full `npm test` with Chromium (`LARVA_TEST_CHROME`) all\
+      \ pass on the committed tree, with regression coverage proving: (a) `[{ text:\
+      \ exactCallbackBody }, { cachePoint: { type: \"default\" } }]` (and `ttl` variant)\
+      \ settles identically to `[text]` at first normal settlement (`pendingResultCallbacks\
+      \ === 0`, `inFlightTotal === 0`); and (b) `[text, text]`, `[text, image_url]`,\
+      \ omitted, changed-body, multi-block, extra-key `cachePoint` blocks, and metadata/prediction\
+      \ decoys stay pending while strict persisted wait / tool-result matching remains\
+      \ intact.\n\nRecovery:\n- If native Bedrock serialization exposes a contract\
+      \ contradiction outside `scope.allowed_paths`, pause dependent work and raise\
+      \ an evidence-backed design objection with a minimal counterexample."
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node scripts/build.mjs --check-only && npm test
+    refs:
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    - plugins/codex/dist/pi-extension.js
+    depends_on:
+    - larva_parent_notify.fix_edit_and_carrier_parity
+    agent: software-engineer
