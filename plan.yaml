@@ -167826,7 +167826,7 @@ phases:
   steps:
   - id: larva_parent_notify.runtime_and_tool
     name: Shared Runtime Mechanism, Child Wire & larva_parent Tool Admission
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -167936,6 +167936,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T07:36:49.117881Z'
+    done_at: '2026-12-17T07:44:39.157623+00:00'
+    evidence: 'Commit c44247b85b5e338340106cf67aefddeb0f77311d fast-forward integrated
+      onto main. Added non-pausing actionable ''notify'' mode across src/core/types.ts,
+      src/runtime/{settlement-barrier,child-rpc-client,supervisor}.ts, and src/surfaces/{tool-schemas,pi-tools}.ts;
+      verified parked-hop single-slot wake bug via regression counterexample and fixed
+      with Set<string> uplinkWakes coalescing. Ran `npm run build:dist`, `npm run
+      typecheck`, `node --test tests/unit/foundation-schema.test.ts tests/unit/core-routing-policy.test.ts
+      tests/unit/preload-and-pi-bin.test.ts tests/unit/supervisor.test.ts` (115/115
+      passed), `git diff --check`, and `git diff --exit-code -- plugins/codex/` (pass).
+      Remaining integration gap owned by pi_native_surface: src/pi-extension.ts:38-44
+      outer actionable gate.'
   - id: larva_parent_notify.pi_native_surface
     name: Native Pi Callback Delivery, Formatting, Message Views & Real Pi E2E
     status: pending
