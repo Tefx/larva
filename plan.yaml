@@ -168237,7 +168237,7 @@ phases:
       (pass, clean tree).
   - id: larva_parent_notify.gate
     name: Independent Consolidated FULL Gate for Parent Notify Mode
-    status: pending
+    status: claimed
     description: 'step_type: gate
 
       repo_change_policy: no_repo_change
@@ -168305,3 +168305,5 @@ phases:
     depends_on:
     - larva_parent_notify.consolidate
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-17T08:12:28.841082Z'
