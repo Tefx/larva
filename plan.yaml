@@ -168307,7 +168307,7 @@ phases:
     agent: gate-reviewer
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve the 3 blocking findings from the failed\
       \ FULL gate (`larva_parent_notify.gate` on `git:0d40189825aa36563147faa3d6ffdcc5f23f6107`)\
@@ -168391,3 +168391,15 @@ phases:
     agent: senior-engineer
     claimed_by: senior-engineer
     claimed_at: '2026-12-17T08:24:00.091374Z'
+    done_at: '2026-12-17T08:36:22.654492+00:00'
+    evidence: Commit a44b4784d529b6713fdcaa028605eecdad24dad8 fast-forward integrated
+      onto main (worktree removed cleanly). Closed NOTIFY-01 (busy middle-hop actionable
+      uplinks defer while !idle and stage via turn_end/agent_before_settle gated behind
+      pendingAsk/suspension, delivering once after resumption), NOTIFY-02 (projectedBodies/requestBodies/branchCallbackEvidence/settleCallbacks
+      verify exact request visibility for actionable uplinks, keeping single-flight
+      state until confirmed or retiring on reload without duplicate branch entries
+      or spinning), and NOTIFY-03 (deliveredAsk wake bookkeeping armed only when binding.childSession
+      is present). Verified with 3 regression tests (red-before-fix, green-after-fix),
+      npm run typecheck, npm run build && git diff --exit-code plugins/codex/, node
+      scripts/build.mjs --check-only, and full npm test with Chromium (424 passed,
+      0 failed, 0 skipped).
