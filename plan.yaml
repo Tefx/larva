@@ -168561,7 +168561,7 @@ phases:
   - id: larva_parent_notify.fix_edit_and_carrier_parity
     name: 'Repair DELTA Gate Blockers NOTIFY-04A & NOTIFY-04B: Context-Edit & Provider
       Carrier Parity'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking findings **NOTIFY-04A** and\
       \ **NOTIFY-04B** from the failed DELTA gate (`git:dc0ee5a024587589025cb4efef14dd8dc5fcdbd2`)\
@@ -168636,3 +168636,5 @@ phases:
     depends_on:
     - larva_parent_notify.fix_projected_text_blocks
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T09:09:13.267305Z'
