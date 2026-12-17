@@ -168041,7 +168041,7 @@ phases:
     claimed_at: '2026-12-17T07:44:42.068502Z'
   - id: larva_parent_notify.ui_mcp_docs
     name: Console TUI, Codex Panel, MCP Observation & English Docs Sync
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168132,6 +168132,18 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T07:44:42.069248Z'
+    done_at: '2026-12-17T07:52:04.059537+00:00'
+    evidence: Commit 61a9df9aa095e812a46ae94b61e931e7cc006079 fast-forward integrated
+      onto main. Updated Pi console TUI Timeline (notice label, accent color, non-pending),
+      Codex panel HTML (Notice label in recentInteractions), and English docs across
+      README.md, design/{larva-0.9-architecture,uplink-telemetry-and-watchdog-spec,pi-1.8-and-tui-hierarchy-spec}.md,
+      docs/reference/{INTERFACES,PI_EXTENSION_ASYNC_SUBAGENTS}.md, and plugins/codex/README.md.
+      Confirmed mcp-tools.ts exposes notify only via bounded RunSnapshot.interactions.
+      Ran `npm run typecheck`, `npm run build:dist`, and `LARVA_TEST_CHROME=... node
+      --test tests/unit/codex-ui-and-plugin.test.ts tests/integration/mcp-server-surface.test.ts
+      tests/e2e/codex-mcp.test.ts` (70 passed, 0 skipped; 1 expected tracked-bundle
+      parity failure on blocked plugins/codex/dist/child-rpc-preload.mjs deferred
+      to consolidate).
   - id: larva_parent_notify.consolidate
     name: Consolidate Surfaces, Rebuild Tracked Codex Bundles & Run Full Suite
     status: pending
