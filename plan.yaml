@@ -167810,7 +167810,7 @@ phases:
       - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
 - id: larva_parent_notify
   name: Larva Parent Notify Mode (Non-Blocking Actionable Uplink)
-  status: pending
+  status: in_progress
   gate: npm run typecheck passes; full npm test (unit, integration, Chromium Codex
     panel, and packaged Pi & MCP hermetic E2E smoke) passes; npm run build followed
     by git diff --exit-code plugins/codex/ exits 0 on the committed tree with zero
@@ -167826,7 +167826,7 @@ phases:
   steps:
   - id: larva_parent_notify.runtime_and_tool
     name: Shared Runtime Mechanism, Child Wire & larva_parent Tool Admission
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -167934,6 +167934,8 @@ phases:
     - tests/unit/preload-and-pi-bin.test.ts
     - tests/unit/supervisor.test.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-17T07:36:49.117881Z'
   - id: larva_parent_notify.pi_native_surface
     name: Native Pi Callback Delivery, Formatting, Message Views & Real Pi E2E
     status: pending
