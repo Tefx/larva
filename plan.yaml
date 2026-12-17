@@ -168654,7 +168654,7 @@ phases:
       passed, 0 failed, 0 skipped).
   - id: larva_parent_notify.fix_bedrock_cache_point
     name: 'Repair DELTA Gate Blocker NOTIFY-05: Bedrock cachePoint Carrier Parity'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking finding **NOTIFY-05** from the\
       \ failed DELTA gate (`git:dc6244f10343fa44b59fb6ea93902e8e4110d5c6`) across\
@@ -168720,3 +168720,16 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T09:34:14.609163Z'
+    done_at: '2026-12-17T09:41:54.727335+00:00'
+    evidence: 'Commit 2df52358a0527b1996c3bb765fd02dfacae55f3e fast-forward integrated
+      onto main (worktree removed cleanly). Closed NOTIFY-05 in src/pi-extension.ts:321-331:
+      requestBodies serialized user arm filters pure Bedrock cachePoint metadata blocks
+      (key === ''messages'', Object.keys(part).length === 1 && isRecord(part.cachePoint))
+      while rejecting mixed cachePoint+text/image objects, multi-text/image carriers,
+      metadata-only blocks, and Pi-native cachePoint carriers, and preserving wait/toolResult
+      matching. Rebuilt dist/ and plugins/codex/dist/pi-extension.js. Added packaged
+      Pi HTTP/2 EventStream Bedrock regression test in tests/e2e/pi-rpc.test.ts and
+      integration cases in tests/integration/pi-extension-surface.test.ts. Verified
+      npm run typecheck, npm run build && git diff --exit-code plugins/codex/, node
+      scripts/build.mjs --check-only, and full npm test with Chromium (433 passed,
+      0 failed, 0 skipped).'
