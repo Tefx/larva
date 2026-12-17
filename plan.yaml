@@ -168307,7 +168307,7 @@ phases:
     agent: gate-reviewer
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
-    status: pending
+    status: claimed
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve the 3 blocking findings from the failed\
       \ FULL gate (`larva_parent_notify.gate` on `git:0d40189825aa36563147faa3d6ffdcc5f23f6107`)\
@@ -168389,3 +168389,5 @@ phases:
     depends_on:
     - larva_parent_notify.consolidate
     agent: senior-engineer
+    claimed_by: senior-engineer
+    claimed_at: '2026-12-17T08:24:00.091374Z'
