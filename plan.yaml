@@ -168303,5 +168303,89 @@ phases:
     - design/larva-0.9-architecture.md
     - design/uplink-telemetry-and-watchdog-spec.md
     depends_on:
-    - larva_parent_notify.consolidate
+    - larva_parent_notify.repair_notify_gate_blockers
     agent: gate-reviewer
+  - id: larva_parent_notify.repair_notify_gate_blockers
+    name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
+    status: pending
+    description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
+      \ modifies_repo\n\nDeliver:\n- Resolve the 3 blocking findings from the failed\
+      \ FULL gate (`larva_parent_notify.gate` on `git:0d40189825aa36563147faa3d6ffdcc5f23f6107`)\
+      \ across the coupled Producer-Consumer seam (`src/pi-extension.ts`, `src/runtime/settlement-barrier.ts`,\
+      \ `src/runtime/supervisor.ts`) plus tests, tracked Codex bundles, and spec doc\
+      \ if needed:\n  1. **NOTIFY-01** (`src/pi-extension.ts:420-435` `nativeCallbacks.steer`,\
+      \ `src/runtime/settlement-barrier.ts:182-195,217-224` `childSettlementBarrier`,\
+      \ `src/runtime/supervisor.ts:627-681` `#deliver`): A leaf notice queued while\
+      \ its busy middle-hop parent is streaming bypasses boundary staging and enters\
+      \ Pi's steer queue, triggering `turn_start` before `agent_settled` so `pendingAsk`\
+      \ from a solo `larva_parent(ask)` in that turn is cleared and the middle hop\
+      \ continues without a reply while root never sees the question. Required postcondition:\
+      \ an emitted solo question must reach its immediate parent and park when no\
+      \ reply was sent, even if a descendant notice was queued while the question-generating\
+      \ request was streaming; stage busy middle-hop notices at a safe boundary (`turn_end`/`agent_before_settle`,\
+      \ gated behind `pendingAsk` / suspension) and deliver once after actual resumption,\
+      \ preserving existing idle/parked wake behavior. Add a discriminating real 3-hop\
+      \ ordering test in `tests/e2e/pi-subagents.test.ts` (including post-reply delivery).\n\
+      \  2. **NOTIFY-02** (`src/pi-extension.ts:184-210,365-394,976-984` `projectedBodies`/`requestBodies`/`nativeCallbacks.branchReceipts`,\
+      \ `src/runtime/settlement-barrier.ts:62-104` `branchCallbackEvidence`, `src/runtime/supervisor.ts:625-685,575-625`\
+      \ `#deliver`/`settleCallbacks`): A supported one-shot Pi `before_provider_request`\
+      \ hook omitting a recorded `notify` from the automatic callback request still\
+      \ lets the turn finish normally, retiring the notice via transcript-order `index\
+      \ < assistant` and deleting it from `Fleet.callbacks`, so same-session reload\
+      \ does not redrive it and it only appears on a subsequent user request. Required\
+      \ postcondition: distinguish recorded, attempted, and seen-in-request actionable\
+      \ uplinks using the existing request/branch evidence projection seam (`projectedBodies`/`requestBodies`/`branchCallbackEvidence`/`settleCallbacks`),\
+      \ reusing the selected-branch entry across eligible continuation/reload without\
+      \ re-appending, spinning on persistent filters, bypassing host projections,\
+      \ or adding a subtree `wait` obligation. Extend real provider-shape E2E/integration\
+      \ fixtures with a one-shot omission verifying one notice in later eligible context\
+      \ and zero duplicate entries.\n  3. **NOTIFY-03** (`src/runtime/supervisor.ts:499-550`\
+      \ `SubagentSupervisor.rebind`, `src/runtime/settlement-barrier.ts:115-171` `childSettlementBarrier.deliveredAsk/wake/unbind`,\
+      \ `src/pi-extension.ts:394,428,809`): Root Pi sessions unconditionally call\
+      \ `fleet.barrier.deliveredAsk(id)` for every delivered actionable uplink despite\
+      \ having no `childSession`, frame bridge, or wake drain, causing `uplinkWakes`\
+      \ to grow unboundedly across the root session's lifetime and survive reload.\
+      \ Required postcondition: only arm uplink wake bookkeeping on launched-child\
+      \ bindings (`binding.childSession`) that can actually consume a wake, removing\
+      \ root/no-op wake state at the producer without lossy caps while preserving\
+      \ parked burst, receipt, reload, and retirement behavior. Add unit/integration\
+      \ coverage verifying root bindings do not retain ghost wake IDs.\n  4. **Build,\
+      \ Tracked Codex Bundles & Full Verification**: Rebuild `dist/` and tracked `plugins/codex/dist/*`\
+      \ (under physical checkout-local `node_modules/` with zero `@earendil-works/pi-tui`\
+      \ references in `.mjs` bundles), and verify `npm run typecheck`, `npm run build\
+      \ && git diff --exit-code plugins/codex/`, `node scripts/build.mjs --check-only`,\
+      \ and full `npm test` (with Chromium).\n\nImplementation Notes (Non-Binding):\n\
+      - Apply the `dse-closure` subgraph expansion protocol across `src/pi-extension.ts`,\
+      \ `src/runtime/settlement-barrier.ts`, `src/runtime/supervisor.ts`, and their\
+      \ sibling handlers/callers without introducing parallel wake queues, lossy caps,\
+      \ vendor-private hooks, or subtree `wait` obligations.\n- Update `design/runtime-state-and-artifact-boundary-spec.md`\
+      \ only if needed to keep state/boundary prose synchronized with the repaired\
+      \ semantics.\n- Keep `src/core/**` pure with zero runtime npm dependencies and\
+      \ zero host `~/.larva` or `~/.pi/agent` mutations.\n\nBoundary:\n- Owner: senior-engineer.\
+      \ Repo: /Users/tefx/Projects/larva only.\n- scope.allowed_paths: [\"src/pi-extension.ts\"\
+      , \"src/runtime/settlement-barrier.ts\", \"src/runtime/supervisor.ts\", \"tests/**\"\
+      , \"plugins/codex/dist/**\", \"design/runtime-state-and-artifact-boundary-spec.md\"\
+      ]\n- scope.blocked_paths: [\"plan.yaml\", \"package.json\", \"tsconfig.json\"\
+      ]\n- No release, version bump, or git push.\n\nAdmit:\n- `npm run typecheck`,\
+      \ `npm run build && git diff --exit-code plugins/codex/`, `node scripts/build.mjs\
+      \ --check-only`, and full `npm test` (with Chromium) all pass on the committed\
+      \ tree, with discriminating real 3-hop ordering, one-shot `before_provider_request`\
+      \ omission, and root-binding wake-bookkeeping tests proving NOTIFY-01, NOTIFY-02,\
+      \ and NOTIFY-03 are closed.\n\nRecovery:\n- If native Pi lifecycle or hook semantics\
+      \ expose a hard contract contradiction that cannot be closed without violating\
+      \ non-goals, pause dependent work and raise an evidence-backed design objection\
+      \ with a minimal reproduction."
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && node scripts/build.mjs --check-only && npm test
+    refs:
+    - src/pi-extension.ts
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/supervisor.ts
+    - tests/e2e/pi-subagents.test.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/unit/supervisor.test.ts
+    - plugins/codex/dist/pi-extension.js
+    - design/runtime-state-and-artifact-boundary-spec.md
+    depends_on:
+    - larva_parent_notify.consolidate
+    agent: senior-engineer
