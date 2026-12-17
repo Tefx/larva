@@ -167811,7 +167811,7 @@ phases:
 - id: larva_parent_notify
   name: Larva Parent Notify Mode (Non-Blocking Actionable Uplink)
   status: in_progress
-  gate: npm run typecheck passes; full npm test (unit, integration, Chromium Codex
+  gate: 'npm run typecheck passes; full npm test (unit, integration, Chromium Codex
     panel, and packaged Pi & MCP hermetic E2E smoke) passes; npm run build followed
     by git diff --exit-code plugins/codex/ exits 0 on the committed tree with zero
     @earendil-works/pi-tui references in .mjs bundles; native Pi producer->consumer
@@ -167822,7 +167822,35 @@ phases:
     concurrent wait, and same-session reload without wrong-session replay or duplicate
     context delivery, rejects invalid modes/bounds, preserves report/ask/result/wait/deny
     parity, and exposes bounded interactions on Pi/Codex/MCP without push or new compact
-    status fields; English docs are synchronized; no release or push performed.
+    status fields; English docs (including design/runtime-state-and-artifact-boundary-spec.md:125
+    request-hook boundary wording) are synchronized; no release or push performed.
+    Bounded SCOPE_BOUNDARY_CLOSE exclusion (software-architect ruling): excludes ONLY
+    another extension''s before_provider_request handler loaded AFTER Larva mutating,
+    omitting, or restoring matching callback/uplink message bodies in Pi 1.8.0 (runner.js:1081-1108,
+    sdk.js:224-242, extensions/types.d.ts:719-742); explicitly does NOT exclude handlers
+    running BEFORE Larva, unrelated payload rewrites, normal real-provider request
+    verification, same-session /reload deduplication, or any ask/notify/result/wait
+    semantics.'
+  context: 'Upstream software-architect SCOPE_BOUNDARY_CLOSE ruling (preserving historical
+    FULL gate failure/counterexample context from larva_parent_notify.gate on git:0d40189825aa36563147faa3d6ffdcc5f23f6107
+    repaired in a44b4784 and subsequent DELTA gate evaluation):
+
+    - Exact bounded exclusion: Exclude ONLY cases where another extension''s before_provider_request
+    handler loaded AFTER Larva''s handler mutates, omits, or restores matching callback/uplink
+    message bodies in the Pi 1.8.0 payload (runner.js:1081-1108, sdk.js:224-242, extensions/types.d.ts:719-742),
+    because Pi 1.8.0 runs before_provider_request sequentially and exposes no post-chain
+    final outbound payload hook (before_provider_headers / after_provider_response
+    do not expose request bodies).
+
+    - Explicitly NOT excluded (zero weakening of existing obligations or tests): before_provider_request
+    filtering/transforms running BEFORE Larva, unrelated payload rewrites, normal
+    real-provider request verification, same-session /reload deduplication, and all
+    ask/notify/result/wait semantics. No new runtime hook, vendor monkey-patch, extension
+    reordering, or retry workaround is required.
+
+    - Required follow-up: synchronize design/runtime-state-and-artifact-boundary-spec.md:125
+    via larva_parent_notify.sync_request_boundary_doc before independent DELTA re-verification
+    in larva_parent_notify.gate.'
   steps:
   - id: larva_parent_notify.runtime_and_tool
     name: Shared Runtime Mechanism, Child Wire & larva_parent Tool Admission
@@ -168238,52 +168266,58 @@ phases:
   - id: larva_parent_notify.gate
     name: Independent Consolidated FULL Gate for Parent Notify Mode
     status: pending
-    description: 'step_type: gate
-
-      repo_change_policy: no_repo_change
-
-
-      Deliver:
-
-      - Independent FULL acceptance gate for phase larva_parent_notify emitting gate.report.v2.
-
-      - Audit all Bucket 1 MUST_FIX and Bucket 2 SIMPLIFY invariants across core/types,
-      runtime/settlement-barrier, runtime/child-rpc-client, runtime/supervisor, pi-extension,
-      surfaces/{tool-schemas,pi-tools,mcp-tools}, ui/{pi-message-views,pi-subagent-console-tui,codex-panel-html},
-      plugins/codex/dist/*, tests, and English docs.
-
-      - Independently verify: (1) npm run typecheck; (2) full npm test including Chromium
-      Codex panel and hermetic packaged Pi & MCP smoke; (3) npm run build followed
-      by git diff --exit-code plugins/codex/ on the committed tree; (4) zero @earendil-works/pi-tui
-      references in core/store/runtime/activity or any .mjs bundle, and pure src/core/**
-      with zero runtime npm dependencies; (5) native producer->consumer proof that
-      notify wakes idle, busy (safe boundary), and parked middle-hop parents with
-      an actual Pi callback request while sender continues without reply, defers while
-      parent is suspended on ask, preserves each distinct fenced/redacted notice across
-      bursts, immediate terminal, wait, and same-session reload with no duplicate
-      context delivery or wrong-session replay, never sets pending_input/awaiting_input/ask_unblock/result-reservation
-      or suppresses wait/result, rejects invalid modes/bounds, preserves report/ask/result/wait/deny
-      parity, and observes notify in MCP/Codex strictly via bounded interactions with
-      no push, parallel wake system, new tools, routing/config, or compact status
-      fields.
-
-
-      Boundary:
-
-      - Read-only verification only (no_repo_change); no edits, no commits, no release,
-      no push; hermetic test fixtures only.
-
-
-      Admit:
-
-      - Independent gate.report.v2 PASS verdict backed by direct command execution
-      receipts and source/diff inspection.
-
-
-      Recovery:
-
-      - On FAIL, emit actionable defect ledger with exact file:symbol counterexamples
-      so Orchestrator can defer gate and schedule bounded repair.'
+    description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
+      - Independent consolidated acceptance gate (DELTA re-verification following\
+      \ `larva_parent_notify.repair_notify_gate_blockers` and `larva_parent_notify.sync_request_boundary_doc`,\
+      \ preserving historical FULL gate failure/counterexample context from `git:0d40189825aa36563147faa3d6ffdcc5f23f6107`\
+      \ and subsequent DELTA gate findings) for phase `larva_parent_notify` emitting\
+      \ `gate.report.v2`.\n- Audit all Bucket 1 MUST_FIX and Bucket 2 SIMPLIFY invariants\
+      \ across core/types, runtime/settlement-barrier, runtime/child-rpc-client, runtime/supervisor,\
+      \ pi-extension, surfaces/{tool-schemas,pi-tools,mcp-tools}, ui/{pi-message-views,pi-subagent-console-tui,codex-panel-html},\
+      \ plugins/codex/dist/*, tests, and English docs (including the synchronized\
+      \ request-hook boundary prose at `design/runtime-state-and-artifact-boundary-spec.md:125`).\n\
+      - Independently verify (reusing unchanged verified FULL/repair evidence where\
+      \ valid in DELTA mode and directly checking all changed artifacts): (1) `npm\
+      \ run typecheck`; (2) full `npm test` including Chromium Codex panel and hermetic\
+      \ packaged Pi & MCP smoke; (3) `npm run build` followed by `git diff --exit-code\
+      \ plugins/codex/` on the committed tree; (4) zero `@earendil-works/pi-tui` references\
+      \ in core/store/runtime/activity or any `.mjs` bundle, and pure `src/core/**`\
+      \ with zero runtime npm dependencies; (5) native producer->consumer proof that\
+      \ `notify` wakes idle, busy (safe boundary), and parked middle-hop parents with\
+      \ an actual Pi callback request while sender continues without reply, defers\
+      \ while parent is suspended on `ask`, preserves each distinct fenced/redacted\
+      \ notice across bursts, immediate terminal, `wait`, and same-session reload\
+      \ with no duplicate context delivery or wrong-session replay, never sets `pending_input`/`awaiting_input`/`ask_unblock`/result-reservation\
+      \ or suppresses `wait`/`result`, rejects invalid modes/bounds, preserves `report`/`ask`/`result`/`wait`/`deny`\
+      \ parity, and observes `notify` in MCP/Codex strictly via bounded interactions\
+      \ with no push, parallel wake system, new tools, routing/config, or compact\
+      \ status fields.\n- Apply the upstream `software-architect` `SCOPE_BOUNDARY_CLOSE`\
+      \ ruling:\n  - **Exact bounded exclusion**: Exclude *only* cases where another\
+      \ extension's `before_provider_request` handler loaded *after* Larva's handler\
+      \ mutates, omits, or restores matching callback/uplink message bodies in the\
+      \ Pi 1.8.0 payload (`runner.js:1081-1108`, `sdk.js:224-242`, `extensions/types.d.ts:719-742`),\
+      \ because Pi 1.8.0 runs `before_provider_request` sequentially and exposes no\
+      \ post-chain final outbound payload hook (`before_provider_headers` / `after_provider_response`\
+      \ do not expose request bodies).\n  - **Explicitly NOT excluded** (zero weakening\
+      \ of existing obligations or tests): `before_provider_request` filtering/transforms\
+      \ running *before* Larva, unrelated payload rewrites, normal real-provider request\
+      \ verification, same-session `/reload` deduplication, and all `ask`/`notify`/`result`/`wait`\
+      \ semantics. No new runtime hook, vendor monkey-patch, extension reordering,\
+      \ or retry workaround is required.\n\nBoundary:\n- Read-only verification only\
+      \ (`no_repo_change`); no edits, no commits, no release, no push; hermetic test\
+      \ fixtures only.\n- Bounded scope exclusion strictly limited to the `software-architect`\
+      \ `SCOPE_BOUNDARY_CLOSE` ruling above (post-Larva `before_provider_request`\
+      \ mutation/omission/restoration of matching callback/uplink bodies on Pi 1.8.0\
+      \ only); all pre-Larva filters, unrelated payload rewrites, real-provider request\
+      \ verification, same-session `/reload` deduplication, and `ask`/`notify`/`result`/`wait`\
+      \ contracts remain strictly in scope.\n\nAdmit:\n- Independent `gate.report.v2`\
+      \ `PASS` verdict backed by direct command execution receipts and source/diff\
+      \ inspection confirming all in-scope invariants, `design/runtime-state-and-artifact-boundary-spec.md:125`\
+      \ boundary prose synchronization, and zero regression across non-excluded obligations\
+      \ under the bounded `SCOPE_BOUNDARY_CLOSE` exclusion.\n\nRecovery:\n- On `FAIL`\
+      \ for any in-scope (non-excluded) invariant or doc mismatch, emit an actionable\
+      \ defect ledger with exact `file:symbol` counterexamples so Orchestrator can\
+      \ defer `larva_parent_notify.gate` and schedule bounded repair."
     verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
       && npm test
     refs:
@@ -168302,8 +168336,9 @@ phases:
     - README.md
     - design/larva-0.9-architecture.md
     - design/uplink-telemetry-and-watchdog-spec.md
+    - design/runtime-state-and-artifact-boundary-spec.md
     depends_on:
-    - larva_parent_notify.repair_notify_gate_blockers
+    - larva_parent_notify.sync_request_boundary_doc
     agent: gate-reviewer
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
@@ -168403,3 +168438,36 @@ phases:
       npm run typecheck, npm run build && git diff --exit-code plugins/codex/, node
       scripts/build.mjs --check-only, and full npm test with Chromium (424 passed,
       0 failed, 0 skipped).
+  - id: larva_parent_notify.sync_request_boundary_doc
+    name: Sync Request-Hook Boundary Prose in Runtime-State Spec
+    status: pending
+    description: "step_type: implementation\nrepo_change_policy: modifies_repo\n\n\
+      Deliver:\n- Synchronize `design/runtime-state-and-artifact-boundary-spec.md:125`\
+      \ (English prose) to document the exact `before_provider_request` delivery-receipt\
+      \ boundary established by the upstream `software-architect` `SCOPE_BOUNDARY_CLOSE`\
+      \ ruling:\n  1. Explicitly state that a delivery receipt confirms normal settlement\
+      \ with the exact selected-branch body visible at Larva's `before_provider_request`\
+      \ hook position, not a final HTTP/provider ACK.\n  2. Explicitly state that\
+      \ downstream handlers running *after* Larva that modify matching message bodies\
+      \ can cause missed or repeated deliveries, and that filters Larva must observe\
+      \ must run *before* Larva.\n- Keep all other spec semantics, code, tests, and\
+      \ tracked bundles unchanged with zero doc or bundle drift.\n\nBoundary:\n- Owner:\
+      \ software-engineer. Repo: /Users/tefx/Projects/larva only.\n- scope.allowed_paths:\
+      \ [\"design/runtime-state-and-artifact-boundary-spec.md\"]\n- scope.blocked_paths:\
+      \ [\"plan.yaml\", \"package.json\", \"tsconfig.json\"]\n- No edits to `src/**`,\
+      \ `tests/**`, `plugins/**`, or other files; no release, version bump, or git\
+      \ push.\n\nAdmit:\n- `design/runtime-state-and-artifact-boundary-spec.md:125`\
+      \ accurately states both required boundary sentences in clear English without\
+      \ weakening existing `notify`/`ask`/`result`/`wait`/reload semantics; `git diff\
+      \ --check` exits 0, `git diff --exit-code plugins/codex/` exits 0, and `git\
+      \ status --porcelain` is clean on the committed tree.\n\nRecovery:\n- If line\
+      \ 125 of `design/runtime-state-and-artifact-boundary-spec.md` has shifted or\
+      \ conflicts with verified runtime behavior, pause and report the exact line\
+      \ mismatch without editing out-of-scope files."
+    verification: git diff --check && git diff --exit-code plugins/codex/ && git status
+      --porcelain
+    refs:
+    - design/runtime-state-and-artifact-boundary-spec.md
+    depends_on:
+    - larva_parent_notify.repair_notify_gate_blockers
+    agent: software-engineer
