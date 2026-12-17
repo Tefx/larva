@@ -320,9 +320,14 @@ function requestBodies(payload: unknown, projected: BodyProjection | undefined) 
       match(m.output, wait(m.call_id));
     } else if (m.role === "user" && (m.type === undefined || m.type === "message")) {
       const content = key === "contents" ? m.parts : m.content;
-      // A callback must occupy the entire carrier; wait results can share a user message.
-      if (!Array.isArray(content) || content.length === 1) {
-        match(content, source => { if ("callbackId" in source) matched.add(source.entryId); });
+      // Bedrock can append a cache marker to user content. Only pure markers
+      // are metadata; the callback still has to occupy the entire carrier.
+      const carrier = key === "messages" && Array.isArray(content)
+        ? content.filter(part => !(isRecord(part) && Object.keys(part).length === 1 && isRecord(part.cachePoint)))
+        : content;
+      if (!Array.isArray(carrier) || (carrier.length === 1 &&
+          !(key === "messages" && isRecord(carrier[0]) && "cachePoint" in carrier[0]))) {
+        match(carrier, source => { if ("callbackId" in source) matched.add(source.entryId); });
       }
       if (key === "context.messages" || !Array.isArray(content)) continue;
       for (const part of content) {

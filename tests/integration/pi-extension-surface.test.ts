@@ -1533,7 +1533,7 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
     extension(host.pi);
     await host.emit("session_start", { reason: "startup" });
     for (const format of ["chat", "mistral", "responses", "anthropic", "bedrock", "google", "native", "pi-wait",
-        "user", "blocks", "input", "parts", "custom", "pi-user", "mixed-messages", "mixed-input", "mixed-contents"]) {
+        "user", "blocks", "bedrock-callback", "bedrock-callback-ttl", "input", "parts", "custom", "pi-user", "mixed-messages", "mixed-input", "mixed-contents"]) {
       const task = `Test delivery in ${format}`;
       const { details } = await execute("larva_subagent", format, { persona_id: "worker", task });
       assert.equal(details.status, "accepted", JSON.stringify(details));
@@ -1622,9 +1622,30 @@ test("Pi credits only source-correlated provider conversation slots", { timeout:
         const callback = { ...row, role: "custom" };
         assert.equal(await consume([callback], decoys(format, row.content, details.run_epoch, false)), undefined);
         assert.equal(total(), 1, `decoys cannot discharge a callback: ${format}`);
+        const cachePoint = { type: "default" };
+        if (format === "bedrock-callback") {
+          const exact = { text: row.content };
+          for (const [label, blocks] of [
+            ["mixed cache/text block", [exact, { cachePoint, text: "extra" }]],
+            ["mixed cache/image block", [exact, { cachePoint, image: {} }]],
+            ["mixed block is not a carrier", [{ cachePoint, ...exact }]],
+            ["malformed cache block", [exact, { cachePoint: null }]],
+            ["multiple text blocks", [exact, { text: "extra" }, { cachePoint }]],
+            ["text and image", [exact, { type: "image_url", image_url: { url: "https://example.com/image.png" } }, { cachePoint }]],
+            ["metadata only", [{ cachePoint: { ...cachePoint, text: row.content } }]],
+            ["changed text", [{ text: `${row.content} changed` }, { cachePoint }]],
+          ] as const) {
+            assert.equal(await consume([callback], { messages: [user(...blocks)] }), undefined, label);
+            assert.equal(total(), 1, label);
+          }
+          assert.equal(await consume([callback], { context: { messages: [user(text(row.content), { cachePoint })] } }), undefined);
+          assert.equal(total(), 1, "Pi-native messages do not admit Bedrock metadata");
+        }
         const callbacks: Record<string, object> = {
           user: { messages: [{ role: "user", content: row.content }] },
           blocks: { messages: [user(text(row.content))] },
+          "bedrock-callback": { messages: [user({ text: row.content }, { cachePoint })] },
+          "bedrock-callback-ttl": { messages: [user({ text: row.content }, { cachePoint: { ...cachePoint, ttl: "1h" } })] },
           input: { input: [user({ type: "input_text", text: row.content })] },
           parts: { contents: [{ role: "user", parts: [{ text: row.content }] }] },
           custom: { messages: [callback] },

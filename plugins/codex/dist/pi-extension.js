@@ -15748,8 +15748,9 @@ function requestBodies(payload, projected) {
       match(m.output, wait(m.call_id));
     } else if (m.role === "user" && (m.type === void 0 || m.type === "message")) {
       const content = key2 === "contents" ? m.parts : m.content;
-      if (!Array.isArray(content) || content.length === 1) {
-        match(content, (source) => {
+      const carrier = key2 === "messages" && Array.isArray(content) ? content.filter((part) => !(isRecord(part) && Object.keys(part).length === 1 && isRecord(part.cachePoint))) : content;
+      if (!Array.isArray(carrier) || carrier.length === 1 && !(key2 === "messages" && isRecord(carrier[0]) && "cachePoint" in carrier[0])) {
+        match(carrier, (source) => {
           if ("callbackId" in source) matched.add(source.entryId);
         });
       }

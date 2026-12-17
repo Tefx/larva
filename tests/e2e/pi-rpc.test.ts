@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { on, once } from "node:events";
 import { access, appendFile, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttp2Server, Http2ServerRequest, Http2ServerResponse, type ServerHttp2Session } from "node:http2";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import type { Context, PiMessagesEvent, ToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { EventStreamCodec } from "@smithy/core/event-streams";
 import { isRecord } from "../../src/core/predicates.ts";
 import { fixture, tool } from "./fixture.ts";
 
@@ -507,6 +509,80 @@ for (const variant of ["paired", "swapped", "one collision"] as const) {
     assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
   }));
 }
+
+test("Pi RPC settles a result on the first native cached Bedrock request", { timeout: 20_000 }, () => fixture(async f => {
+  const model = "anthropic.claude-3-7-sonnet-20250219-v1:0";
+  const server = createHttp2Server();
+  const sessions = new Set<ServerHttp2Session>();
+  server.on("session", session => {
+    sessions.add(session);
+    session.once("close", () => sessions.delete(session));
+  });
+  const requests = on(server, "request", { signal: AbortSignal.timeout(15_000) });
+  const codec = new EventStreamCodec(bytes => Buffer.from(bytes).toString(), text => Buffer.from(text));
+  const next = async () => {
+    const [req, res] = (await requests.next()).value ?? [];
+    assert.ok(req instanceof Http2ServerRequest && res instanceof Http2ServerResponse);
+    assert.deepEqual([req.method, decodeURIComponent(req.url)], ["POST", `/model/${model}/converse-stream`]);
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { messages }: { messages: { role: string; content: unknown }[] } = JSON.parse(Buffer.concat(chunks).toString());
+    return { messages, reply(answer: string | ReturnType<typeof tool>) {
+      const send = (event: string, body: object) => res.write(codec.encode({ headers: {
+        ":message-type": { type: "string", value: "event" }, ":event-type": { type: "string", value: event },
+        ":content-type": { type: "string", value: "application/json" },
+      }, body: Buffer.from(JSON.stringify(body)) }));
+      res.writeHead(200, { "Content-Type": "application/vnd.amazon.eventstream" });
+      send("messageStart", { role: "assistant" });
+      if (typeof answer !== "string") send("contentBlockStart", { contentBlockIndex: 0,
+        start: { toolUse: { toolUseId: "spawn", name: answer.name } } });
+      send("contentBlockDelta", { contentBlockIndex: 0, delta: typeof answer === "string" ? { text: answer }
+        : { toolUse: { input: JSON.stringify(answer.input) } } });
+      send("contentBlockStop", { contentBlockIndex: 0 });
+      send("messageStop", { stopReason: typeof answer === "string" ? "end_turn" : "tool_use" });
+      send("metadata", { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, metrics: { latencyMs: 1 } });
+      res.end();
+    } };
+  };
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));
+    catalog.providers["amazon-bedrock"] = { ...catalog.providers.fixture, baseUrl: `http://127.0.0.1:${address.port}`,
+      api: "bedrock-converse-stream", models: [{ ...catalog.providers.fixture.models[0], id: model, name: "Claude 3.7 Sonnet" }] };
+    await writeFile(f.modelCatalog, JSON.stringify(catalog));
+    const path = f.personaFile("parent");
+    await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), model: `amazon-bedrock/${model}` }));
+    const observer = join(f.cwd, "observe.mjs");
+    await writeFile(observer, `export default pi => { ${observeFleet} };`);
+    const pi = f.pi(["-e", observer, "--larva-persona", "parent"]);
+    const task = "Produce the cached Bedrock callback", output = "Worker output for Bedrock";
+    const from = await pi.prompt("Launch a worker before the cache point");
+    (await next()).reply(tool("larva_subagent", { persona_id: "worker", task }));
+    const { task_id, run_epoch } = await pi.toolResult(from, "larva_subagent");
+    const parent = await next();
+    (await f.provider(0, task)).reply(output);
+    await pi.frame(from, "extension_ui_request", e => e.statusKey === "fixture-fleet" && JSON.parse(e.statusText).pendingResultCallbacks === 1);
+    parent.reply("Parent reaches the callback boundary");
+    const consuming = await next();
+    const { sessionFile } = await pi.rpc("get_state");
+    const callback = SessionManager.open(sessionFile).getBranch().find(e => e.type === "custom_message" && e.customType === "larva-subagent-result");
+    assert.ok(callback?.type === "custom_message" && isRecord(callback.details));
+    assert.deepEqual([callback.details.task_id, callback.details.callback_id, callback.details.result_text], [task_id, run_epoch, output]);
+    assert.deepEqual(consuming.messages.at(-1), { role: "user", content: [{ text: callback.content }, { cachePoint: { type: "default" } }] });
+    consuming.reply("Consumed the cached callback");
+    await pi.settled(from);
+    const { pendingResultCallbacks, settling, inFlightTotal } = JSON.parse(pi.frames.findLast(e => e.statusKey === "fixture-fleet").statusText);
+    assert.deepEqual([pendingResultCallbacks, settling, inFlightTotal], [0, 0, 0]);
+    assert.deepEqual(pi.frames.filter(e => e.type === "extension_error"), []);
+  } finally {
+    await requests.return?.();
+    for (const session of sessions) session.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}, { modelsOnly: true }));
 
 const longWaitId = `call_${"a".repeat(48)}`;
 for (const [delivery, waitId, cross] of [["same-route wait", longWaitId, false], ["cross-API short wait", "call_abc", true],
