@@ -167810,7 +167810,7 @@ phases:
       - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
 - id: larva_parent_notify
   name: Larva Parent Notify Mode (Non-Blocking Actionable Uplink)
-  status: in_progress
+  status: done
   gate: 'npm run typecheck passes; full npm test (unit, integration, Chromium Codex
     panel, and packaged Pi & MCP hermetic E2E smoke) passes; npm run build followed
     by git diff --exit-code plugins/codex/ exits 0 on the committed tree with zero
@@ -168265,7 +168265,7 @@ phases:
       (pass, clean tree).
   - id: larva_parent_notify.gate
     name: Independent Consolidated FULL Gate for Parent Notify Mode
-    status: claimed
+    status: done
     description: "step_type: gate\nrepo_change_policy: no_repo_change\n\nDeliver:\n\
       - Independent consolidated acceptance gate (DELTA re-verification following\
       \ `larva_parent_notify.repair_notify_gate_blockers` and `larva_parent_notify.sync_request_boundary_doc`,\
@@ -168342,6 +168342,19 @@ phases:
     agent: gate-reviewer
     claimed_by: gate-reviewer
     claimed_at: '2026-12-17T09:41:57.622750Z'
+    done_at: '2026-12-17T09:47:59.515357+00:00'
+    evidence: 'Independent gate-reviewer DELTA gate PASSED (gate.report.v2 PASS, evidence_disposition:
+      POSITIVE_GATE_EVIDENCE, validator exit 0, report /tmp/larva_parent_notify_gate_delta5_report_Qu7jqJ
+      against binding /tmp/larva_parent_notify_gate_delta5_binding_smmZoS) on committed
+      HEAD fedc70d199388fabf80be5aac3a23c227b9b7d5a. Verified closure of NOTIFY-01..05
+      (including real HTTP/2 Bedrock EventStream cached Claude callback settlement,
+      persisted representation-only context_edit, pre-Larva context_with_system text-block
+      parity, multi-part/omission rejection, streaming middle-hop solo ask ordering,
+      root no-wake cleanup), npm run typecheck, npm run build && git diff --exit-code
+      plugins/codex/, node scripts/build.mjs --check-only, and full npm test with
+      Chromium (433 passed, 0 failed, 0 skipped, clean tree), under the upstream software-architect
+      SCOPE_BOUNDARY_CLOSE exclusion for post-Larva before_provider_request mutations
+      on Pi 1.8.0.'
   - id: larva_parent_notify.repair_notify_gate_blockers
     name: 'Repair FULL Gate Blockers: NOTIFY-01, NOTIFY-02, NOTIFY-03'
     status: done
