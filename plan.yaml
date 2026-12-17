@@ -167808,3 +167808,449 @@ phases:
       -> 3 passed, 0 failed
 
       - Zero @earendil-works/pi-tui references in prohibited layers or .mjs bundles.'
+- id: larva_parent_notify
+  name: Larva Parent Notify Mode (Non-Blocking Actionable Uplink)
+  status: pending
+  gate: npm run typecheck passes; full npm test (unit, integration, Chromium Codex
+    panel, and packaged Pi & MCP hermetic E2E smoke) passes; npm run build followed
+    by git diff --exit-code plugins/codex/ exits 0 on the committed tree with zero
+    @earendil-works/pi-tui references in .mjs bundles; native Pi producer->consumer
+    verification proves larva_parent mode notify wakes immediate idle, busy (safe
+    boundary), and parked middle-hop parents with an actual Pi callback request while
+    the sender continues without reply, defers while parent is suspended on ask, preserves
+    each distinct fenced/redacted notice across bursts, immediate terminal settlement,
+    concurrent wait, and same-session reload without wrong-session replay or duplicate
+    context delivery, rejects invalid modes/bounds, preserves report/ask/result/wait/deny
+    parity, and exposes bounded interactions on Pi/Codex/MCP without push or new compact
+    status fields; English docs are synchronized; no release or push performed.
+  steps:
+  - id: larva_parent_notify.runtime_and_tool
+    name: Shared Runtime Mechanism, Child Wire & larva_parent Tool Admission
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [B1-TYPES] src/core/types.ts:ParentUplinkMode,SubagentInteraction — add "notify"
+      to ParentUplinkMode ("report" | "notify" | "ask") and SubagentInteraction.kind
+      ("report" | "notify" | "ask" | "steer" | "follow_up"). Do not add new compact
+      status fields to PiSubagentModelRow.
+
+      - [B1-WIRE] src/runtime/settlement-barrier.ts:parentStatus,childSettlementBarrier
+      & src/runtime/child-rpc-client.ts:decodeUplink,#read — accept mode "notify"
+      alongside "report" as a non-pausing uplink on the existing larva_child_uplink
+      frame while preserving mode/uplink_id/message validation and existing bounds;
+      only "ask" sets pendingAsk and emits larva_child_paused. Count "notify" as recognized
+      child progress (progress()), preserving silence watchdogs and descendant progress
+      relay. Reject invalid modes (including "ask" on larva_child_uplink).
+
+      - [B1-SUPERVISOR] src/runtime/supervisor.ts:#uplink,#deliver,rebind — treat
+      "notify" as actionable like "ask" for the direct run-bound native parent only:
+      record redacted bounded SubagentInteraction, enqueue on existing Fleet.callbacks,
+      wake parked middle-hop parents via childSettlementBarrier, defer while parent
+      itself is suspended on ask (this.barrier.suspended), retry on deferred/failed
+      native steer, preserve each distinct notice across bursts, immediate terminal
+      settlement, concurrent wait, and same-session reload, and clear on different-session
+      rebind (no wrong-session replay). Never set pending_input, transition to awaiting_input,
+      require reply, trigger ask_unblock, release an active ask, count as terminal/subtree
+      result reservation, or satisfy wait / suppress independent terminal result.
+      Preserve report silent telemetry, ask solo pause/reply, result/wait substitution,
+      and deny rules.
+
+      - [B1-WAKE-CHECK] src/runtime/settlement-barrier.ts:childSettlementBarrier —
+      verify single-slot askWake with an actual burst/parked-hop counterexample before
+      changing wake storage; coalesce wakes without losing distinct notices or leaking
+      wake state on retire.
+
+      - [B1-TOOL] src/surfaces/tool-schemas.ts:parentToolSchema & src/surfaces/pi-tools.ts:registerPiTools
+      — launched child only; advertise report vs notify vs ask; keep notify non-solo
+      returning { status: "emitted", uplink_id } (not delivery confirmation, no terminate).
+      Keep PiSubagentModelRow.latest_report unchanged.
+
+      - [B2-SIMPLIFY] Reuse existing callback queue, progress/watchdog, wire frames,
+      and bounded telemetry; add no parallel wake system, new tools, routing/config
+      knobs, or compact status fields.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect supervisor.ts rebind steer wrapper, HandoverCallbacks/LegacyCallback
+      deferral in #deliver, and #deliver notice retry predicate so both current and
+      legacy handover callbacks handle mode "notify" consistently with "ask" for suspension
+      deferral and retry while keeping #clearAsk and #notify(ScopedAsk) strictly mode
+      === "ask".
+
+      - In settlement-barrier.ts, test a concrete parked-middle-hop burst counterexample
+      (e.g., two rapid notifies or notify + ask before message_start clears askWake)
+      before deciding whether single-slot askWake suffices or needs a bounded pending
+      set.
+
+      - Keep src/core/** pure (zero side-effect I/O) and zero @earendil-works/pi-tui
+      references in core/runtime.
+
+
+      Boundary:
+
+      - scope.allowed_paths: src/core/types.ts, src/runtime/settlement-barrier.ts,
+      src/runtime/child-rpc-client.ts, src/runtime/supervisor.ts, src/surfaces/tool-schemas.ts,
+      src/surfaces/pi-tools.ts, tests/unit/foundation-schema.test.ts, tests/unit/core-routing-policy.test.ts,
+      tests/unit/preload-and-pi-bin.test.ts, tests/unit/supervisor.test.ts
+
+      - scope.blocked_paths: plan.yaml, package.json, tsconfig.json, plugins/codex/dist/**
+
+      - Reversible local repo changes only; hermetic temporary LARVA_HOME fixtures;
+      no host ~/.larva or ~/.pi/agent mutations; no release/push.
+
+
+      Admit:
+
+      - Unit tests cover schema admission/rejection of invalid modes and bounds, deny-rule
+      parity, preload setStatus transform for report/notify/ask, decodeUplink rejection
+      and watchdog progress reset, parked-hop single-slot wake counterexample and
+      burst coalescing, parent-ask suspension deferral, bursts + immediate terminal
+      + wait non-interference, same-session reload preservation, and wrong-session
+      isolation.
+
+
+      Recovery:
+
+      - Revert worktree changes or narrow failing unit seam before escalating; stop
+      if a contract contradiction emerges.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/core-routing-policy.test.ts tests/unit/preload-and-pi-bin.test.ts
+      tests/unit/supervisor.test.ts
+    refs:
+    - src/core/types.ts
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/supervisor.ts
+    - src/surfaces/tool-schemas.ts
+    - src/surfaces/pi-tools.ts
+    - tests/unit/foundation-schema.test.ts
+    - tests/unit/core-routing-policy.test.ts
+    - tests/unit/preload-and-pi-bin.test.ts
+    - tests/unit/supervisor.test.ts
+    agent: software-engineer
+  - id: larva_parent_notify.pi_native_surface
+    name: Native Pi Callback Delivery, Formatting, Message Views & Real Pi E2E
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [B1-PI-DELIVERY] src/pi-extension.ts:isActionableCallback,nativeCallbacks,wakeSubagentTurn
+      — classify larva-subagent-uplink with mode "notify" as an actionable callback
+      alongside "ask" and terminal result: wake idle immediate Pi parent, stage/flush
+      busy parent at native safe boundary (turn_end / agent_before_settle), wake parked
+      middle-hop parent via existing child-barrier wake path, coalesce wakes without
+      coalescing distinct notices, and prevent duplicate context delivery or wrong-session
+      replay via existing branchReceipts/callback_id receipts. Keep report as observational
+      custom session entry (pi.appendEntry).
+
+      - [B1-PI-FORMAT] src/pi-extension.ts:formatSubagentMessage,wakeSubagentTurn
+      — format mode "notify" distinctly from "ask" and "result": include sender identity
+      (task_id, run_epoch, persona_id, mode, uplink_id, callback_id, created_at),
+      fence untrusted child content as runtime data (not a user instruction), clearly
+      indicate the child is still running / non-blocking notice with no reply required
+      (never "asks for input" or "paused"), and ensure wakeSubagentTurn wording covers
+      subagent callbacks/notices accurately.
+
+      - [B1-PI-VIEWS] src/ui/pi-message-views.ts:registerSubagentMessageRenderers,resultView
+      — render larva-subagent-uplink mode "notify" cards distinctly from "report"
+      and "ask" (never "needs input", non-warning/non-pending status, sender identity
+      preserved on live custom_message and transcript replay) and distinguish larva_parent
+      tool result rendering for mode "notify" vs "report" vs "ask".
+
+      - [B1-PI-E2E] tests/integration/pi-extension-surface.test.ts, tests/e2e/pi-subagents.test.ts,
+      tests/e2e/pi-rpc.test.ts — verify real native Pi producer->consumer flow with
+      an actual Pi LLM callback request while the child sender continues without reply;
+      cover idle parent wake, parked middle-hop wake, busy parent safe-boundary delivery,
+      parent suspended on ask deferral, bursts (coalesced wake, every distinct fenced/redacted
+      notice preserved), immediate terminal result and wait non-interference, same-session
+      reload preservation and wrong-session isolation, baseline report/ask/result/wait
+      parity, and TUI card/tool rendering.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Run npm run build:dist (gitignored dist/ only) before running tests/e2e/pi-subagents.test.ts
+      and tests/e2e/pi-rpc.test.ts; do not modify tracked plugins/codex/dist/**.
+
+      - Check nativeCallbacks.branchReceipts for non-result actionable callbacks (ask
+      and notify) across burst + immediate terminal + reload so an already-consumed
+      notice is never re-emitted and an unconsumed recorded notice still drives one
+      continuation.
+
+      - Reuse existing nativeCallbacks/receipts/wake mechanisms without introducing
+      any parallel wake queue or extra customTypes.
+
+
+      Boundary:
+
+      - scope.allowed_paths: src/pi-extension.ts, src/ui/pi-message-views.ts, tests/integration/pi-extension-surface.test.ts,
+      tests/e2e/pi-subagents.test.ts, tests/e2e/pi-rpc.test.ts
+
+      - scope.blocked_paths: plan.yaml, package.json, tsconfig.json, plugins/codex/dist/**
+
+      - Hermetic temporary LARVA_HOME and Pi agent fixtures only; no host ~/.larva
+      or ~/.pi/agent mutations; no release/push.
+
+
+      Admit:
+
+      - Typecheck, build:dist, integration surface tests, and real Pi RPC E2E suites
+      pass proving all native producer->consumer notify scenarios and baseline mode
+      parity.
+
+
+      Recovery:
+
+      - Keep fixes inside allowed_paths; mark any cross-track follow-up [DEFER_TO_CONSOLIDATE]
+      rather than editing sibling files.'
+    verification: npm run typecheck && npm run build:dist && node --test tests/integration/pi-extension-surface.test.ts
+      tests/e2e/pi-subagents.test.ts tests/e2e/pi-rpc.test.ts
+    refs:
+    - src/pi-extension.ts
+    - src/ui/pi-message-views.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-subagents.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - larva_parent_notify.runtime_and_tool
+    agent: software-engineer
+  - id: larva_parent_notify.ui_mcp_docs
+    name: Console TUI, Codex Panel, MCP Observation & English Docs Sync
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [B1-CONSOLE] src/ui/pi-subagent-console-tui.ts:openSubagentConsole — render
+      SubagentInteraction kind "notify" distinctly in the Timeline tab without marking
+      it as "ask"/needs-input warning or conflating with pending_input.
+
+      - [B1-CODEX] src/ui/codex-panel-html.ts:recentInteractions — add an explicit
+      human label for interaction kind "notify" (e.g. "Notice" / "Notification") alongside
+      Report/Question/Steer/Follow-up so Codex Timeline renders notify entries cleanly
+      with sender direction, timestamp, and escaped untrusted message text, never
+      "undefined" or "needs input".
+
+      - [B1-MCP] src/surfaces/mcp-tools.ts — verify MCP outer-host projections expose
+      "notify" solely through existing bounded RunSnapshot.interactions (no push notification,
+      no pending_input, no awaiting_input, no new compact status fields, no change
+      to wait/status shapes). Adjust only if an actual projection gap exists.
+
+      - [B1-DOCS] Synchronize English docs across README.md, design/larva-0.9-architecture.md,
+      design/uplink-telemetry-and-watchdog-spec.md, design/pi-1.8-and-tui-hierarchy-spec.md,
+      docs/reference/INTERFACES.md, docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md,
+      and plugins/codex/README.md (where applicable) to document larva_parent mode
+      "notify" vs "report" vs "ask", non-blocking actionable wake semantics, reload/suspension/burst
+      behavior, and MCP bounded-interaction observation.
+
+      - [B1-TESTS] tests/unit/codex-ui-and-plugin.test.ts, tests/integration/mcp-server-surface.test.ts,
+      tests/e2e/codex-mcp.test.ts — add targeted unit, Chromium panel, MCP surface,
+      and real packaged MCP E2E tests confirming notify appears in bounded interactions
+      and Codex/TUI timelines without push, pending_input, or awaiting_input while
+      preserving report/ask parity.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Run npm run build:dist (gitignored dist/ only) before tests/e2e/codex-mcp.test.ts;
+      do not modify tracked plugins/codex/dist/** (rebuilt in consolidate).
+
+      - Keep all documentation in English with generic examples per AGENTS.md.
+
+      - Verify src/surfaces/mcp-tools.ts and .mjs bundles remain free of @earendil-works/pi-tui
+      imports.
+
+
+      Boundary:
+
+      - scope.allowed_paths: src/ui/pi-subagent-console-tui.ts, src/ui/codex-panel-html.ts,
+      src/surfaces/mcp-tools.ts, README.md, design/larva-0.9-architecture.md, design/uplink-telemetry-and-watchdog-spec.md,
+      design/pi-1.8-and-tui-hierarchy-spec.md, docs/reference/INTERFACES.md, docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md,
+      plugins/codex/README.md, tests/unit/codex-ui-and-plugin.test.ts, tests/integration/mcp-server-surface.test.ts,
+      tests/e2e/codex-mcp.test.ts
+
+      - scope.blocked_paths: plan.yaml, package.json, tsconfig.json, plugins/codex/dist/**
+
+      - Hermetic fixtures only; no host ~/.larva or ~/.pi/agent mutations; no release/push.
+
+
+      Admit:
+
+      - Typecheck, build:dist, Codex UI/Chromium tests, MCP integration tests, and
+      packaged Codex MCP E2E tests pass; English docs match the implemented contract.
+
+
+      Recovery:
+
+      - Keep fixes inside allowed_paths; mark any cross-track follow-up [DEFER_TO_CONSOLIDATE].'
+    verification: npm run typecheck && npm run build:dist && node --test tests/unit/codex-ui-and-plugin.test.ts
+      tests/integration/mcp-server-surface.test.ts tests/e2e/codex-mcp.test.ts
+    refs:
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/codex-panel-html.ts
+    - src/surfaces/mcp-tools.ts
+    - README.md
+    - design/larva-0.9-architecture.md
+    - design/uplink-telemetry-and-watchdog-spec.md
+    - design/pi-1.8-and-tui-hierarchy-spec.md
+    - docs/reference/INTERFACES.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    - plugins/codex/README.md
+    - tests/unit/codex-ui-and-plugin.test.ts
+    - tests/integration/mcp-server-surface.test.ts
+    - tests/e2e/codex-mcp.test.ts
+    depends_on:
+    - larva_parent_notify.runtime_and_tool
+    agent: software-engineer
+  - id: larva_parent_notify.consolidate
+    name: Consolidate Surfaces, Rebuild Tracked Codex Bundles & Run Full Suite
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [B1-CONSOLIDATE] Reconcile any [DEFER_TO_CONSOLIDATE] cross-branch seam, UI
+      copy, or doc alignment across Wave 2 tracks so all surfaces and docs use consistent
+      terminology for larva_parent mode "notify" vs "report" vs "ask".
+
+      - [B1-BUILD] Run npm run build to regenerate dist/ and tracked plugins/codex/dist/*
+      bundles, verify zero @earendil-works/pi-tui references in all .mjs bundles,
+      and ensure tracked plugins/codex/ artifacts match the committed build cleanly
+      (subsequent npm run build && git diff --exit-code plugins/codex/ exits 0).
+
+      - [B1-FULL-VERIFY] Execute full npm run typecheck and full npm test (unit, integration,
+      Chromium Codex panel, and hermetic packaged Pi & MCP E2E suites) against the
+      built bundles with zero regressions and zero host ~/.larva or ~/.pi/agent mutations.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Do not bump package.json version, create tags, publish, or push (no release/push
+      in scope).
+
+      - Confirm packaged Pi and MCP E2E tests exercise the freshly built dist/ and
+      plugins/codex/dist/ outputs hermetically.
+
+
+      Boundary:
+
+      - scope.allowed_paths: plugins/codex/dist/**, src/core/types.ts, src/runtime/settlement-barrier.ts,
+      src/runtime/child-rpc-client.ts, src/runtime/supervisor.ts, src/surfaces/tool-schemas.ts,
+      src/surfaces/pi-tools.ts, src/surfaces/mcp-tools.ts, src/pi-extension.ts, src/ui/pi-message-views.ts,
+      src/ui/pi-subagent-console-tui.ts, src/ui/codex-panel-html.ts, tests/**, README.md,
+      design/**, docs/**, plugins/codex/README.md
+
+      - scope.blocked_paths: plan.yaml, package.json, tsconfig.json
+
+      - No release, version bump, or git push.
+
+
+      Admit:
+
+      - npm run typecheck, npm run build, full npm test (including Chromium and packaged
+      Pi/MCP hermetic E2E), and post-commit git diff --exit-code plugins/codex/ all
+      pass.
+
+
+      Recovery:
+
+      - Fix cross-branch regressions in place; escalate only if a hard contract contradiction
+      blocks consolidation.'
+    verification: npm run typecheck && npm run build && npm test && git diff --exit-code
+      plugins/codex/
+    refs:
+    - plugins/codex/dist/pi-extension.js
+    - scripts/build.mjs
+    - README.md
+    - design/larva-0.9-architecture.md
+    - design/uplink-telemetry-and-watchdog-spec.md
+    depends_on:
+    - larva_parent_notify.pi_native_surface
+    - larva_parent_notify.ui_mcp_docs
+    agent: software-engineer
+  - id: larva_parent_notify.gate
+    name: Independent Consolidated FULL Gate for Parent Notify Mode
+    status: pending
+    description: 'step_type: gate
+
+      repo_change_policy: no_repo_change
+
+
+      Deliver:
+
+      - Independent FULL acceptance gate for phase larva_parent_notify emitting gate.report.v2.
+
+      - Audit all Bucket 1 MUST_FIX and Bucket 2 SIMPLIFY invariants across core/types,
+      runtime/settlement-barrier, runtime/child-rpc-client, runtime/supervisor, pi-extension,
+      surfaces/{tool-schemas,pi-tools,mcp-tools}, ui/{pi-message-views,pi-subagent-console-tui,codex-panel-html},
+      plugins/codex/dist/*, tests, and English docs.
+
+      - Independently verify: (1) npm run typecheck; (2) full npm test including Chromium
+      Codex panel and hermetic packaged Pi & MCP smoke; (3) npm run build followed
+      by git diff --exit-code plugins/codex/ on the committed tree; (4) zero @earendil-works/pi-tui
+      references in core/store/runtime/activity or any .mjs bundle, and pure src/core/**
+      with zero runtime npm dependencies; (5) native producer->consumer proof that
+      notify wakes idle, busy (safe boundary), and parked middle-hop parents with
+      an actual Pi callback request while sender continues without reply, defers while
+      parent is suspended on ask, preserves each distinct fenced/redacted notice across
+      bursts, immediate terminal, wait, and same-session reload with no duplicate
+      context delivery or wrong-session replay, never sets pending_input/awaiting_input/ask_unblock/result-reservation
+      or suppresses wait/result, rejects invalid modes/bounds, preserves report/ask/result/wait/deny
+      parity, and observes notify in MCP/Codex strictly via bounded interactions with
+      no push, parallel wake system, new tools, routing/config, or compact status
+      fields.
+
+
+      Boundary:
+
+      - Read-only verification only (no_repo_change); no edits, no commits, no release,
+      no push; hermetic test fixtures only.
+
+
+      Admit:
+
+      - Independent gate.report.v2 PASS verdict backed by direct command execution
+      receipts and source/diff inspection.
+
+
+      Recovery:
+
+      - On FAIL, emit actionable defect ledger with exact file:symbol counterexamples
+      so Orchestrator can defer gate and schedule bounded repair.'
+    verification: npm run typecheck && npm run build && git diff --exit-code plugins/codex/
+      && npm test
+    refs:
+    - src/core/types.ts
+    - src/runtime/settlement-barrier.ts
+    - src/runtime/child-rpc-client.ts
+    - src/runtime/supervisor.ts
+    - src/surfaces/tool-schemas.ts
+    - src/surfaces/pi-tools.ts
+    - src/surfaces/mcp-tools.ts
+    - src/pi-extension.ts
+    - src/ui/pi-message-views.ts
+    - src/ui/pi-subagent-console-tui.ts
+    - src/ui/codex-panel-html.ts
+    - plugins/codex/dist/pi-extension.js
+    - README.md
+    - design/larva-0.9-architecture.md
+    - design/uplink-telemetry-and-watchdog-spec.md
+    depends_on:
+    - larva_parent_notify.consolidate
+    agent: gate-reviewer
