@@ -168485,7 +168485,7 @@ phases:
   - id: larva_parent_notify.fix_projected_text_blocks
     name: 'Repair DELTA Gate Blocker NOTIFY-04: Projected Single Text-Block Callback
       Settlement'
-    status: claimed
+    status: done
     description: "[REQUIRES_SKILL: dse-closure]\nstep_type: implementation\nrepo_change_policy:\
       \ modifies_repo\n\nDeliver:\n- Resolve blocking finding **NOTIFY-04** from the\
       \ failed DELTA gate (`git:1a3e069d21c17c8ee553faeaedba3e782ee8af83`) across\
@@ -168546,3 +168546,15 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-17T08:51:56.900459Z'
+    done_at: '2026-12-17T09:00:33.519121+00:00'
+    evidence: 'Commit bda892f02557554a2f2ed9b4bd22e7de0b54a72d fast-forward integrated
+      onto main (worktree removed cleanly). Added callbackText() in src/pi-extension.ts
+      so projectedBodies, requestBodies, matchesResult, and stage treat native string
+      and exact single text-block [{ type: ''text'', text }] callback content identically
+      while rejecting omitted, edited, multi-block, or image-bearing bodies. Rebuilt
+      dist/ and plugins/codex/dist/pi-extension.js. Added packaged Pi RPC tests in
+      tests/e2e/pi-rpc.test.ts covering notify, ask, and terminal results under pre-Larva
+      context_with_system text-block normalization plus 4 negative upstream variants.
+      Verified npm run typecheck, npm run build && git diff --exit-code plugins/codex/,
+      node scripts/build.mjs --check-only, targeted settlement tests (19 passed),
+      and full npm test with Chromium (429 passed, 0 failed, 0 skipped).'
