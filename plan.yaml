@@ -169254,7 +169254,7 @@ phases:
     - design/larva-0.9-architecture.md
     - contracts/persona_spec.schema.json
     depends_on:
-    - persona_tool_expose.repair_1
+    - persona_tool_expose.repair_2
     agent: gate-reviewer
   - id: persona_tool_expose.repair_1
     name: Repair Delayed Replay Provenance & Post-Switch Prompt Coherence
@@ -169376,3 +169376,102 @@ phases:
       452 tests: 449 pass, 0 fail, 3 skipped, 0 cancelled); git diff --exit-code plugins/codex/
       (exit 0 post-commit); git diff --check && git diff HEAD^ HEAD --check (exit
       0).'
+  - id: persona_tool_expose.repair_2
+    name: Repair Retired-Exposure Pruning Across System Loadouts & Context Freeze
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [INV-PROVENANCE-TWO-RAIL-REPLAY] `src/pi-extension.ts` (`readToolReplay`):
+      perform a chronological single-pass scan of `branch` tracking Pi''s native declared
+      tool set (`nativeDeclared`, updated from each `system` message''s `toolsAdded`
+      and `toolsRemoved`) and pruning `retired` to `retired ∩ nativeDeclared` on every
+      `system` message, with zero schema migration on `FleetBinding`, `ReloadRecord`
+      v1, or `larva-tool-baseline` (`{ baseline, visible }`). Once Pi records a `system`
+      message removing a retired exposed tool `T`, `T` is pruned from `retired` so
+      a later cold-resume `tool_search` registering and loading `T` is classified
+      as manual (`baseline=true, visible=true, outbound=true`), while idle retired
+      exposures after the last `system` message survive double reload until a subsequent
+      `system` message omits them.
+
+      - [INV-PROVENANCE-TWO-RAIL-CONTEXT-CLEAR] `src/pi-extension.ts` (`context_with_system`):
+      call `state.retiredExposed.clear()` in `context_with_system` immediately after
+      `refreshTools(state)` succeeds (mirroring Pi''s `_pendingToolNames.clear()`
+      boundary at `agent-session.js:1583`) so a prompt starting on persona `B` after
+      switching `A -> B` without a prior prompt lets mid-run `tool_search` registering
+      and loading `T` become manual (`baseline=true, visible=true, outbound=true`).
+
+      - [REGRESSIONS-AND-BUILD] `tests/integration/pi-extension-surface.test.ts`,
+      `tests/e2e/pi-rpc.test.ts`, `plugins/codex/**`: add/verify native Pi 1.11.0
+      RPC regressions for (1) `DELTA` gate counterexample (expose `T` under `A` ->
+      switch `A -> B` -> prompt persists `toolsRemoved: [T]` -> cold resume disconnected
+      -> `tool_search` registers & loads `T` -> `baseline=true, visible=true, outbound=true`),
+      (2) switch `A -> B` without prompt -> cold resume disconnected -> prompt starts
+      on `B` -> mid-run `tool_search` registers & loads `T` -> `baseline=true, visible=true,
+      outbound=true`, plus existing double-reload disconnected, cold-resume replay
+      blocking, and disconnected manual-baseline preservation; add unit/integration
+      coverage that an idle exposure after the last `system` message survives double
+      reload and is pruned by a subsequent `system` message omitting it; rebuild via
+      `npm run build` so tracked `plugins/codex/**` matches byte-for-byte.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Native `system` message entries carry `message.toolsAdded` and `message.toolsRemoved`
+      arrays of `{ name: string }` records (see `src/runtime/system-prompt.ts:67-69`);
+      validate elements defensively with `isRecord` and `typeof item.name === "string"`.
+
+      - Clear `state.retiredExposed.clear()` immediately after `await refreshTools(state)`
+      returns in `context_with_system` so failed/aborted `refreshTools` calls do not
+      drop retirement guards prematurely.
+
+      - Run `npm test` with `timeout >= 650s` to accommodate sequential real-time
+      watchdog E2E journeys and capture a complete terminal aggregate receipt.
+
+
+      Boundary:
+
+      - Owner: software-engineer.
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/e2e/pi-rpc.test.ts", "plugins/codex/**"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "src/core/**",
+      "contracts/**"]
+
+      - Material effects: edits in-repo TypeScript extension, tests, and rebuilt `plugins/codex/**`
+      artifacts; hermetic temp-dir test runs only (never mutate host `~/.larva` or
+      `~/.pi/agent/settings.json`). Rollback: standard git revert.
+
+
+      Admit:
+
+      - Authority refs: `design/persona-tool-exposure-spec.md`, `src/pi-extension.ts`,
+      `tests/integration/pi-extension-surface.test.ts`, `tests/e2e/pi-rpc.test.ts`,
+      upstream `software-architect` Tier 2 ruling (`Personal:sig_782dd9b7a12f43498a32b05c2b3ca053`).
+
+      - Checks: `npm run typecheck && npm run build && npm test && git diff --exit-code
+      plugins/codex/ && git diff --check` (`npm test` timeout >= 650s).
+
+      - Depends on: `persona_tool_expose.repair_1`.
+
+
+      Recovery:
+
+      - If an unforeseen contract contradiction arises, pause dependent changes, preserve
+      reproducer evidence, and escalate cleanly without modifying blocked paths or
+      persisted/handover schemas.'
+    verification: npm run typecheck && npm run build && npm test && git diff --exit-code
+      plugins/codex/ && git diff --check
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - persona_tool_expose.repair_1
+    agent: software-engineer
