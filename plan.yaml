@@ -168748,3 +168748,439 @@ phases:
       npm run typecheck, npm run build && git diff --exit-code plugins/codex/, node
       scripts/build.mjs --check-only, and full npm test with Chromium (433 passed,
       0 failed, 0 skipped).'
+- id: persona_tool_expose
+  name: Persona Tool Pre-Exposure (PersonaSpec.tools.expose, pi-larva 0.13.0)
+  status: pending
+  gate: 'All §3 and §5 requirements of design/persona-tool-exposure-spec.md verified
+    on pi-larva 0.13.0: pure zero-I/O src/core/** schema/digest/policy algebra with
+    100% legacy spec_digest compatibility, Native Pi 1.11+ derived two-rail provenance
+    + 2-state exposePhase bounded wait/freeze + declaration coherence fence, CLI fullPersona
+    and docs parity, version 0.13.0 build parity (git diff --exit-code plugins/codex/),
+    unstubbed Native Pi 1.11 live RPC smoke tracer passing, full npm run typecheck
+    && npm test && npm run build green, and independent FULL gate verdict PASS.'
+  steps:
+  - id: persona_tool_expose.core
+    name: Pure Core Schema, Canonical Digest & Tool-Exposure Policy Algebra
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [CORE-SCHEMA] contracts/persona_spec.schema.json: add optional `tools.expose`
+      (`$ref: "#/$defs/toolPatterns"`) preserving `additionalProperties: false` and
+      admitting standalone `tools: { expose: [...] }` or any combination with `allow`/`deny`.
+
+      - [CORE-PARSE] src/core/types.ts & src/core/persona.ts: extend `ToolPolicy`
+      with `expose?: string[]`; admit and validate `tools.expose` identically across
+      Markdown frontmatter and JSON in `parsePersonaInput` (`closedObject` whitelist
+      `["allow", "deny", "expose"]`, `uniqueStrings` + `toolPattern` rejecting bare
+      `"*"`, internal wildcards, whitespace, duplicates; admitting static overlap
+      with `allow`/`deny`).
+
+      - [CORE-DIGEST] src/core/digest.ts: `canonicalizePersona` sorts `tools.expose`
+      lexically (UTF-16 code-unit order), omits `"expose"` when absent or empty (`[]`)
+      so all legacy personas retain byte-for-byte identical `spec_digest`, and emits
+      `"expose"` in canonical order (`allow`, `deny`, `expose`) when non-empty.
+
+      - [CORE-POLICY] src/core/tool-policy.ts: add pure zero-I/O `isDeclarableToolSchema`
+      (absent schema -> `true`; rejects cycles and nesting depth `> 64` across the
+      full tree including `const`/`enum`/`default`/`examples`; validates every key
+      under non-literal `properties` maps against `/^[a-zA-Z0-9_.-]{1,64}$/`), `selectExposedTools`
+      (indirect `"deferred" | "codemode"` only, excluding `"direct"`/`"hidden"`/unknown;
+      monotonic intersection through `composeToolPolicy`; never prunes unregistered
+      baseline names), and `selectPendingNamespacesForExpose` (fail-closed on empty
+      `expose` or empty `ns`; exact & prefix same-tool `allow`/`deny` intersection;
+      conservative `ns.length > 40` fallback for `mcp__` patterns).
+
+      - [CORE-TESTS] tests/unit/{foundation-schema,core-persona,core-routing-policy}.test.ts:
+      complete §5.1 unit coverage including Ajv schema validation, MD/JSON round-trip
+      bijection, legacy `spec_digest` stability, and an unstubbed `parsePersonaInput
+      -> canonicalizePersona -> selectExposedTools / selectPendingNamespacesForExpose`
+      tracer.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Keep `src/core/**` strictly pure (no side-effect I/O, no `@earendil-works/pi-tui`,
+      zero runtime npm deps).
+
+      - In `src/core/digest.ts`, build `tools` conditionally so `{ allow, deny }`
+      has no `"expose"` key when empty.
+
+      - Preserve existing `composeToolPolicy` and `evaluateToolInvocation` contracts
+      for all callers outside `tools.expose`.
+
+
+      Boundary:
+
+      - Owner: software-engineer (isolated worktree).
+
+      - scope.allowed_paths: ["contracts/persona_spec.schema.json", "src/core/types.ts",
+      "src/core/persona.ts", "src/core/digest.ts", "src/core/tool-policy.ts", "tests/unit/foundation-schema.test.ts",
+      "tests/unit/core-persona.test.ts", "tests/unit/core-routing-policy.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "plugins/codex/**"]
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; external
+      `agent-harness` repo (§4 out of scope). Rollback: git worktree discard/revert.
+
+
+      Admit:
+
+      - Authority refs: design/persona-tool-exposure-spec.md (§1, §2, §3.1, §5.1),
+      design/larva-0.9-architecture.md, contracts/persona_spec.schema.json.
+
+      - Checks: `npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/core-persona.test.ts tests/unit/core-routing-policy.test.ts`.
+
+      - Downstream consumers: `persona_tool_expose.pi_extension` and `persona_tool_expose.cli_docs`.
+
+
+      Recovery:
+
+      - Reconcile locally inside worktree on schema/type/test failure; stop and report
+      `BLOCKED` if an upstream spec contradiction is proven.'
+    verification: npm run typecheck && node --test tests/unit/foundation-schema.test.ts
+      tests/unit/core-persona.test.ts tests/unit/core-routing-policy.test.ts
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    - src/core/types.ts
+    - src/core/persona.ts
+    - src/core/digest.ts
+    - src/core/tool-policy.ts
+    agent: software-engineer
+  - id: persona_tool_expose.pi_extension
+    name: Native Pi 1.11+ Extension Runtime, Provenance, Freeze & Live RPC Smoke
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [PI-CAPABILITY] src/pi-extension.ts: add narrow structural typing for `getPendingNamespaces`
+      and `ToolInfo.parameters` guarded at runtime by `typeof api.getPendingNamespaces
+      === "function"` (keeping `devDependencies` pinned at `1.8.0` and zero Pi version-string
+      rejection).
+
+      - [PI-PROVENANCE] src/pi-extension.ts: implement derived two-rail provenance
+      (`exposed = visible \ baseline`, preserving `{ baseline, visible }` in `FleetBinding`,
+      `ReloadRecord` v1, and `larva-tool-baseline`/`LEGACY_TOOL_BASELINE` with zero
+      schema migration) plus transient `retiredExposed` guarding delayed `/reload`/`/tree`
+      native replay; preserve valid unregistered `baseline` names (filter `registered.has(name)`
+      only for `setActiveTools` target); never absorb `exposed` or `retiredExposed`
+      into `baseline`; rederive cleanly across persona switch, `larva:none`, `PersonaLease`
+      borrow/restore, `/tree`, denied/cancelled switches, and manual `tool_search`
+      overlap.
+
+      - [PI-WAIT-FREEZE] src/pi-extension.ts: implement unified 2-state `exposePhase:
+      "open" | "frozen"` (non-blocking `session_start`; `"open"` on `session_start`,
+      `session_tree`, session replacement, `agent_settled`—not `agent_end`—and committed
+      persona transitions; `"frozen"` only after declared pre-snapshot wait boundaries
+      `before_agent_start`, continuing `turn_end`, and continuing `agent_before_settle`—never
+      in mid-turn `tool_call` or `SessionAdapter.report`); share one `10,000 ms` `DEFAULT_EXPOSE_WAIT_MS`
+      budget raced with available `signal` and monotonic `exposeWaitEpoch`; emit sanitized
+      failure-only `reportPiOutcome` warnings (`redactCredentials` + `terminalText`,
+      `<= 256` code points, max once per boundary; silent on benign zero-match/absent
+      servers); while `"frozen"`, block late indirect promotions while applying revocations
+      immediately.
+
+      - [PI-COHERENCE] src/pi-extension.ts: track `projection.visible: ReadonlySet<string>`
+      alongside `declared` and `tools`; check `prior.declared ⊆ visible` and `prior.tools
+      ⊆ allowed` (+ `prior.managed`) in `before_provider_request`; return `{ action:
+      "stop" }` on `visible`/`allowedTools`/`managed` drift in `cache_warming_decision`;
+      keep `larva:resolve-system-prompt:v1` strictly read-only on committed view (`projection?.declared
+      ?? state.visible`).
+
+      - [PI-TESTS] tests/integration/pi-extension-surface.test.ts, tests/e2e/pi-rpc.test.ts
+      (and tests/unit/session-context.test.ts if needed): implement full §5.2 state-machine
+      integration suite and §5.3 unstubbed Native Pi 1.11 live RPC smoke tracer asserting
+      outbound provider `payload.tools` declarations on Turn 1, zero mid-run `toolsAdded`
+      delta across Turn 1 -> Turn 2, and clean removal after switching to a non-exposing
+      persona (hermetic temp dirs).
+
+
+      Implementation Notes (Non-Binding):
+
+      - Consume `selectExposedTools` and `selectPendingNamespacesForExpose` from `src/core/tool-policy.ts`;
+      do not duplicate pattern/schema logic in `src/pi-extension.ts`.
+
+      - `tests/e2e/fixture.ts` loads gitignored `dist/pi-extension.js`; run `npm run
+      build:dist` (NOT `npm run build`) before running targeted `tests/e2e/pi-rpc.test.ts`
+      so tracked `plugins/codex/` remains untouched in this parallel Wave 2 branch.
+
+
+      Boundary:
+
+      - Owner: software-engineer (isolated worktree, parallel with `persona_tool_expose.cli_docs`).
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "tests/unit/session-context.test.ts",
+      "tests/integration/pi-extension-surface.test.ts", "tests/e2e/pi-rpc.test.ts"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "plugins/codex/**"]
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; tracked
+      `plugins/codex/**`. Rollback: git worktree discard/revert.
+
+
+      Admit:
+
+      - Authority refs: design/persona-tool-exposure-spec.md (§1.2, §1.3, §3.2, §5.2,
+      §5.3), design/larva-0.9-architecture.md.
+
+      - Checks: `npm run typecheck && node --test tests/unit/session-context.test.ts
+      tests/integration/pi-extension-surface.test.ts && npm run build:dist && node
+      --test --test-name-pattern="expose" tests/e2e/pi-rpc.test.ts`.
+
+      - Depends on: `persona_tool_expose.core`.
+
+
+      Recovery:
+
+      - Reconcile locally inside worktree; if installed local `pi` binary lacks Pi
+      1.11 `getPendingNamespaces` or RPC smoke fails due to host harness gap, record
+      observed receipt and report `BLOCKED`.'
+    verification: npm run typecheck && node --test tests/unit/session-context.test.ts
+      tests/integration/pi-extension-surface.test.ts && npm run build:dist && node
+      --test --test-name-pattern="expose" tests/e2e/pi-rpc.test.ts
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - design/larva-0.9-architecture.md
+    - src/pi-extension.ts
+    - src/core/tool-policy.ts
+    depends_on:
+    - persona_tool_expose.core
+    agent: software-engineer
+  - id: persona_tool_expose.cli_docs
+    name: CLI fullPersona Output Parity & Architecture/Reference Documentation Sync
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [CLI-EXPOSE] src/surfaces/cli-commands.ts: update `fullPersona` (`larva persona
+      get`, `larva persona list --full`) to append `; exposed: <list>` to the `Tools
+      allowed: ...; denied: ...` line when `tools.expose` is non-empty, leaving output
+      byte-for-byte unchanged when absent or empty; preserve `--json` canonical `PersonaSpec`
+      emission and unchanged `PersonaSummary` (`larva persona list`).
+
+      - [CLI-TESTS] tests/unit/cli-and-doctor.test.ts: add hermetic CLI tests covering
+      `larva persona validate`, `put`, `get`, `list`, and `list --full` (human and
+      `--json`) for personas with and without `tools.expose`.
+
+      - [DOCS-SYNC] design/larva-0.9-architecture.md & docs/reference/{ARCHITECTURE,PI_AGENT_PERSONA_SWITCH_POLICY,PI_EXTENSION_ASYNC_SUBAGENTS}.md:
+      synchronize contract and runtime documentation with `PersonaSpec.tools.expose`,
+      canonical-omit `spec_digest` compatibility, monotonic policy composition, derived
+      two-rail provenance (`exposed = visible \ baseline`), 2-state `exposePhase`
+      readiness wait/freeze, declaration coherence fence, and the `0.13.0` release
+      line note in `design/larva-0.9-architecture.md`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - `cli-commands.ts:96-100` (`fullPersona`) is the sole human-readable rendering
+      site for `tools`; `PersonaSummary` surfaces (`mcp-tools`, `larva_personas`,
+      TUI selector, `doctor`) intentionally omit `tools`.
+
+      - Keep all documentation in English with generic examples; do not edit `package.json`,
+      `README.md`, or `plugins/codex/**` (owned by `persona_tool_expose.consolidate`).
+
+
+      Boundary:
+
+      - Owner: software-engineer (isolated worktree, parallel with `persona_tool_expose.pi_extension`).
+
+      - scope.allowed_paths: ["src/surfaces/cli-commands.ts", "tests/unit/cli-and-doctor.test.ts",
+      "design/larva-0.9-architecture.md", "docs/reference/ARCHITECTURE.md", "docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md",
+      "docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "plugins/codex/**"]
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; external
+      `agent-harness` repo (§4 out of scope). Rollback: git worktree discard/revert.
+
+
+      Admit:
+
+      - Authority refs: design/persona-tool-exposure-spec.md (§3.3), design/larva-0.9-architecture.md,
+      docs/reference/ARCHITECTURE.md, docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md,
+      docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md.
+
+      - Checks: `npm run typecheck && node --test tests/unit/cli-and-doctor.test.ts`.
+
+      - Depends on: `persona_tool_expose.core`.
+
+
+      Recovery:
+
+      - Reconcile locally inside worktree; report `BLOCKED` if an authority contradiction
+      is found between spec and architecture docs.'
+    verification: npm run typecheck && node --test tests/unit/cli-and-doctor.test.ts
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - design/larva-0.9-architecture.md
+    - src/surfaces/cli-commands.ts
+    - docs/reference/ARCHITECTURE.md
+    - docs/reference/PI_AGENT_PERSONA_SWITCH_POLICY.md
+    - docs/reference/PI_EXTENSION_ASYNC_SUBAGENTS.md
+    depends_on:
+    - persona_tool_expose.core
+    agent: software-engineer
+  - id: persona_tool_expose.consolidate
+    name: Version 0.13.0 Bump, Codex Plugin Build Parity & Full-Workspace Convergence
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [REL-VERSION] package.json, package-lock.json, README.md, plugins/codex/README.md:
+      bump `pi-larva` package version `0.12.0 -> 0.13.0` (`MINOR` compatible extension)
+      while keeping `devDependencies` exact pins (including `@earendil-works/pi-coding-agent`
+      and `@earendil-works/pi-tui` at `1.8.0`) untouched and zero runtime `dependencies`.
+
+      - [REL-BUILD] plugins/codex/**: run `npm run build` on the merged Wave 2 tree
+      to regenerate `dist/**`, `plugins/codex/dist/**`, and `plugins/codex/.codex-plugin/plugin.json`
+      (`0.13.0`), confirming `git diff --exit-code plugins/codex/` passes cleanly
+      after commit.
+
+      - [REL-CONVERGE] Run full-workspace convergence verification (`npm run typecheck
+      && npm test && npm run build && git diff --exit-code plugins/codex/`), resolving
+      any cross-branch seam or `[DEFER_TO_CONSOLIDATE]` integration issues before
+      handing off to `persona_tool_expose.gate`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - In `package-lock.json`, update only the root package `"version"` entries (lines
+      3 and 9) without running `npm install` or altering locked dependency versions.
+
+      - Keep `src/**` and `tests/**` untouched unless full-suite integration surfaces
+      a cross-branch seam defect between `pi_extension` and `cli_docs`.
+
+      - Verify `scripts/build.mjs` TUI-isolation and zero-runtime-dep checks pass
+      cleanly.
+
+
+      Boundary:
+
+      - Owner: software-engineer (isolated worktree, post-merge consolidation).
+
+      - scope.allowed_paths: ["package.json", "package-lock.json", "README.md", "plugins/codex/**",
+      "src/**", "tests/**", "contracts/**", "design/**", "docs/**"]
+
+      - scope.blocked_paths: ["plan.yaml"]
+
+      - Protected state: host `~/.larva` and `~/.pi/agent/settings.json`; external
+      `agent-harness` repo (§4 out of scope). Rollback: git worktree discard/revert.
+
+
+      Admit:
+
+      - Authority refs: design/persona-tool-exposure-spec.md (§3.3, §5.4), scripts/build.mjs,
+      package.json.
+
+      - Checks: `npm run typecheck && npm test && npm run build && git diff --exit-code
+      plugins/codex/`.
+
+      - Depends on: `persona_tool_expose.pi_extension`, `persona_tool_expose.cli_docs`.
+
+
+      Recovery:
+
+      - Fix cross-branch integration or build-parity regressions locally; stop and
+      report `BLOCKED` if an unresolvable host or spec contradiction blocks convergence.'
+    verification: npm run typecheck && npm test && npm run build && git diff --exit-code
+      plugins/codex/
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - package.json
+    - scripts/build.mjs
+    depends_on:
+    - persona_tool_expose.pi_extension
+    - persona_tool_expose.cli_docs
+    agent: software-engineer
+  - id: persona_tool_expose.gate
+    name: Independent FULL Acceptance Gate for PersonaSpec.tools.expose (0.13.0)
+    status: pending
+    description: 'step_type: gate
+
+      repo_change_policy: no_repo_change
+
+
+      Deliver:
+
+      - Independent `FULL` acceptance gate auditing the converged `persona_tool_expose`
+      (`pi-larva 0.13.0`) diff and verification receipts against `design/persona-tool-exposure-spec.md`
+      (§1–§3, §5), `design/larva-0.9-architecture.md`, and `contracts/persona_spec.schema.json`.
+
+      - Verify all hard invariants: (1) pure zero-I/O `src/core/**` and zero runtime
+      npm dependencies; (2) `@earendil-works/pi-tui` isolated to Pi UI/extension modules
+      and absent from `.mjs` bundles; (3) 100% legacy `spec_digest` backward compatibility
+      when `tools.expose` is absent or `[]`; (4) monotonic policy non-widening, recursive
+      schema declarability (`<= 64` depth, full-tree cycle check, `/^[a-zA-Z0-9_.-]{1,64}$/`
+      keys outside literal subtrees), and same-tool pending-namespace intersection;
+      (5) derived two-rail provenance (`exposed = visible \ baseline`, zero persisted
+      schema migration, `retiredExposed` delayed-replay guard, unregistered baseline
+      preservation), 2-state `exposePhase` (`open | frozen`) bounded wait/freeze and
+      failure-only sanitized warnings, `before_provider_request`/`cache_warming_decision`
+      name-set coherence fence, and read-only `larva:resolve-system-prompt:v1`; (6)
+      CLI `fullPersona`, architecture/reference docs, `0.13.0` version bump, and `plugins/codex/`
+      build parity; (7) passing hermetic §5.1 unit, §5.2 Pi extension integration,
+      and §5.3 unstubbed Native Pi 1.11 live RPC smoke tests; (8) zero §4 `agent-harness`
+      scope leakage.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Inspect `git diff ff24d11b..HEAD` across all touched production, schema, doc,
+      and test files plus fresh full-suite command receipts.
+
+
+      Boundary:
+
+      - Owner: gate-reviewer (read-only).
+
+      - scope.allowed_paths: []
+
+      - scope.blocked_paths: ["plan.yaml"]
+
+      - Material effects: none (read-only verification and gate report emission).
+      Rollback: not applicable.
+
+
+      Admit:
+
+      - Authority refs: design/persona-tool-exposure-spec.md, design/larva-0.9-architecture.md,
+      contracts/persona_spec.schema.json.
+
+      - Checks: verify `npm run typecheck`, `npm test`, `npm run build`, and `git
+      diff --exit-code plugins/codex/` on converged `HEAD`.
+
+      - Depends on: `persona_tool_expose.consolidate`.
+
+
+      Recovery:
+
+      - Emit `gate.report.v2` with exact blocking counterexamples on failure so the
+      Orchestrator can schedule a bounded repair step before re-gating.'
+    verification: npm run typecheck && npm test && npm run build && git diff --exit-code
+      plugins/codex/
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - design/larva-0.9-architecture.md
+    - contracts/persona_spec.schema.json
+    depends_on:
+    - persona_tool_expose.consolidate
+    agent: gate-reviewer
