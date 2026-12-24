@@ -169093,7 +169093,7 @@ phases:
       diff --exit-code plugins/codex/ (exit 0).'
   - id: persona_tool_expose.consolidate
     name: Version 0.13.0 Bump, Codex Plugin Build Parity & Full-Workspace Convergence
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169169,6 +169169,20 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-24T19:38:04.131767Z'
+    done_at: '2026-12-24T19:46:31.478409+00:00'
+    evidence: 'Merged commit 3f888e0036b5187aa57d97363a626c909d66ca13 onto main (ff-only
+      from 467c037874d001dbc077fb22df1e37b896329703). Changed files: README.md, package.json,
+      package-lock.json (root version entries lines 3 & 9 only; Pi devDependencies
+      pinned at 1.8.0 untouched), plugins/codex/.codex-plugin/plugin.json, plugins/codex/README.md,
+      plugins/codex/dist/mcp-server.mjs, plugins/codex/dist/pi-extension.js. Verification
+      on committed 3f888e00 (in isolated worktree): npm ci (exit 0); npm run typecheck
+      (exit 0); npm run build pre- and post-commit (exit 0); npm test (exit 0, 449
+      tests: 446 pass, 0 fail, 3 skipped, 0 cancelled, 0 todo, including live Pi 1.11.0
+      RPC expose smoke); git diff --exit-code plugins/codex/ (exit 0 post-commit rebuild);
+      git diff --check (exit 0); node scripts/build.mjs --check-only (exit 0); grep
+      -rlF --include=''*.mjs'' ''@earendil-works/pi-tui'' dist plugins/codex (exit
+      1, zero matches); package.json dependencies and optionalDependencies both absent.
+      No cross-branch seam defects surfaced; agent-harness (§4) untouched.'
   - id: persona_tool_expose.gate
     name: Independent FULL Acceptance Gate for PersonaSpec.tools.expose (0.13.0)
     status: pending
