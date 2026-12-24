@@ -95,8 +95,9 @@ function personaSummary(spec: PersonaSummary): string {
 
 function fullPersona(spec: PersonaSpec): string {
   const { id, model, thinking, spec_digest, description, tools, prompt } = spec;
+  const exposed = tools.expose?.length ? `; exposed: ${tools.expose.join(", ")}` : "";
   return `${id} (${spec_digest})\n${description}\nModel: ${model}; thinking: ${thinking}; can spawn: ${spawnText(spec)}`
-    + `\nTools allowed: ${tools.allow.join(", ") || "all"}; denied: ${tools.deny.join(", ") || "none"}\n\n${prompt}`;
+    + `\nTools allowed: ${tools.allow.join(", ") || "all"}; denied: ${tools.deny.join(", ") || "none"}${exposed}\n\n${prompt}`;
 }
 
 async function personaCommand(

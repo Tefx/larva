@@ -21,11 +21,21 @@ Managed state directories use mode `0700`; full output artifacts use mode `0600`
 
 A [PersonaSpec](../../contracts/persona_spec.schema.json) contains `id`, `description`, `prompt`, `model`, `thinking`, `can_spawn`, `tools`, and computed `spec_digest`. The input object is closed, all strings must be well-formed UTF-16, and IDs are lowercase ASCII kebab-case. Description and prompt normalize CRLF/CR to LF, trim surrounding whitespace, and must remain nonempty. The model is a literal `<provider>/<model_id>` route; static validation checks syntax, not installation or credentials.
 
-`thinking` defaults to `medium` and accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. `can_spawn` defaults to `false`; it accepts a boolean or an array of 1–100 unique persona IDs. `tools` defaults to empty `allow` and `deny` arrays. A pattern is an exact whitespace-free tool name or a nonempty name prefix followed by one `*`; duplicates within either array are invalid.
+`thinking` defaults to `medium` and accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. `can_spawn` defaults to `false`; it accepts a boolean or an array of 1–100 unique persona IDs. The closed `tools` object defaults to empty `allow` and `deny` arrays and accepts optional `expose` starting in `0.13.0`. All three use the same pattern grammar (`^[^\s*]+\*?$`): an exact whitespace-free name or a nonempty prefix followed by one `*`. Bare `*`, internal wildcards, empty entries, and duplicates within an array are invalid. Overlap between arrays is allowed; `expose` cannot override a denial.
 
 Markdown puts the prompt in the body and the other authored fields in YAML frontmatter. Frontmatter accepts YAML 1.2 Core/JSON values; directives, anchors, aliases, tags outside that schema, merge keys, duplicate map keys, and `spec_digest` are rejected. JSON puts the prompt in a field and may include a digest, which must match the computed value. For any named input, the filename stem must be a valid persona ID; it supplies an omitted Markdown `id`, and any explicit `id` must match it. Standard input requires an explicit `id`; leading `{` after whitespace selects JSON, otherwise Markdown is expected.
 
-Equivalent Markdown and JSON normalize to the same object and `sha256:<64-hex>` digest. The digest covers compact key-sorted UTF-8 JSON of the canonical fields other than the digest, after defaults and lexicographic sorting of the tool arrays and any spawn allowlist. Coexisting `.md` and `.json` for an ID are a conflict, not two variants.
+Equivalent Markdown and JSON normalize to the same object and `sha256:<64-hex>` digest. The digest covers compact key-sorted UTF-8 JSON of the canonical fields other than the digest, after defaults and lexicographic sorting (UTF-16 code-unit order) of the tool arrays and any spawn allowlist. Omitted and empty `expose` are both omitted from the canonical object, preserving the exact `0.12.0` digest. Nonempty `expose` is sorted and included in the digest. Coexisting `.md` and `.json` for an ID are a conflict, not two variants.
+
+Human `larva persona get` and `larva persona list --full` append `; exposed: <list>` to the tools line only when `expose` is nonempty. Full JSON output retains the canonical `PersonaSpec`; summary output omits `tools` in both formats.
+
+## Native Pi tool declaration
+
+`tools.expose` requests upfront declaration of matching registered `deferred` or `codemode` tools, not execution permission. Persona allow, deny, and structural restrictions still narrow the target, and Pi retains host admission. A candidate schema must pass recursive cycle and depth checks (maximum `64`); property keys must match `/^[a-zA-Z0-9_.-]{1,64}$/` outside literal subtrees.
+
+Larva derives `exposed = visible \ baseline` from host-admitted active tools. It retains the existing `{ baseline, visible }` persistence and reload schema; unregistered baseline names stay in `baseline`, and transient `retiredExposed` keeps delayed native replay from turning old exposure-only tools into manual selections.
+
+The [native Pi switch lifecycle](PI_AGENT_PERSONA_SWITCH_POLICY.md#tool-pre-exposure) defines the `open | frozen` phase, the shared `10,000 ms` pre-snapshot wait, and failure-only sanitized warnings. `before_provider_request` fences stale declarations and callable authority, `cache_warming_decision` requests a stop on name-set or managed-prompt drift, and `larva:resolve-system-prompt:v1` reads the committed view without waiting or activating tools.
 
 ## Store and runtime ownership
 

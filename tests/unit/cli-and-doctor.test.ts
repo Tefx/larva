@@ -162,6 +162,66 @@ test("persona CLI renders human output and sorts query matches by ID rather than
   });
 });
 
+test("persona CLI shows only nonempty exposure in full views and keeps summaries unchanged", async () => {
+  await fixture(async ({ env }) => {
+    const alice = persona("alice");
+    const options = (spec: unknown): DispatchOptions => ({ stdin: stdin(JSON.stringify(spec)) });
+    const get = ["persona", "get", "alice"];
+    const list = ["persona", "list"];
+    const validate = ["persona", "validate", "-"];
+    const put = ["persona", "put", "-"];
+    let legacy: PersonaSpec | undefined;
+    for (const [authored, tools, toolsLine] of [
+      [alice, { allow: [], deny: [] }, "Tools allowed: all; denied: none"],
+      [{ ...alice, tools: { expose: [] } }, { allow: [], deny: [] }, "Tools allowed: all; denied: none"],
+      [
+        { ...alice, tools: { allow: ["mcp__notes__*"], deny: ["mcp__notes__write"], expose: ["mcp__notes__write", "mcp__notes__read*"] } },
+        { allow: ["mcp__notes__*"], deny: ["mcp__notes__write"], expose: ["mcp__notes__read*", "mcp__notes__write"] },
+        "Tools allowed: mcp__notes__*; denied: mcp__notes__write; exposed: mcp__notes__read*, mcp__notes__write",
+      ],
+    ] as const) {
+      assert.deepEqual(await invoke(validate, env, options(authored)), {
+        exit: 0, stdout: "Validated 1 persona(s).\nalice\n", stderr: "",
+      });
+      const [canonical] = await success<PersonaSpec[]>(validate, env, options(authored));
+      const { spec_digest } = canonical;
+      assert.match(spec_digest, /^sha256:[0-9a-f]{64}$/);
+      const summary = { id: alice.id, description: alice.description, model: alice.model, thinking: "medium", can_spawn: false, spec_digest };
+      assert.deepEqual(canonical, { ...summary, prompt: alice.prompt, tools });
+      if (!("expose" in tools)) {
+        legacy ??= canonical;
+        assert.deepEqual(canonical, legacy);
+      }
+
+      assert.deepEqual(await invoke(put, env, options(authored)), {
+        exit: 0, stdout: "Installed: alice\nPruned: none\n", stderr: "",
+      });
+      assert.deepEqual(await success(put, env, options(authored)), { committed_ids: ["alice"], pruned_ids: [] });
+      const fullText = `alice (${spec_digest})\n${alice.description}\nModel: ${baseModel}; thinking: medium; can spawn: no\n${toolsLine}\n\n${alice.prompt}\n`;
+      for (const args of [get, [...list, "--full"]]) {
+        assert.deepEqual(await invoke(args, env), { exit: 0, stdout: fullText, stderr: "" });
+      }
+      assert.deepEqual(await success(get, env), canonical);
+      assert.deepEqual(await success([...list, "--full"], env), [canonical]);
+      assert.deepEqual(await invoke(list, env), {
+        exit: 0, stdout: `ID\tMODEL\tTHINKING\tCAN SPAWN\tDESCRIPTION\nalice\t${baseModel}\tmedium\tno\t${alice.description}\n`, stderr: "",
+      });
+      assert.deepEqual(await success(list, env), [summary]);
+    }
+
+    const installed = await success(get, env);
+    const invalid = { ...alice, tools: { expose: ["*"] } };
+    for (const args of [validate, put]) {
+      assert.deepEqual(await invoke(args, env, options(invalid)), {
+        exit: 1, stdout: "", stderr: "LARVA_PERSONA_INVALID: tools.expose contains an invalid entry.\n",
+      });
+      assert.equal((await failure(args, env, 1, "LARVA_PERSONA_INVALID", options(invalid))).message,
+        "tools.expose contains an invalid entry.");
+    }
+    assert.deepEqual(await success(get, env), installed);
+  });
+});
+
 test("persona puts and reads accept exactly 1 MiB and reject oversized persona files before commit", async () => {
   await fixture(async ({ root, home, env }) => {
     const input = join(root, "alice.json");
