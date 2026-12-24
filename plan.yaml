@@ -169093,7 +169093,7 @@ phases:
       diff --exit-code plugins/codex/ (exit 0).'
   - id: persona_tool_expose.consolidate
     name: Version 0.13.0 Bump, Codex Plugin Build Parity & Full-Workspace Convergence
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169167,6 +169167,8 @@ phases:
     - persona_tool_expose.pi_extension
     - persona_tool_expose.cli_docs
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-24T19:38:04.131767Z'
   - id: persona_tool_expose.gate
     name: Independent FULL Acceptance Gate for PersonaSpec.tools.expose (0.13.0)
     status: pending
