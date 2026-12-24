@@ -168876,7 +168876,7 @@ phases:
       spec verbatim; noted for Wave 2 / final receipt.'
   - id: persona_tool_expose.pi_extension
     name: Native Pi 1.11+ Extension Runtime, Provenance, Freeze & Live RPC Smoke
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168979,6 +168979,27 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-24T19:25:58.829161Z'
+    done_at: '2026-12-24T19:37:55.263299+00:00'
+    evidence: 'Merged rebased commit 37341c8fc903527c236bf999d3a80d084543eac7 onto
+      main (originally 2c650172e9af545c6dd9ffbde9a8ba12c6cc95bb; rebased cleanly onto
+      disjoint cli_docs/vectl commits at 86a02741). Changed files: src/pi-extension.ts,
+      tests/integration/pi-extension-surface.test.ts, tests/e2e/pi-rpc.test.ts. Implemented
+      narrow structural typing for getPendingNamespaces and ToolInfo.parameters (devDependencies
+      pinned at 1.8.0, runtime capability guard), derived two-rail provenance (exposed
+      = visible \ baseline, zero schema migration, transient retiredExposed delayed-replay
+      guard, unregistered baseline preservation), 2-state exposePhase (open | frozen,
+      non-blocking session_start, shared 10,000 ms DEFAULT_EXPOSE_WAIT_MS budget with
+      AbortSignal + exposeWaitEpoch, sanitized <=256-code-point failure-only warnings,
+      frozen late-arrival blocking with immediate revocations), projection.visible
+      coherence fence in before_provider_request and cache_warming_decision, and read-only
+      larva:resolve-system-prompt:v1. Verification (in isolated worktree on pre-rebase
+      2c650172 with disjoint main commits): npm ci (exit 0, 138 packages); npm run
+      typecheck (exit 0); node --test tests/unit/session-context.test.ts tests/integration/pi-extension-surface.test.ts
+      (exit 0, 102/102 pass); npm run build:dist (exit 0); node --test --test-name-pattern=''expose''
+      tests/e2e/pi-rpc.test.ts (exit 0, 1/1 pass on live Pi 1.11.0 verifying Turn
+      1 outbound payload.tools, zero Turn 2 toolsAdded delta, post-switch removal,
+      and --exclude-tools authority); git diff --exit-code plugins/codex/ && git diff
+      --check (exit 0). Full merged-tree verification runs next in persona_tool_expose.consolidate.'
   - id: persona_tool_expose.cli_docs
     name: CLI fullPersona Output Parity & Architecture/Reference Documentation Sync
     status: done
