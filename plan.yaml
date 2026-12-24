@@ -169185,7 +169185,7 @@ phases:
       No cross-branch seam defects surfaced; agent-harness (§4) untouched.'
   - id: persona_tool_expose.gate
     name: Independent FULL Acceptance Gate for PersonaSpec.tools.expose (0.13.0)
-    status: pending
+    status: claimed
     description: 'step_type: gate
 
       repo_change_policy: no_repo_change
@@ -169256,3 +169256,5 @@ phases:
     depends_on:
     - persona_tool_expose.consolidate
     agent: gate-reviewer
+    claimed_by: gate-reviewer
+    claimed_at: '2026-12-24T19:46:35.887394Z'
