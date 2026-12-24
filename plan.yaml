@@ -168761,7 +168761,7 @@ phases:
   steps:
   - id: persona_tool_expose.core
     name: Pure Core Schema, Canonical Digest & Tool-Exposure Policy Algebra
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168856,6 +168856,24 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-24T19:21:22.655786Z'
+    done_at: '2026-12-24T19:25:51.383105+00:00'
+    evidence: 'Merged commit 51c3033f80287e046b0da325275a07752e0b8056 onto main (ff-only
+      from c73b3b26723bcf5f9305d18d342754c4c5fcdd1f). Changed files: contracts/persona_spec.schema.json,
+      src/core/{types,persona,digest,tool-policy}.ts, tests/unit/{foundation-schema,core-persona,core-routing-policy}.test.ts.
+      Implemented pure zero-I/O tools.expose schema admission, MD/JSON parser parity,
+      canonical-omit spec_digest compatibility, isDeclarableToolSchema (depth <= 64,
+      ancestor-path cycle check, property key regex outside literal subtrees), selectExposedTools
+      (indirect deferred/codemode only, monotonic composeToolPolicy intersection,
+      unregistered baseline preservation), and selectPendingNamespacesForExpose (wait-only,
+      exact/prefix same-tool allow/deny intersection, ns.length > 40 mcp__ fallback).
+      Verification (in isolated worktree): npm ci (exit 0; 138 packages); npm run
+      typecheck (exit 0); node --test tests/unit/foundation-schema.test.ts tests/unit/core-persona.test.ts
+      tests/unit/core-routing-policy.test.ts (exit 0, 56/56 pass); npm run build --
+      --dist-only (exit 0); git diff --check && git diff --exit-code plugins/codex/
+      (exit 0). Observed non-blocking spec edge case: for ns.length > 40 with expose=[''mcp__*'']
+      and an exact allow for a hash-shortened tool name, the binding prefix-domain
+      formula skips waiting (tool still promotes once registered). Followed binding
+      spec verbatim; noted for Wave 2 / final receipt.'
   - id: persona_tool_expose.pi_extension
     name: Native Pi 1.11+ Extension Runtime, Provenance, Freeze & Live RPC Smoke
     status: pending
