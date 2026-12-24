@@ -13,10 +13,13 @@ import {
   BASE_PI_AGENT_DIR_ENV, assertContainedRealpath, classifySubagentArtifactPath, getLarvaHomePaths, isLexicallyContained, modelMapProfilePath,
   resolveBasePiAgentDir, resolveContainedPath, resolveExtensionSources, resolveLarvaHome,
 } from "../../src/core/paths.ts";
+import { parsePersonaInput } from "../../src/core/persona.ts";
 import { isRecord } from "../../src/core/predicates.ts";
 import { assertCanSpawnTarget, evaluateEffectiveCanSpawn } from "../../src/core/spawn-policy.ts";
-import { composeToolPolicy, evaluateToolInvocation, SPAWN_TOOLS } from "../../src/core/tool-policy.ts";
-import type { CanSpawn } from "../../src/core/types.ts";
+import {
+  composeToolPolicy, evaluateToolInvocation, isDeclarableToolSchema, selectExposedTools, selectPendingNamespacesForExpose, SPAWN_TOOLS,
+} from "../../src/core/tool-policy.ts";
+import type { CanSpawn, ToolPolicy } from "../../src/core/types.ts";
 import { diskModelMapReader, loadDiskModelMap } from "../../src/store/model-map.ts";
 import { registerPiTools } from "../../src/surfaces/pi-tools.ts";
 import { PARENT_UPLINK_STATUS_KEY } from "../../src/runtime/settlement-barrier.ts";
@@ -363,6 +366,124 @@ test("native tool visibility and stale invocations share the ordered policy", ()
   expectDenial("larva_subagent_status", { ...base, effectiveCanSpawn: false }, "LARVA_TOOL_DENIED");
   assert.deepEqual(evaluateToolInvocation(switchTool, baseline, { ...base, activePersona: null, effectiveCanSpawn: false }),
     { action: "allow" });
+});
+
+test("tool schemas validate property maps but not names inside literal values", () => {
+  assert.equal(isDeclarableToolSchema(undefined), true);
+  const literal = { properties: { "$vectorSearch": { "StartTime<": 0 } } };
+  const leaf = { type: "string", const: literal, enum: [literal], default: literal, examples: [literal] };
+  assert.equal(isDeclarableToolSchema({ properties: {
+    "A-z_0.1": leaf, ["x".repeat(64)]: leaf, nested: { items: [{ properties: { default: leaf, properties: leaf } }] },
+  } }), true);
+  for (const key of ["$vectorSearch", "StartTime<", "", "x".repeat(65)]) {
+    const invalid = { properties: { [key]: { type: "string" } } };
+    assert.equal(isDeclarableToolSchema({ allOf: [{ properties: { default: invalid } }] }), false, key);
+    assert.equal(isDeclarableToolSchema({ $defs: { examples: invalid } }), false, key);
+  }
+});
+
+test("tool schema cycle and depth checks include arrays and literal values", () => {
+  const cycle: { self?: unknown } = {};
+  cycle.self = cycle;
+  const arrayCycle: unknown[] = [];
+  arrayCycle.push(arrayCycle);
+  for (const schema of [cycle, { default: cycle }, { examples: arrayCycle }, { const: cycle }, { enum: [cycle] }]) {
+    assert.equal(isDeclarableToolSchema(schema), false);
+  }
+  let depth64: unknown = {};
+  for (let i = 0; i < 64; i++) depth64 = [depth64];
+  assert.equal(isDeclarableToolSchema(depth64), true);
+  for (const schema of [{ items: depth64 }, { default: depth64 }, { examples: depth64 }]) {
+    assert.equal(isDeclarableToolSchema(schema), false);
+  }
+});
+
+test("parsed exposure survives canonical round-trip and requests only policy-eligible indirect tools", () => {
+  const parsed = parsePersonaInput(`---
+id: sampler
+description: Reads entries.
+model: provider/model
+tools:
+  expose: ['mcp__sample__*', 'larva_*']
+  allow: ['mcp__sample__read*', 'larva_*', read]
+  deny: [mcp__sample__read_private]
+---
+Read entries.`);
+  const activePersona = parsePersonaInput(JSON.stringify(parsed));
+  assert.deepEqual(activePersona, parsed);
+  const context = { activePersona, isLaunchedChild: false, switchMode: "manual", effectiveCanSpawn: false } as const;
+  const prefix = "mcp__sample__";
+  const publicRead = `${prefix}read_public`;
+  const secondRead = `${prefix}read_second`;
+  const baseline = Object.freeze(["read", `${prefix}read_pending`, secondRead]);
+  const descriptors = [
+    { name: publicRead, exposure: "codemode" },
+    { name: `${prefix}read_private`, exposure: "deferred" },
+    { name: `${prefix}read_bad`, exposure: "deferred", parameters: { properties: { "$vectorSearch": {} } } },
+    { name: secondRead, exposure: "deferred", parameters: { properties: { key: { type: "string" } } } },
+    ...["hidden", "direct", "future", undefined].map(exposure => ({ name: `${prefix}read_${exposure}`, exposure })),
+    ...[`${prefix}write`, "larva_parent", "larva_persona_switch", "larva_subagent"].map(name => ({ name, exposure: "deferred" })),
+    { name: "read", exposure: "direct" },
+  ];
+  assert.deepEqual(selectPendingNamespacesForExpose(["mcp__other", "mcp__sample"], activePersona.tools), ["mcp__sample"]);
+  assert.deepEqual(selectExposedTools(descriptors, baseline, context), {
+    eligibleExposed: [publicRead, secondRead], activeNames: ["read", secondRead, publicRead],
+  });
+  assert.deepEqual(selectExposedTools(descriptors, baseline, { ...context, activePersona: null }), {
+    eligibleExposed: [], activeNames: ["read", secondRead],
+  });
+  assert.deepEqual(selectExposedTools([...descriptors, { name: baseline[1]!, exposure: "direct" }], baseline, context), {
+    eligibleExposed: [publicRead, secondRead], activeNames: [...baseline, publicRead],
+  });
+  assert.deepEqual(selectExposedTools(descriptors, [], { ...context, isLaunchedChild: true, switchMode: "free" }).eligibleExposed,
+    [publicRead, secondRead, "larva_parent"]);
+});
+
+test("pending namespaces intersect exposure, allow and deny for the same potential tool", () => {
+  const ns = "mcp__sample";
+  const prefix = `${ns}__`;
+  const read = `${prefix}read`;
+  const cases: [ToolPolicy, boolean][] = [
+    [{ allow: [], deny: [] }, false],
+    [{ expose: [], allow: [], deny: [] }, false],
+    [{ expose: [prefix], allow: [], deny: [] }, false],
+    [{ expose: [read], allow: [], deny: [] }, true],
+    [{ expose: [read], allow: [`${prefix}write`], deny: [] }, false],
+    [{ expose: [read], allow: [`${prefix}*`], deny: [read] }, false],
+    [{ expose: [read, `${prefix}write`], allow: [read], deny: [read] }, false],
+    [{ expose: ["mcp__*"], allow: [read], deny: [] }, true],
+    [{ expose: [`${prefix}*`], allow: [], deny: ["mcp__sample*"] }, false],
+    [{ expose: [`${prefix}*`], allow: [], deny: [read] }, true],
+    [{ expose: [`${prefix}*`], allow: [read], deny: [read] }, false],
+    [{ expose: [`${prefix}*`], allow: [read], deny: [`${prefix}r*`] }, false],
+    [{ expose: [`${prefix}*`], allow: [`${prefix}r*`], deny: [`${prefix}r*`] }, false],
+    [{ expose: [`${prefix}r*`], allow: ["mcp__*"], deny: [`${prefix}read*`] }, true],
+    [{ expose: [`${prefix}r*`], allow: [`${prefix}read*`], deny: [`${prefix}r*`] }, false],
+    [{ expose: [`${prefix}*`], allow: [`${prefix}r*`, `${prefix}write`], deny: [`${prefix}r*`] }, true],
+  ];
+  for (const [policy, selected] of cases) {
+    assert.deepEqual(selectPendingNamespacesForExpose(["", ns], policy), selected ? [ns] : [], JSON.stringify(policy));
+  }
+});
+
+test("pending namespace fallback is MCP-only above 40 characters and still policy-filtered", () => {
+  const short = `mcp__${"x".repeat(35)}`;
+  const long = `${short}x`;
+  const tool = "mcp__shortened__read";
+  for (const expose of [[tool], ["mcp__shortened*"], ["mcp*"]]) {
+    assert.deepEqual(selectPendingNamespacesForExpose(["", short, long], { expose, allow: [], deny: [] }),
+      expose[0] === "mcp*" ? [short, long] : [long]);
+  }
+  for (const [expose, allow, deny, selected] of [
+    [[tool], [tool], [], true],
+    [[tool], [tool], ["mcp__shortened*"], false],
+    [[tool], [`${long}__*`], [], false],
+    [["mcp__shortened*"], [], ["mcp__*"], false],
+    [["other*"], [], [], false],
+  ] as const) {
+    assert.deepEqual(selectPendingNamespacesForExpose([long], { expose: [...expose], allow: [...allow], deny: [...deny] }),
+      selected ? [long] : []);
+  }
 });
 
 test("parent uplink is child-only, bypasses allow but not deny, and needs no spawn authority", async () => {

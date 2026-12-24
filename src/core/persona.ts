@@ -74,15 +74,15 @@ function parse(text: string, format: PersonaInputFormat, stem?: string): Persona
     spawn = uniqueStrings(can_spawn, "can_spawn", isValidPersonaId);
   }
 
-  const policy = tools === undefined ? undefined : closedObject(tools, "tools", ["allow", "deny"]);
-  const patterns = (key: "allow" | "deny") => policy && Object.hasOwn(policy, key)
+  const policy = tools === undefined ? undefined : closedObject(tools, "tools", ["allow", "deny", "expose"]);
+  const patterns = (key: "allow" | "deny" | "expose") => policy && Object.hasOwn(policy, key)
     ? uniqueStrings(policy[key], `tools.${key}`, entry => toolPattern.test(entry))
     : undefined;
   const spec = canonicalizePersona({
     id, model, thinking, can_spawn: spawn,
     description: normalizeText(description, "description"),
     prompt: normalizeText(md ? md.body : fields.prompt, "prompt"),
-    tools: { allow: patterns("allow"), deny: patterns("deny") },
+    tools: { allow: patterns("allow"), deny: patterns("deny"), expose: patterns("expose") },
   });
   if (Object.hasOwn(fields, "spec_digest") && spec_digest !== spec.spec_digest) {
     invalid("spec_digest does not match the computed persona digest.");

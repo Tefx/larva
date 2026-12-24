@@ -8,7 +8,7 @@ declare global {
 
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export type CanSpawn = boolean | string[];
-export type ToolPolicy = { allow: string[]; deny: string[] };
+export type ToolPolicy = { allow: string[]; deny: string[]; expose?: string[] };
 export type PersonaInputFormat = "md" | "json";
 
 /** Canonical output after normalization, defaulting, and digest verification. */

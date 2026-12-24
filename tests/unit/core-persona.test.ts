@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
@@ -53,11 +54,30 @@ test("canonical Markdown and JSON round-trip through the same normalized spec an
   assert.deepEqual(input.tools, { deny: ["write*", "delete"], allow: ["search*", "read"] });
 });
 
+test("exposure round-trips with lexical tool keys and UTF-16 pattern ordering", () => {
+  const tools = { expose: ["\uE000", "🔎*", "read*", "read"], deny: ["read"], allow: ["read*"] };
+  const spec = parsePersonaInput(json({ tools }));
+  const markdown = md([`id: ${minimal.id}`, basicHeader, `tools: ${JSON.stringify(tools)}`].join("\n"));
+  assert.deepEqual(parsePersonaInput(markdown), spec);
+  assert.deepEqual(parsePersonaInput(JSON.stringify(spec)), spec);
+  assert.equal(validate(spec), true, JSON.stringify(validate.errors));
+  assert.deepEqual(Object.keys(spec.tools), ["allow", "deny", "expose"]);
+  assert.deepEqual(spec.tools.expose, ["read", "read*", "🔎*", "\uE000"]);
+  const { spec_digest, ...canonical } = spec;
+  assert.equal(spec_digest, `sha256:${createHash("sha256").update(JSON.stringify(canonical)).digest("hex")}`);
+  assert.notEqual(spec_digest, parsePersonaInput(json({ tools: { allow: tools.allow, deny: tools.deny } })).spec_digest);
+});
+
 test("digest defaults match their explicit forms and supplied digests are verified", () => {
   const defaults = parsePersonaInput(json());
   assert.equal(defaults.thinking, "medium");
   assert.equal(defaults.can_spawn, false);
   assert.deepEqual(defaults.tools, { allow: [], deny: [] });
+  assert.equal(defaults.spec_digest, "sha256:7bcb3d4cbe26f48664df32090d9a54fd3021d3cc8e11dc1652df12ef2c145501");
+  const { spec_digest } = defaults;
+  assert.equal(JSON.stringify(parsePersonaInput(json({ tools: { expose: [] }, spec_digest }))), JSON.stringify(defaults));
+  assert.equal(JSON.stringify(parsePersonaInput(md(`id: ${minimal.id}\n${basicHeader}\ntools: { expose: [] }`))),
+    JSON.stringify(defaults));
   assert.equal(validate(defaults), true, JSON.stringify(validate.errors));
   assert.deepEqual(parsePersonaInput(json({ thinking: "medium", can_spawn: false, tools: {} })), defaults);
   assert.deepEqual(parsePersonaInput(json({ spec_digest: defaults.spec_digest })), defaults);
@@ -285,9 +305,13 @@ test("can_spawn, tool patterns, and thinking enforce strict domains and cardinal
   }
   assert.deepEqual(parsePersonaInput(json({ tools: { allow: ["read*", "read"], deny: ["read"] } })).tools,
     { allow: ["read", "read*"], deny: ["read"] });
-  for (const key of ["allow", "deny"]) {
-    for (const patterns of [["a", "a"], [""], ["*"], ["**"], ["a**"], ["a*b"], ["read\nx"], ["a "], [1], "read", null]) {
-      invalid(() => parsePersonaInput(json({ tools: { [key]: patterns } })), `${key}: ${JSON.stringify(patterns)}`);
+  for (const key of ["allow", "deny", "expose"]) {
+    for (const patterns of [["a", "a"], [""], ["*"], ["**"], ["a**"], ["a*b"], ["read\nx"], ["a "],
+      ["a\uD800"], [1], "read", null]) {
+      const tools = { [key]: patterns };
+      const context = JSON.stringify(tools);
+      invalid(() => parsePersonaInput(json({ tools })), context);
+      invalid(() => parsePersonaInput(md(`id: ${minimal.id}\n${basicHeader}\ntools: ${context}`)), context);
     }
   }
   for (const thinking of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {

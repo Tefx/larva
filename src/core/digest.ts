@@ -16,7 +16,11 @@ export function canonicalizePersona(fields: PersonaFields): PersonaSpec {
     model,
     prompt,
     thinking,
-    tools: { allow: [...(tools?.allow ?? [])].sort(), deny: [...(tools?.deny ?? [])].sort() },
+    tools: {
+      allow: [...(tools?.allow ?? [])].sort(),
+      deny: [...(tools?.deny ?? [])].sort(),
+      ...(tools?.expose?.length ? { expose: [...tools.expose].sort() } : {}),
+    },
   };
   const hex = createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
   return { ...canonical, spec_digest: `sha256:${hex}` };

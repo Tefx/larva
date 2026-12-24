@@ -52,6 +52,9 @@ test("Draft 2020-12 admits minimal and canonical personas at all seven thinking 
   for (const invalid of [undefined, 0, "MAX", "medium ", "ultra"]) assert.equal(isThinkingLevel(invalid), false);
   accept({ ...required, can_spawn: true, tools: {} });
   accept({ ...required, can_spawn: false, tools: { deny: [] } });
+  for (const policy of [{}, { allow: ["read"] }, { deny: ["read"] }, { allow: ["read"], deny: ["read"] }]) {
+    for (const expose of [[], ["read", "mcp__example__*"]]) accept({ ...required, tools: { ...policy, expose } });
+  }
   accept({ ...required, can_spawn: Array.from({ length: 100 }, (_, i) => `agent-${i}`) });
 });
 
@@ -76,13 +79,13 @@ test("persona admission rejects malformed model routes, tool patterns, and diges
   for (const model of ["", "provider", "/model", "provider/", "with space/model", "provider/model\n", "provider/ model", null]) {
     reject({ ...required, model });
   }
-  for (const invalid of ["", "*", "read**", "read*more", "read tool", "read\n", "*read"]) {
-    reject({ ...required, tools: { allow: [invalid] } });
-    reject({ ...required, tools: { deny: [invalid] } });
+  for (const field of ["allow", "deny", "expose"]) {
+    for (const patterns of [[""], ["*"], ["read**"], ["read*more"], ["read tool"], ["read\n"], ["*read"],
+      ["read", "read"], ["read\uD800"], [1], "read", null]) {
+      reject({ ...required, tools: { [field]: patterns } });
+    }
   }
-  reject({ ...required, tools: { allow: ["read", "read"] } });
-  reject({ ...required, tools: { deny: ["read", "read"] } });
-  reject({ ...required, tools: { unknown: [] } });
+  reject({ ...required, tools: { expose: ["read"], unknown: [] } });
   for (const spec_digest of ["", "sha256:abcd", `sha256:${"A".repeat(64)}`, `md5:${"a".repeat(64)}`, `sha256:${"a".repeat(64)}\n`]) {
     reject({ ...required, spec_digest });
   }
