@@ -169378,7 +169378,7 @@ phases:
       0).'
   - id: persona_tool_expose.repair_2
     name: Repair Retired-Exposure Pruning Across System Loadouts & Context Freeze
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169477,3 +169477,19 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-24T20:20:02.364345Z'
+    done_at: '2026-12-24T20:27:18.564661+00:00'
+    evidence: 'Merged commit 5ce3a80c87c4ffb23a8c36427d84df3664e7c02e onto main (ff-only
+      from 2a7024654f7d5490d6ab51ab9ce84c658f62fffd). Changed files: src/pi-extension.ts,
+      tests/integration/pi-extension-surface.test.ts, tests/e2e/pi-rpc.test.ts, plugins/codex/dist/pi-extension.js.
+      Implemented both Tier 2 Architect refinements (Personal:sig_782dd9b7a12f43498a32b05c2b3ca053):
+      chronological single-pass readToolReplay pruning retired to retired ∩ nativeDeclared
+      on each system message (remove-then-add order matching system-prompt.ts), and
+      state.retiredExposed.clear() in context_with_system immediately after refreshTools(state)
+      completes with state === live (mirroring Pi''s _pendingToolNames.clear() boundary).
+      Zero schema migration on FleetBinding, ReloadRecord v1, or larva-tool-baseline.
+      Verification on committed 5ce3a80c (in isolated worktree): npm ci (exit 0);
+      npm run typecheck (exit 0); npm run build pre- and post-commit (exit 0); npm
+      test (exit 0, 457 tests: 454 pass, 3 Chromium skips, 0 fail, 0 cancelled, including
+      both native Pi 1.11.0 tool_search counterexamples and cold resume after search);
+      git diff --exit-code plugins/codex/ && git diff --check (exit 0); cmp dist/pi-extension.js
+      plugins/codex/dist/pi-extension.js (exit 0).'
