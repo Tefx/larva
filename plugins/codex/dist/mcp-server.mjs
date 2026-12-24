@@ -8519,7 +8519,11 @@ function canonicalizePersona(fields) {
     model,
     prompt,
     thinking,
-    tools: { allow: [...tools?.allow ?? []].sort(), deny: [...tools?.deny ?? []].sort() }
+    tools: {
+      allow: [...tools?.allow ?? []].sort(),
+      deny: [...tools?.deny ?? []].sort(),
+      ...tools?.expose?.length ? { expose: [...tools.expose].sort() } : {}
+    }
   };
   const hex = createHash2("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
   return { ...canonical, spec_digest: `sha256:${hex}` };
@@ -8623,7 +8627,7 @@ function parse(text2, format, stem) {
     }
     spawn2 = uniqueStrings(can_spawn, "can_spawn", isValidPersonaId);
   }
-  const policy = tools === void 0 ? void 0 : closedObject(tools, "tools", ["allow", "deny"]);
+  const policy = tools === void 0 ? void 0 : closedObject(tools, "tools", ["allow", "deny", "expose"]);
   const patterns = (key) => policy && Object.hasOwn(policy, key) ? uniqueStrings(policy[key], `tools.${key}`, (entry) => toolPattern.test(entry)) : void 0;
   const spec = canonicalizePersona({
     id,
@@ -8632,7 +8636,7 @@ function parse(text2, format, stem) {
     can_spawn: spawn2,
     description: normalizeText(description, "description"),
     prompt: normalizeText(md ? md.body : fields.prompt, "prompt"),
-    tools: { allow: patterns("allow"), deny: patterns("deny") }
+    tools: { allow: patterns("allow"), deny: patterns("deny"), expose: patterns("expose") }
   });
   if (Object.hasOwn(fields, "spec_digest") && spec_digest !== spec.spec_digest) {
     invalid4("spec_digest does not match the computed persona digest.");
@@ -11805,7 +11809,7 @@ import { join as join13 } from "node:path";
 
 // src/surfaces/cli-commands.ts
 async function packageVersion() {
-  if (true) return "0.12.0";
+  if (true) return "0.13.0";
   const manifest = JSON.parse(await readFile2(new URL("../../package.json", import.meta.url), "utf8"));
   if (manifest !== null && typeof manifest === "object" && "version" in manifest && typeof manifest.version === "string") {
     return manifest.version;

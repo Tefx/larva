@@ -7420,8 +7420,8 @@ function terminalOutputSettled(row) {
   return isTerminal(row.status) && row.output_state !== "pending";
 }
 function waitReady(rows2, mode, requireOutput) {
-  const matches3 = (row) => waitStatusMatches(row.status, mode) && (!requireOutput || terminalOutputSettled(row));
-  return mode === "all" ? rows2.every(matches3) : rows2.some(matches3);
+  const matches2 = (row) => waitStatusMatches(row.status, mode) && (!requireOutput || terminalOutputSettled(row));
+  return mode === "all" ? rows2.every(matches2) : rows2.some(matches2);
 }
 var RunOutbox = class {
   #completed = /* @__PURE__ */ new Map();
@@ -8531,13 +8531,19 @@ var SPAWN_TOOLS = /* @__PURE__ */ new Set([
   "larva_subagent_activity",
   "larva_subagent_cancel"
 ]);
-function matches(tool, pattern) {
-  return pattern.endsWith("*") ? tool.startsWith(pattern.slice(0, -1)) : tool === pattern;
+function patternPrefix(pattern) {
+  return pattern.endsWith("*") ? pattern.slice(0, -1) : void 0;
+}
+function matchesAny(tool, patterns) {
+  return patterns.some((pattern) => {
+    const prefix = patternPrefix(pattern);
+    return prefix === void 0 ? tool === pattern : tool.startsWith(prefix);
+  });
 }
 function denial(tool, context) {
   const policy = context.activePersona?.tools;
   const childUplink = tool === "larva_parent" && context.isLaunchedChild;
-  if (policy && (!childUplink && policy.allow.length > 0 && !policy.allow.some((pattern) => matches(tool, pattern)) || policy.deny.some((pattern) => matches(tool, pattern)))) {
+  if (policy && (!childUplink && policy.allow.length > 0 && !matchesAny(tool, policy.allow) || matchesAny(tool, policy.deny))) {
     return new LarvaError("LARVA_TOOL_DENIED", "The active persona's policy does not allow this tool.");
   }
   if (tool === "larva_parent" && !context.isLaunchedChild) {
@@ -8563,6 +8569,74 @@ function evaluateToolInvocation(tool, baseline, context) {
   }
   const error = denial(tool, context);
   return error ? { action: "deny", error } : { action: "allow" };
+}
+var propertyName = /^[a-zA-Z0-9_.-]{1,64}$/;
+var literalKeywords = /* @__PURE__ */ new Set(["const", "enum", "default", "examples"]);
+var schemaMapKeywords = /* @__PURE__ */ new Set(["$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"]);
+function isDeclarableToolSchema(schema) {
+  const ancestors = /* @__PURE__ */ new Set();
+  const visit2 = (value, depth, position) => {
+    if (depth > 64) return false;
+    if (value === null || typeof value !== "object") return true;
+    if (ancestors.has(value)) return false;
+    ancestors.add(value);
+    const valid = Object.entries(value).every(([key2, child]) => {
+      if (position === "literal") return visit2(child, depth + 1, "literal");
+      if (position === "properties" && !propertyName.test(key2)) return false;
+      if (position !== "schema") return visit2(child, depth + 1, "schema");
+      if (literalKeywords.has(key2)) return visit2(child, depth + 1, "literal");
+      if (key2 === "properties" && isPlainObject(child)) return visit2(child, depth + 1, "properties");
+      if (schemaMapKeywords.has(key2) && isPlainObject(child)) return visit2(child, depth + 1, "schema-map");
+      return visit2(child, depth + 1, "schema");
+    });
+    ancestors.delete(value);
+    return valid;
+  };
+  return visit2(schema, 0, "schema");
+}
+function selectExposedTools(registered, baseline, context) {
+  const expose = context.activePersona?.tools.expose;
+  const candidates2 = /* @__PURE__ */ new Set();
+  const registeredNames = /* @__PURE__ */ new Set();
+  for (const { name, exposure, parameters } of registered) {
+    registeredNames.add(name);
+    if (expose?.length && (exposure === "deferred" || exposure === "codemode") && matchesAny(name, expose) && isDeclarableToolSchema(parameters)) candidates2.add(name);
+  }
+  const eligibleExposed = composeToolPolicy([...candidates2], context);
+  const target = /* @__PURE__ */ new Set([...baseline.filter((name) => registeredNames.has(name)), ...eligibleExposed]);
+  return { eligibleExposed, activeNames: composeToolPolicy([...target], context) };
+}
+function intersectPrefixes(left, right) {
+  if (left.startsWith(right)) return left;
+  if (right.startsWith(left)) return right;
+  return void 0;
+}
+function selectPendingNamespacesForExpose(namespaces, policy) {
+  const { expose, allow, deny } = policy;
+  if (!expose?.length) return [];
+  const whollyDenied = (domain) => deny.some((pattern) => {
+    const prefix = patternPrefix(pattern);
+    return prefix !== void 0 && domain.startsWith(prefix);
+  });
+  return namespaces.filter((ns) => {
+    if (!ns.length) return false;
+    const namespacePrefix = `${ns}__`;
+    return expose.some((pattern) => {
+      const prefix = patternPrefix(pattern);
+      if (prefix === void 0) {
+        return (pattern.startsWith(namespacePrefix) && pattern.length > namespacePrefix.length || ns.length > 40 && pattern.startsWith("mcp__")) && (!allow.length || matchesAny(pattern, allow)) && !matchesAny(pattern, deny);
+      }
+      const overlap = intersectPrefixes(prefix, namespacePrefix);
+      if (overlap === void 0 && !(ns.length > 40 && intersectPrefixes(prefix, "mcp__") !== void 0)) return false;
+      const domain = overlap ?? (prefix.length >= namespacePrefix.length ? prefix : namespacePrefix);
+      return !whollyDenied(domain) && (!allow.length || allow.some((pattern2) => {
+        const allowedPrefix = patternPrefix(pattern2);
+        if (allowedPrefix === void 0) return pattern2.startsWith(domain) && !matchesAny(pattern2, deny);
+        const allowedDomain = intersectPrefixes(domain, allowedPrefix);
+        return allowedDomain !== void 0 && !whollyDenied(allowedDomain);
+      }));
+    });
+  });
 }
 
 // src/core/model-map.ts
@@ -10528,7 +10602,11 @@ function canonicalizePersona(fields2) {
     model,
     prompt,
     thinking,
-    tools: { allow: [...tools?.allow ?? []].sort(), deny: [...tools?.deny ?? []].sort() }
+    tools: {
+      allow: [...tools?.allow ?? []].sort(),
+      deny: [...tools?.deny ?? []].sort(),
+      ...tools?.expose?.length ? { expose: [...tools.expose].sort() } : {}
+    }
   };
   const hex = createHash2("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
   return { ...canonical, spec_digest: `sha256:${hex}` };
@@ -10598,11 +10676,11 @@ function normalizeText(value, field2) {
   if (/<!--\s*larva:/.test(normalized)) invalid4(`${field2} contains a reserved Larva comment marker.`);
   return normalized;
 }
-function uniqueStrings(value, field2, matches3) {
+function uniqueStrings(value, field2, matches2) {
   if (!Array.isArray(value)) invalid4(`${field2} must be an array.`);
   const entries = /* @__PURE__ */ new Set();
   for (const entry of value) {
-    if (!isWellFormedString(entry) || !matches3(entry)) invalid4(`${field2} contains an invalid entry.`);
+    if (!isWellFormedString(entry) || !matches2(entry)) invalid4(`${field2} contains an invalid entry.`);
     if (entries.has(entry)) invalid4(`${field2} contains a duplicate entry.`);
     entries.add(entry);
   }
@@ -10632,7 +10710,7 @@ function parse(text2, format, stem) {
     }
     spawn2 = uniqueStrings(can_spawn, "can_spawn", isValidPersonaId);
   }
-  const policy = tools === void 0 ? void 0 : closedObject(tools, "tools", ["allow", "deny"]);
+  const policy = tools === void 0 ? void 0 : closedObject(tools, "tools", ["allow", "deny", "expose"]);
   const patterns = (key2) => policy && Object.hasOwn(policy, key2) ? uniqueStrings(policy[key2], `tools.${key2}`, (entry) => toolPattern.test(entry)) : void 0;
   const spec = canonicalizePersona({
     id,
@@ -10641,7 +10719,7 @@ function parse(text2, format, stem) {
     can_spawn: spawn2,
     description: normalizeText(description, "description"),
     prompt: normalizeText(md ? md.body : fields2.prompt, "prompt"),
-    tools: { allow: patterns("allow"), deny: patterns("deny") }
+    tools: { allow: patterns("allow"), deny: patterns("deny"), expose: patterns("expose") }
   });
   if (Object.hasOwn(fields2, "spec_digest") && spec_digest !== spec.spec_digest) {
     invalid4("spec_digest does not match the computed persona digest.");
@@ -11348,8 +11426,8 @@ var PersonaStore = class {
     }
     this.#diagnostics = diagnostics;
     const needle = query?.trim().toLowerCase();
-    const matches3 = needle ? valid.map((spec) => ({ spec, score: rank(spec, needle) })).filter((item) => Number.isFinite(item.score)).sort((a, b) => a.score - b.score || compareIds(a.spec.id, b.spec.id)).map((item) => item.spec) : valid;
-    const selected = matches3.slice(0, limit);
+    const matches2 = needle ? valid.map((spec) => ({ spec, score: rank(spec, needle) })).filter((item) => Number.isFinite(item.score)).sort((a, b) => a.score - b.score || compareIds(a.spec.id, b.spec.id)).map((item) => item.spec) : valid;
+    const selected = matches2.slice(0, limit);
     return full ? selected.filter((spec) => "prompt" in spec) : selected;
   }
   async put(target, options = {}) {
@@ -14047,8 +14125,8 @@ async function readSnapshot(file, size, q, prior, display, displayEnd = size) {
         if (!group) byId.set(block.id, group = { count: 0, calls: [], byName: /* @__PURE__ */ new Map() });
         const index = group.count++;
         if (q.tool !== void 0 && q.tool !== block.name) continue;
-        let matches3 = group.byName.get(block.name);
-        if (!matches3) group.byName.set(block.name, matches3 = { byEntry: /* @__PURE__ */ new Map(), unresolved: [], lastInRange: -1 });
+        let matches2 = group.byName.get(block.name);
+        if (!matches2) group.byName.set(block.name, matches2 = { byEntry: /* @__PURE__ */ new Map(), unresolved: [], lastInRange: -1 });
         const action = q.callId === void 0 && location.byte_offset >= base ? actionPreview(block.name, block.arguments) : { action: "" };
         const call = {
           ...provenance,
@@ -14058,31 +14136,31 @@ async function readSnapshot(file, size, q, prior, display, displayEnd = size) {
           name: block.name,
           index,
           results: [],
-          matches: matches3,
-          unresolvedStart: matches3.unresolved.length
+          matches: matches2,
+          unresolvedStart: matches2.unresolved.length
         };
         group.calls.push(call);
-        matches3.only = matches3.only === void 0 ? call : null;
+        matches2.only = matches2.only === void 0 ? call : null;
         const id = location.entry_id;
-        if (id !== void 0) matches3.byEntry.set(id, matches3.byEntry.has(id) ? null : call);
+        if (id !== void 0) matches2.byEntry.set(id, matches2.byEntry.has(id) ? null : call);
         if (q.callId !== void 0 && !selectedCall && callMatches(call, q)) {
           selectedCall = call;
           if (q.part === "args") argsValue = block.arguments;
         }
       }
     } else if (nonempty(m.toolCallId) && nonempty(m.toolName) && (typeof m.content === "string" || Array.isArray(m.content)) && (m.isError === void 0 || typeof m.isError === "boolean")) {
-      const matches3 = byId.get(m.toolCallId)?.byName.get(m.toolName);
-      if (!matches3) return;
+      const matches2 = byId.get(m.toolCallId)?.byName.get(m.toolName);
+      if (!matches2) return;
       const parent = location.parent_id;
-      const call = matches3.only ?? (typeof parent === "string" ? matches3.byEntry.get(parent) : void 0);
+      const call = matches2.only ?? (typeof parent === "string" ? matches2.byEntry.get(parent) : void 0);
       const result = { ...provenance, preview: resultPreview(m.content, m.details, m.isError) };
-      if (selectedCall?.matches === matches3 && (!call || call === selectedCall) && resultCount(selectedCall) === (q.resultIndex ?? 0)) {
+      if (selectedCall?.matches === matches2 && (!call || call === selectedCall) && resultCount(selectedCall) === (q.resultIndex ?? 0)) {
         selectedResult = { result, message: q.part === "result" ? m : void 0 };
       }
       if (call) call.results.push(result);
       else {
-        if (result.inRange) matches3.lastInRange = matches3.unresolved.length;
-        matches3.unresolved.push(result);
+        if (result.inRange) matches2.lastInRange = matches2.unresolved.length;
+        matches2.unresolved.push(result);
       }
     } else diagnose("malformed_record", "Tool result requires an ID, name, content and an optional boolean error marker.", location);
   };
@@ -15103,9 +15181,9 @@ import { homedir as homedir4 } from "node:os";
 
 // src/surfaces/tool-schemas.ts
 var hasRequired = (value, keys2) => keys2.every((key2) => Object.hasOwn(value, key2));
-function matches2(schema, value) {
-  if ("anyOf" in schema) return schema.anyOf.some((option) => matches2(option, value));
-  if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required) && (!schema.not || !matches2(schema.not, value));
+function matches(schema, value) {
+  if ("anyOf" in schema) return schema.anyOf.some((option) => matches(option, value));
+  if (!("type" in schema)) return isPlainObject(value) && hasRequired(value, schema.required) && (!schema.not || !matches(schema.not, value));
   switch (schema.type) {
     case "string": {
       if (typeof value !== "string" || !value.isWellFormed() || schema.minLength && !value.length || schema.enum && !schema.enum.includes(value)) return false;
@@ -15120,15 +15198,15 @@ function matches2(schema, value) {
     case "integer":
       return typeof value === "number" && Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum;
     case "array":
-      return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? Infinity) && (!schema.uniqueItems || new Set(value).size === value.length) && value.every((item) => matches2(schema.items, item));
+      return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? Infinity) && (!schema.uniqueItems || new Set(value).size === value.length) && value.every((item) => matches(schema.items, item));
     case "object": {
-      if (!isPlainObject(value) || !hasRequired(value, schema.required ?? []) || schema.not && matches2(schema.not, value)) return false;
-      return Object.entries(value).every(([key2, field2]) => Object.hasOwn(schema.properties, key2) && matches2(schema.properties[key2], field2));
+      if (!isPlainObject(value) || !hasRequired(value, schema.required ?? []) || schema.not && matches(schema.not, value)) return false;
+      return Object.entries(value).every(([key2, field2]) => Object.hasOwn(schema.properties, key2) && matches(schema.properties[key2], field2));
     }
   }
 }
 function admitToolInput(name, schema, input) {
-  if (!matches2(schema, input)) throw new LarvaError("LARVA_BAD_INPUT", `Invalid arguments for ${name}.`);
+  if (!matches(schema, input)) throw new LarvaError("LARVA_BAD_INPUT", `Invalid arguments for ${name}.`);
   return input;
 }
 var string = { type: "string" };
@@ -15510,8 +15588,27 @@ var forkKey = /* @__PURE__ */ Symbol.for("larva.0.9.pi-session-fork");
 var supervisorKey = /* @__PURE__ */ Symbol.for("larva.0.9.native-subagent-supervisor");
 var legacyFleetKey = /* @__PURE__ */ Symbol.for("larva.pi.subagent.shared-state.v1");
 var HANDOVER_TIMEOUT_MS = 3e4;
+var DEFAULT_EXPOSE_WAIT_MS = 1e4;
 var TOOL_BASELINE = "larva-tool-baseline";
 var LEGACY_TOOL_BASELINE = "larva-tool-declarations";
+function readToolReplay(branch) {
+  const validNames = (value) => Array.isArray(value) && value.every((name) => typeof name === "string");
+  let recorded;
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    const data = entryData(entry, TOOL_BASELINE);
+    if (data && validNames(data.baseline) && validNames(data.visible)) {
+      recorded = { baseline: data.baseline, visible: data.visible };
+      break;
+    }
+    const legacy = entryData(entry, LEGACY_TOOL_BASELINE);
+    if (legacy && validNames(legacy.selected) && validNames(legacy.applied)) {
+      recorded = { baseline: legacy.selected, visible: legacy.applied };
+      break;
+    }
+  }
+  return { recorded, hasLoadout: branch.some((entry) => isRecord(entry) && entry.type === "message" && isRecord(entry.message) && entry.message.role === "system") };
+}
 function isActionableCallback(message2) {
   return message2.customType === "larva-subagent-result" && isRecord(message2.details) || isActionableUplink(message2);
 }
@@ -15883,6 +15980,17 @@ function larvaExtension(pi) {
   const child = env.LARVA_PI_LAUNCHED === "1";
   const descendant = child || Number(env.LARVA_PI_SUBAGENT_DEPTH) > 0;
   let live;
+  let exposeWaitEpoch = 0;
+  let exposeWaitAbort = new AbortController();
+  function reopenExposure(state = live) {
+    exposeWaitEpoch++;
+    exposeWaitAbort.abort();
+    exposeWaitAbort = new AbortController();
+    if (state) {
+      state.exposePhase = "open";
+      state.switchedThisTurn = false;
+    }
+  }
   let profileTransition;
   let dispose;
   let selectingRoute = false;
@@ -15902,8 +16010,7 @@ function larvaExtension(pi) {
       replyToSystemPrompt(request);
       return;
     }
-    const visible = new Set(composeToolPolicy(pi.getActiveTools(), policy(state)));
-    state.session.resolveSystemPrompt(request, visible);
+    state.session.resolveSystemPrompt(request, projection?.declared ?? new Set(state.visible));
   });
   let unsubscribePrompt = subscribePrompt();
   let phase = { readiness: "initializing" };
@@ -16006,37 +16113,36 @@ function larvaExtension(pi) {
     ...state.visible,
     ...composeToolPolicy(pi.getAllTools().filter((tool) => tool.exposure === "codemode" || tool.exposure === "deferred").map((tool) => tool.name), rules)
   ]);
-  const syncTools = (state = current(), branch) => {
-    const active = pi.getActiveTools();
-    const registered = new Set(pi.getAllTools().map((tool) => tool.name));
-    const validNames = (value) => Array.isArray(value) && value.every((name) => typeof name === "string");
-    let restored;
-    if (branch) for (let index = branch.length - 1; index >= 0; index--) {
-      const entry = branch[index];
-      const data = entryData(entry, TOOL_BASELINE);
-      if (data && validNames(data.baseline) && validNames(data.visible)) {
-        restored = { baseline: data.baseline, visible: data.visible };
-        break;
-      }
-      const legacy = entryData(entry, LEGACY_TOOL_BASELINE);
-      if (legacy && validNames(legacy.selected) && validNames(legacy.applied)) {
-        restored = { baseline: legacy.selected, visible: legacy.applied };
-        break;
-      }
+  const sameTools = (left, right) => left.size === right.size && [...left].every((name) => right.has(name));
+  const retireExposure = (state, rails = state) => {
+    const baseline = new Set(rails.baseline);
+    for (const name of rails.visible) if (!baseline.has(name)) state.retiredExposed.add(name);
+  };
+  const syncTools = (state, replay) => {
+    const active = new Set(pi.getActiveTools());
+    const registry = pi.getAllTools();
+    const registered = new Set(registry.map((tool) => tool.name));
+    const restored = replay?.recorded;
+    if (restored) retireExposure(state, restored);
+    const previousBaseline = new Set(restored?.baseline ?? (replay ? [] : state.baseline));
+    const previousVisible = new Set(restored?.visible ?? (replay ? [] : state.visible));
+    const previousExposed = new Set([...previousVisible].filter((name) => !previousBaseline.has(name)));
+    const baseline = replay && !replay.hasLoadout ? new Set(restored?.baseline ?? state.initialTools) : new Set([...previousBaseline].filter((name) => !registered.has(name) || !previousVisible.has(name) || active.has(name)));
+    if (!replay || replay.hasLoadout) for (const name of active) {
+      if (!previousBaseline.has(name) && !previousExposed.has(name) && !state.retiredExposed.has(name)) baseline.add(name);
     }
-    const recordedBaseline = restored?.baseline;
-    const recordedVisible = restored?.visible;
-    const previous = branch ? recordedBaseline ?? active : state.baseline;
-    const previousVisible = branch ? recordedVisible ?? active : state.visible;
-    const hasLoadout = branch?.some((entry) => isRecord(entry) && entry.type === "message" && isRecord(entry.message) && entry.message.role === "system");
-    const baseline = branch && !hasLoadout ? recordedBaseline ?? state.initialTools : [.../* @__PURE__ */ new Set([...previous.filter((name) => !previousVisible.includes(name) || active.includes(name)), ...active])];
     const rules = policy(state);
-    const sameTools = (left, right) => left.length === right.length && left.every((name) => right.includes(name));
-    state.baseline = baseline.filter((name) => registered.has(name));
-    state.visible = composeToolPolicy(state.baseline, rules);
-    if (!sameTools(active, state.visible)) pi.setActiveTools(state.visible);
-    state.visible = pi.getActiveTools();
-    if (branch ? !restored || !sameTools(previous, state.baseline) || !sameTools(previousVisible, state.visible) : !sameTools(previous, state.baseline) || !sameTools(previousVisible, state.visible)) {
+    const candidates2 = state.exposePhase === "open" ? registry : registry.filter(({ name }) => baseline.has(name) || previousExposed.has(name) && active.has(name));
+    const { activeNames } = selectExposedTools(candidates2, [...baseline], rules);
+    if (!sameTools(active, new Set(activeNames))) pi.setActiveTools(activeNames);
+    const visible = new Set(pi.getActiveTools());
+    for (const name of previousExposed) if (!visible.has(name)) state.retiredExposed.add(name);
+    for (const name of state.retiredExposed) {
+      if (baseline.has(name) || registered.has(name) && !visible.has(name)) state.retiredExposed.delete(name);
+    }
+    state.baseline = [...baseline];
+    state.visible = [...visible];
+    if (replay && !restored || !sameTools(previousBaseline, baseline) || !sameTools(previousVisible, visible)) {
       try {
         pi.appendEntry(TOOL_BASELINE, { baseline: state.baseline, visible: state.visible });
       } catch {
@@ -16044,15 +16150,69 @@ function larvaExtension(pi) {
     }
     return rules;
   };
-  const refreshTools = async (state, branch) => {
+  const refreshTools = async (state, replay, signal) => {
+    const epoch = exposeWaitEpoch;
     const launchId = env.LARVA_PI_INITIAL_PERSONA_ID;
-    if (descendant && launchId) {
-      const launchPersona = await state.personas.get(launchId).catch(() => void 0);
-      state.launchPersona = launchPersona?.can_spawn === false ? void 0 : launchPersona;
-    } else state.launchPersona = void 0;
-    if (state !== live) throw new LarvaError("LARVA_SESSION_BUSY", "Larva session was replaced.");
-    return syncTools(state, branch);
+    const launchPersona = descendant && launchId ? await state.personas.get(launchId).catch(() => void 0) : void 0;
+    if (state !== live || epoch !== exposeWaitEpoch || signal?.aborted) {
+      throw new LarvaError("LARVA_SESSION_BUSY", "Larva session or tool authority changed.");
+    }
+    state.launchPersona = launchPersona?.can_spawn === false ? void 0 : launchPersona;
+    return syncTools(state, replay);
   };
+  async function prepareExposure(state, signal) {
+    const epoch = exposeWaitEpoch;
+    const cancelled2 = () => state !== live || exposeWaitEpoch !== epoch || signal?.aborted;
+    if (cancelled2()) return false;
+    const toolPolicy = state.session.activePersona?.tools;
+    const getPendingNamespaces = typeof pi.getPendingNamespaces === "function" ? pi.getPendingNamespaces : void 0;
+    const canWait = state.exposePhase === "open" && !!toolPolicy?.expose?.length && getPendingNamespaces !== void 0;
+    let warning;
+    if (canWait) {
+      const pending = getPendingNamespaces.call(pi);
+      const names = new Set(selectPendingNamespacesForExpose(pending.map(({ namespace }) => namespace.name), toolPolicy));
+      const matching = pending.filter(({ namespace }) => names.has(namespace.name));
+      if (matching.length) {
+        const abort = signal ? AbortSignal.any([signal, exposeWaitAbort.signal]) : exposeWaitAbort.signal;
+        const { promise, resolve: resolve6 } = Promise.withResolvers();
+        const onAbort = () => resolve6("cancelled");
+        const timer = setTimeout(() => resolve6("timeout"), DEFAULT_EXPOSE_WAIT_MS);
+        abort.addEventListener("abort", onAbort, { once: true });
+        if (abort.aborted) onAbort();
+        try {
+          const result = await Promise.race([Promise.allSettled(matching.map(({ ready }) => ready)), promise]);
+          if (result === "cancelled" || cancelled2()) return false;
+          if (result === "timeout") warning = "Timed out waiting for persona tool exposure.";
+          else {
+            const failed = result.find((item) => item.status === "rejected");
+            if (failed) {
+              const reason = failed.reason;
+              const detail2 = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "readiness rejected";
+              warning = `Persona tool readiness failed: ${detail2}`;
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+          abort.removeEventListener("abort", onAbort);
+        }
+      }
+    }
+    try {
+      await refreshTools(state, void 0, signal);
+    } catch (error) {
+      if (cancelled2()) return false;
+      throw error;
+    }
+    if (cancelled2()) return false;
+    if (canWait) state.exposePhase = "frozen";
+    if (warning) {
+      try {
+        reportPiOutcome(state.ctx, "tool-exposure", { warning: { message: clipCodePoints(terminalText(redactCredentials(warning)), 256) } });
+      } catch {
+      }
+    }
+    return true;
+  }
   const badge = (ctx, session) => ctx.ui.setStatus("larva", session.badge);
   const installAutocomplete = (ctx) => {
     if (ctx.mode !== "tui" || autocompleteUIs.has(ctx.ui)) return;
@@ -16072,11 +16232,11 @@ function larvaExtension(pi) {
         const namespacePrefix = token3.length > 1 && "@persona:".startsWith(normalized);
         if (native && native.prefix !== token3 && !namespacePrefix) return native;
         const query = namespaced ? token3.slice("@persona:".length) : namespacePrefix ? "" : token3.slice(1);
-        const matches3 = await state.personas.list({ query });
-        if (options.signal.aborted || state !== live || !matches3.length) return native;
+        const matches2 = await state.personas.list({ query });
+        if (options.signal.aborted || state !== live || !matches2.length) return native;
         const items = [
           ...native?.prefix === token3 ? native.items : [],
-          ...matches3.map(({ id, description }) => ({ value: `@persona:${id}`, label: id, description: terminalText(description) }))
+          ...matches2.map(({ id, description }) => ({ value: `@persona:${id}`, label: id, description: terminalText(description) }))
         ];
         const unique = /* @__PURE__ */ new Map();
         for (const item of items) if (!unique.has(item.value)) unique.set(item.value, item);
@@ -16199,10 +16359,16 @@ function larvaExtension(pi) {
               if (committed2) profileTransition.fence = supervisor2.commitProfile(committed2.name, fleet, committed2.map);
             }
           }
-          if (live?.session === session) {
+          const state2 = live;
+          if (state2?.session === session) {
+            if (action === "persona-switch" || action === "persona-restore" || action === "larva-persona" && isRecord(data) && "persona_id" in data) {
+              retireExposure(state2);
+              reopenExposure(state2);
+              state2.switchedThisTurn = action === "persona-switch";
+            }
+            if (action !== "startup") syncTools(state2);
             notifyRuntime();
             badge(ctx, session);
-            if (action !== "startup") syncTools();
           }
           if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         }
@@ -16260,11 +16426,21 @@ function larvaExtension(pi) {
         treeRevision: 0,
         initialTools: saved?.initialTools ?? baseline,
         baseline: saved?.baseline ?? baseline,
-        visible: saved?.visible ?? baseline
+        visible: saved?.visible ?? baseline,
+        retiredExposed: /* @__PURE__ */ new Set(),
+        exposePhase: "open",
+        switchedThisTurn: false
       };
+      reopenExposure(state);
+      const replay = saved ? void 0 : readToolReplay(branch);
+      if (saved) retireExposure(state);
+      else if (replay?.recorded) {
+        retireExposure(state, replay.recorded);
+        state.initialTools = baseline.filter((name) => !state.retiredExposed.has(name));
+      }
       host[supervisorKey] = supervisor;
       unclaimed = void 0;
-      await refreshTools(state, saved ? void 0 : branch);
+      await refreshTools(state, replay);
       installAutocomplete(ctx);
       const binding = {
         sessionKey: key2,
@@ -16337,6 +16513,7 @@ function larvaExtension(pi) {
     const state = live;
     live = void 0;
     projection = void 0;
+    reopenExposure();
     if (!state) return;
     const { key: key2, home, session, supervisor, initialTools, baseline, visible } = state;
     supervisor.beginReload();
@@ -16413,13 +16590,15 @@ function larvaExtension(pi) {
     const state = live;
     if (!state) return;
     state.treeRevision++;
+    retireExposure(state);
+    reopenExposure(state);
     const config = state.session.config;
     if (!config) return;
     const branch = ctx.sessionManager.getBranch();
     await state.session.initialize(config, branch, "tree");
     if (state.session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
     badge(ctx, state.session);
-    await refreshTools(state, branch);
+    await refreshTools(state, readToolReplay(branch));
     notifyRuntime();
   });
   pi.on("model_select", async ({ source }, ctx) => {
@@ -16435,8 +16614,7 @@ function larvaExtension(pi) {
     }
     await reconcileRecordedModel(state, ctx);
     if (event.messageType === "user") await state.session.beginUserTurn();
-    await refreshTools(state);
-    if (state.session.routeUncertain) ctx.abort();
+    if (await prepareExposure(state, ctx.signal) && state.session.routeUncertain) ctx.abort();
   });
   pi.on("message_start", async ({ message: message2 }) => {
     const state = live;
@@ -16453,12 +16631,13 @@ function larvaExtension(pi) {
     }
     try {
       const tools = allowedTools(state, await refreshTools(state));
+      const visible = new Set(state.visible);
       const { managed, declared, messages } = projectTranscript(
         event,
-        new Set(state.visible),
+        visible,
         (names) => state.session.composeSystemPrompt("", names)
       );
-      projection = { managed, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
+      projection = { managed, visible, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
       return messages && { messages };
     } catch {
       ctx.abort();
@@ -16473,7 +16652,8 @@ function larvaExtension(pi) {
     try {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
-      if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("", prior.declared) && [...prior.tools].every((name) => allowed.has(name))) {
+      const visible = new Set(state.visible);
+      if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("", prior.declared) && [...prior.declared].every((name) => visible.has(name)) && [...prior.tools].every((name) => allowed.has(name))) {
         prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
@@ -16488,12 +16668,12 @@ function larvaExtension(pi) {
     const prior = projection;
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("", prior.declared) || tools.size !== prior.tools.size || [...tools].some((name) => !prior.tools.has(name))) return { action: "stop" };
+      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("", prior.declared) || !sameTools(prior.visible, new Set(state.visible)) || !sameTools(prior.tools, tools)) return { action: "stop" };
     } catch {
       return { action: "stop" };
     }
   });
-  pi.on("turn_end", async (event) => {
+  pi.on("turn_end", async (event, ctx) => {
     const state = live;
     if (!state) return;
     if (projection) {
@@ -16502,17 +16682,25 @@ function larvaExtension(pi) {
       projection.requested = void 0;
     }
     state.session.endContinuationTurn();
-    await refreshTools(state);
-    if (state !== live || event.outcome !== "completed") return;
-    const continuation = event.toolResults.some((result) => result.toolName === "larva_persona_switch" && !result.isError && isRecord(result.details) && result.details.terminate === true) ? await state.session.continueTurn() : void 0;
+    const switched = state.switchedThisTurn;
+    state.switchedThisTurn = false;
+    const continuation = event.outcome === "completed" && event.toolResults.some((result) => result.toolName === "larva_persona_switch" && !result.isError && isRecord(result.details) && result.details.terminate === true) ? await state.session.continueTurn() : void 0;
     if (state !== live) return;
+    if (event.outcome === "completed" && (continuation?.status === "continue" || switched && event.toolResults.length)) {
+      if (!await prepareExposure(state, ctx.signal)) return;
+    } else {
+      await refreshTools(state);
+    }
+    if (state !== live || event.outcome !== "completed") return;
     const callbacks = state.callbacks.flush(state.supervisor, event);
     return continuation?.status === "continue" ? { ...callbacks, continue: true } : callbacks;
   });
-  pi.on("agent_before_settle", async (event) => {
+  pi.on("agent_before_settle", async (event, ctx) => {
     const state = live;
     if (!state || event.outcome !== "completed") return;
     const result = await state.session.continueTurn();
+    if (state !== live) return;
+    if (result.status === "continue" && !await prepareExposure(state, ctx.signal)) return;
     if (state !== live) return;
     const callbacks = state.callbacks.flush(state.supervisor, event);
     return result.status === "continue" ? { ...callbacks, continue: true } : callbacks;
@@ -16525,6 +16713,7 @@ function larvaExtension(pi) {
       await state.session.settleTurn({ allowContinuation: false });
     } finally {
       if (state === live) {
+        reopenExposure(state);
         const last = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
         const stop = last?.type === "message" && last.message.role === "assistant" ? last.message.stopReason : void 0;
         const abnormal = event.aborted || stop === "error" || stop === "aborted";
