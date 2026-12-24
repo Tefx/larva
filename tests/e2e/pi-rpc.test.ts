@@ -21,7 +21,9 @@ const switchTool = (persona_id: string, continue_task = true) => tool("larva_per
   persona_id, reason: "Exercise the native persona transition", continue_task,
 });
 
-test("installed Pi RPC exposes a pending namespace on the first wire request, without a mid-run toolsAdded delta", { timeout: 20_000 }, t => fixture(async f => {
+for (const transition of ["double reload", "switch and cold resume"] as const) test(
+  `installed Pi RPC exposes a pending namespace on the first request and rejects stale replay after ${transition}`,
+  { timeout: 25_000 }, t => fixture(async f => {
   const configuredPi = process.env.LARVA_TEST_PI_BIN;
   const piBin = configuredPi ?? join(homedir(), ".pi", "agent", "bin", "pi");
   try { await access(piBin); }
@@ -31,12 +33,34 @@ test("installed Pi RPC exposes a pending namespace on the first wire request, wi
     return;
   }
   const extension = fileURLToPath(new URL("../../dist/pi-extension.js", import.meta.url));
-  const driver = join(f.cwd, "delayed-tools.mjs");
+  const driver = join(f.cwd, "delayed-tools.mjs"), registration = join(f.cwd, "registration");
   const name = "mcp__fixture__lookup", excluded = "mcp__fixture__excluded";
-  await writeFile(f.personaFile("parent"), JSON.stringify({ id: "parent", description: "Exposure tracer", prompt: "Use the fixture tool.",
-    model: "fixture/parent", thinking: "off", can_spawn: false, tools: { allow: [], deny: [], expose: ["mcp__fixture__*"] } }));
-  await writeFile(driver, `export default pi => {
+  const parent = { id: "parent", description: "Exposure tracer", prompt: "Use the fixture tool.",
+    model: "fixture/parent", thinking: "off", can_spawn: false };
+  await writeFile(f.personaFile("parent"), JSON.stringify({ ...parent, tools: { allow: [], deny: [], expose: ["mcp__fixture__*"] } }));
+  await writeFile(driver, `import { existsSync, readFileSync } from 'node:fs';
+  export default pi => {
     const namespace = { name: 'mcp__fixture' };
+    const register = () => {
+      for (const name of ${JSON.stringify([name, excluded])}) pi.registerTool({ name, label: name, description: 'Fixture tool',
+        exposure: 'deferred', namespace, parameters: { type: 'object', properties: {} },
+        async execute() { return { content: [{ type: 'text', text: 'fixture lookup result' }] }; },
+      });
+    };
+    pi.registerCommand('reload', { handler: (_, ctx) => ctx.reload() });
+    pi.registerCommand('fixture-register', { handler: (_, ctx) => {
+      register();
+      ctx.ui.setStatus('fixture-replayed', String(pi.getActiveTools().includes(${JSON.stringify(name)})));
+    } });
+    pi.registerCommand('fixture-prompt', { handler: (_, ctx) => {
+      const messages = ctx.sessionManager.getBranch().flatMap(e => e.type === 'message' ? [e.message] : []);
+      pi.events.emit('larva:resolve-system-prompt:v1', { scope: 'main', systemPrompt: 'Native prompt', messages,
+        reply: result => ctx.ui.setStatus('fixture-prompt', JSON.stringify(result)) });
+    } });
+    if (existsSync(${JSON.stringify(registration)})) {
+      if (readFileSync(${JSON.stringify(registration)}, 'utf8') === 'registered') register();
+      return;
+    }
     let complete;
     pi.on('session_start', () => {
       if (typeof pi.getPendingNamespaces !== 'function' || typeof pi.registerPendingNamespace !== 'function') {
@@ -51,48 +75,64 @@ test("installed Pi RPC exposes a pending namespace on the first wire request, wi
       const ready = complete;
       complete = undefined;
       setTimeout(() => {
-        for (const name of ${JSON.stringify([name, excluded])}) pi.registerTool({ name, label: name, description: 'Fixture tool',
-          exposure: 'deferred', namespace, parameters: { type: 'object', properties: {} },
-          async execute() { return { content: [{ type: 'text', text: 'fixture lookup result' }] }; },
-        });
+        register();
         ready();
       }, 30);
     });
   };`);
   const agent = dirname(f.modelCatalog), root = dirname(f.home);
-  const child = spawn(piBin, ["--mode", "rpc", "--no-session", "--no-extensions", "-e", driver, "-e", extension,
-    "--model", "fixture/parent", "--larva-persona", "parent", "--exclude-tools", excluded], {
-    cwd: f.cwd, env: { HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: root,
-      XDG_CONFIG_HOME: join(root, "config"), XDG_CACHE_HOME: join(root, "cache"), XDG_DATA_HOME: join(root, "data"),
-      XDG_STATE_HOME: join(root, "state"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_CODING_AGENT_DIR: agent, LARVA_HOME: f.home },
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-8192); });
-  child.stdin.on("error", () => {});
-  const closed = once(child, "close");
-  void closed.catch(() => {});
-  const lines = createInterface({ input: child.stdout });
-  const frames = on(lines, "line", { close: ["close"], signal: t.signal });
-  const receive = async (select: (frame: ReturnType<typeof JSON.parse>) => boolean) => {
-    for (;;) {
-      const line = await frames.next();
-      assert.equal(line.done, false, `Installed Pi stopped before RPC completed: ${stderr}`);
-      const frame = JSON.parse(line.value[0]);
-      assert.notEqual(frame.type, "extension_error", JSON.stringify(frame));
-      if (select(frame)) return frame;
-    }
-  };
-  let sequence = 0;
-  const rpc = async (type: string, fields: object = {}) => {
-    const id = `expose-${++sequence}`;
-    child.stdin.write(`${JSON.stringify({ type, id, ...fields })}\n`);
-    const frame = await receive(frame => frame.type === "response" && frame.id === id);
-    assert.equal(frame.success, true, JSON.stringify(frame));
-    return frame.data;
-  };
+  function start(sessionFile?: string) {
+    const child = spawn(piBin, ["--mode", "rpc", "--no-extensions", "-e", driver, "-e", extension, "--exclude-tools", excluded,
+      ...(sessionFile ? ["--session", sessionFile] : ["--model", "fixture/parent", "--larva-persona", "parent"])], {
+      cwd: f.cwd, env: { HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: root,
+        XDG_CONFIG_HOME: join(root, "config"), XDG_CACHE_HOME: join(root, "cache"), XDG_DATA_HOME: join(root, "data"),
+        XDG_STATE_HOME: join(root, "state"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_CODING_AGENT_DIR: agent, LARVA_HOME: f.home },
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-8192); });
+    child.stdin.on("error", () => {});
+    const closed = once(child, "close");
+    void closed.catch(() => {});
+    const lines = createInterface({ input: child.stdout });
+    const frames = on(lines, "line", { close: ["close"], signal: t.signal });
+    const receive = async (select: (frame: ReturnType<typeof JSON.parse>) => boolean) => {
+      for (;;) {
+        const line = await frames.next();
+        assert.equal(line.done, false, `Installed Pi stopped before RPC completed: ${stderr}`);
+        const frame = JSON.parse(line.value[0]);
+        assert.notEqual(frame.type, "extension_error", JSON.stringify(frame));
+        if (select(frame)) return frame;
+      }
+    };
+    let sequence = 0;
+    const rpc = async (type: string, fields: object = {}, observe?: (frame: ReturnType<typeof JSON.parse>) => void) => {
+      const id = `expose-${++sequence}`;
+      child.stdin.write(`${JSON.stringify({ type, id, ...fields })}\n`);
+      const frame = await receive(frame => { observe?.(frame); return frame.type === "response" && frame.id === id; });
+      assert.equal(frame.success, true, JSON.stringify(frame));
+      return frame.data;
+    };
+    return { rpc, async settled() { assert.equal((await receive(frame => frame.type === "agent_settled")).aborted, false); }, async close() {
+      await frames.return?.();
+      lines.close();
+      child.stdin.end();
+      const kill = setTimeout(() => child.kill("SIGKILL"), 2_000);
+      try { assert.deepEqual(await closed, [0, null], stderr); } finally { clearTimeout(kill); }
+    } };
+  }
+  let pi = start();
   const declared = (index: number) => f.requests[index].payload.tools?.map(tool => tool.function.name) ?? [];
-  let exit: unknown[];
+  const command = async (message: string, statusKey?: string) => {
+    let status: string | undefined;
+    const reply = await pi.rpc("prompt", { message }, frame => {
+      if (statusKey && frame.type === "extension_ui_request" && frame.statusKey === statusKey) status = frame.statusText;
+    });
+    assert.equal(reply.disposition, "handled");
+    if (statusKey) assert.notEqual(status, undefined, `missing ${statusKey} for ${message}`);
+    return status ?? "";
+  };
   try {
+    const { rpc } = pi;
     assert.equal((await rpc("prompt", { message: "Trace first declaration" })).disposition, "started");
     const first = await f.provider(0, "Trace first declaration");
     assert.ok(declared(0).includes(name), "Turn 1 outbound payload.tools declares the deferred tool");
@@ -101,27 +141,52 @@ test("installed Pi RPC exposes a pending namespace on the first wire request, wi
     const second = await f.provider(1, "fixture lookup result");
     assert.deepEqual(declared(1), declared(0), "native Turn 2 declaration set is unchanged");
     second.reply("Done tracing exposure.");
-    assert.equal((await receive(frame => frame.type === "agent_settled")).aborted, false);
+    await pi.settled();
     const system = (await rpc("get_messages")).messages.filter((message: { role: string }) => message.role === "system");
     assert.ok(system[0].toolsAdded?.some((tool: { name: string }) => tool.name === name));
     assert.deepEqual(system.slice(1).flatMap((message: { toolsAdded?: unknown[] }) => message.toolsAdded ?? []), []);
 
-    assert.equal((await rpc("prompt", { message: "/larva-persona worker" })).disposition, "handled");
-    assert.equal((await rpc("prompt", { message: "Trace persona without exposure" })).disposition, "started");
+    const { sessionFile } = await rpc("get_state");
+    assert.equal(typeof sessionFile, "string");
+    const rails = () => {
+      const entry = SessionManager.open(sessionFile).getBranch().findLast(e =>
+        e.type === "custom" && e.customType === "larva-tool-baseline");
+      assert.ok(entry?.type === "custom" && isRecord(entry.data));
+      const { baseline, visible } = entry.data;
+      assert.ok(Array.isArray(baseline) && Array.isArray(visible));
+      return { baseline, visible };
+    };
+    assert.ok(rails().visible.includes(name));
+    assert.ok(!rails().baseline.includes(name));
+    if (transition === "double reload") {
+      await writeFile(registration, "disconnected");
+      await writeFile(f.personaFile("parent"), JSON.stringify(parent));
+      for (let i = 0; i < 2; i++) {
+        assert.equal(JSON.parse(await command("/reload", "larva-outcome")).action, "reload");
+        assert.ok(!rails().visible.includes(name));
+      }
+      assert.equal(await command("/fixture-register", "fixture-replayed"), "true", "native Pi reactivated the pending tool");
+    } else {
+      await command("/larva-persona worker");
+      assert.ok(!rails().visible.includes(name));
+      const peer = JSON.parse(await command("/fixture-prompt", "fixture-prompt"));
+      assert.equal(peer.status, "ok");
+      assert.match(peer.systemPrompt, /E2E identity worker/);
+      assert.ok(!peer.messages.some((message: { toolsAdded?: { name: string }[] }) =>
+        message.toolsAdded?.some(tool => tool.name === name)), "peer response must not carry the old declaration");
+      await pi.close();
+      await writeFile(registration, "registered");
+      pi = start(sessionFile);
+    }
+    assert.equal((await pi.rpc("prompt", { message: "Trace persona without exposure" })).disposition, "started");
     const third = await f.provider(2, "Trace persona without exposure");
-    assert.equal(third.payload.model, "worker");
-    assert.ok(!declared(2).includes(name), "switching removed the declaration from the actual payload");
+    assert.equal(third.payload.model, transition === "double reload" ? "parent" : "worker");
+    assert.ok(!declared(2).includes(name), "withdrawn tool must not reach the actual payload");
+    assert.ok(!rails().baseline.includes(name));
     third.reply("Done tracing withdrawal.");
-    assert.equal((await receive(frame => frame.type === "agent_settled")).aborted, false);
+    await pi.settled();
     assert.equal(f.requests.length, 3);
-  } finally {
-    await frames.return?.();
-    lines.close();
-    child.stdin.end();
-    const kill = setTimeout(() => child.kill("SIGKILL"), 2_000);
-    try { exit = await closed; } finally { clearTimeout(kill); }
-  }
-  assert.deepEqual(exit, [0, null], stderr);
+  } finally { await pi.close(); }
 }, { modelsOnly: true }));
 
 test("Pi RPC transports dismissed and closed outcomes under larva-outcome", { timeout: 15_000 }, () => fixture(async f => {

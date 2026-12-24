@@ -1500,6 +1500,16 @@ function exposureHost(workspace: string) {
     messages: (names = pi.getActiveTools()): SystemMessage[] => [{ role: "system", timestamp: 1, content: "Native prompt",
       toolsAdded: names.map(name => ({ name, description: name, parameters: { type: "object", properties: {} } })) }],
     rails: () => f.entries.findLast(entry => entry.customType === "larva-tool-baseline")?.data,
+    resolvePrompt(messages: SystemMessage[]) {
+      const before = [snapshots, activations, f.entries.length];
+      const replies: { status: string; systemPrompt: string; messages: SystemMessage[] }[] = [];
+      pi.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt: "Native prompt", messages,
+        reply: (value: typeof replies[number]) => replies.push(value) });
+      assert.deepEqual([snapshots, activations, f.entries.length], before, "peer resolution is read-only");
+      assert.equal(replies.length, 1, "peer response is synchronous and unique");
+      assert.equal(replies[0].status, "ok");
+      return replies[0];
+    },
   };
 }
 
@@ -1674,21 +1684,75 @@ test("Pi exposure keeps manual ownership and retires delayed native replays acro
   assert.equal(f.active(manual), true);
   await f.select("alice");
   assert.equal(f.active(), true);
-  await f.emit("session_shutdown", { reason: "reload" });
+  const reload = async () => {
+    await f.emit("session_shutdown", { reason: "reload" });
+    const { entries } = f;
+    f = exposureHost(workspace);
+    f.entries.push(...entries);
+    await f.emit("session_start", { reason: "reload" });
+  };
   await writeFile(aliceFile, JSON.stringify(spec("alice"))); // Reload reconciles against the updated spec.
-  f = exposureHost(workspace);
-  await f.emit("session_start", { reason: "reload" });
-  assert.ok(f.rails().baseline.includes(manual), "a disconnected manual tool still belongs to baseline");
+  for (let i = 0; i < 2; i++) {
+    await reload();
+    assert.ok(f.rails().baseline.includes(manual), "a disconnected manual tool still belongs to baseline");
+    assert.equal(f.rails().visible.includes(exposedName), false, "latest rails no longer mention the exposed tool");
+  }
   f.register(); f.register(manual);
   f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
   await f.emit("before_agent_start");
   assert.equal(f.active(), false, "hydration remembers retired exposure while its server is absent");
   assert.equal(f.active(manual), true, "baseline returns even without native replay");
   assert.equal(f.rails().baseline.includes(exposedName), false);
-  // After inactivity is confirmed, a genuine new manual selection can own the same name.
+  // A genuine live activation after confirmed inactivity may happen even
+  // without a subsequent turn hook before the next reload.
   f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
-  await f.emit("tool_call", { toolName: "read", input: { path: "example" } });
+  await reload();
   assert.ok(f.rails().baseline.includes(exposedName));
+  f.register();
+  await f.emit("before_agent_start");
+  assert.ok(f.active(), "the reloaded baseline still owns the manually activated tool");
+});
+
+test("Pi cold resume distinguishes an earlier exposed declaration from later manual ownership", async t => {
+  const { workspace } = await exposingAlice(t);
+  let f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  const manual = "mcp__fixture__manual";
+  await f.emit("session_start", { reason: "startup" });
+  await f.select("bob");
+  f.register(manual);
+  f.pi.setActiveTools([...f.pi.getActiveTools(), manual]);
+  await f.emit("turn_end", completedTurn([{ toolName: "tool_search" }]));
+  await f.select("alice");
+  f.register();
+  await f.emit("before_agent_start");
+  assert.ok(f.active());
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  f.entries.push(...f.messages().map(message => ({ type: "message", message })));
+  await f.emit("agent_settled");
+  await f.select("bob");
+  assert.equal(f.active(), false);
+  const coldResume = async () => {
+    await f.emit("session_shutdown", { reason: "quit" });
+    const { entries } = f;
+    f = exposureHost(workspace);
+    f.entries.push(...entries);
+    f.register();
+    // Native Pi restores the last system loadout, including T, before Larva starts.
+    f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(runtimeQuery(f.pi).activePersona?.id, "bob");
+    assert.ok(f.rails().baseline.includes(manual));
+    assert.equal(f.active(manual), false, "disconnected manual tool is not yet executable");
+  };
+  await coldResume();
+  assert.equal(f.active(), false);
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+  await f.emit("turn_end", completedTurn([{ toolName: "tool_search" }]));
+  assert.ok(f.rails().baseline.includes(exposedName));
+  await coldResume();
+  assert.ok(f.active(), "a later baseline entry proves manual ownership even across cold replay");
 });
 
 for (const [boundaryEvent, continueTask] of [["turn_end", true], ["turn_end", false], ["agent_before_settle", true]] as const) test(
@@ -1771,19 +1835,66 @@ test("Pi prompt resolution is read-only and coherence distinguishes declarations
   await project();
   const messages = f.messages();
   f.register(exposedName, { properties: { $vectorSearch: {} } });
-  const before = [f.snapshots(), f.activations(), f.entries.length];
-  const replies: { status: string; messages: SystemMessage[] }[] = [];
-  f.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt: "Native prompt", messages,
-    reply: (value: typeof replies[number]) => replies.push(value) });
-  assert.deepEqual([f.snapshots(), f.activations(), f.entries.length], before);
-  assert.equal(replies.length, 1);
-  assert.equal(replies[0].status, "ok");
-  assert.ok(replies[0].messages[0].toolsAdded?.some(tool => tool.name === exposedName), "resolver uses the committed declaration, not live schema");
+  assert.ok(f.resolvePrompt(messages).messages[0].toolsAdded?.some(tool => tool.name === exposedName),
+    "resolver uses the committed declaration, not live schema");
   assert.deepEqual(await f.emit("cache_warming_decision"), { action: "stop" }, "visibility changed, callability did not");
   assert.equal(f.active(), false);
   assert.equal(await f.emit("tool_call", { toolName: exposedName, parentToolCallId: "nested" }), undefined);
   await provider();
   assert.equal(f.aborts(), 1, "a callable tool cannot validate a withdrawn declaration");
+});
+
+test("Pi peers read coherent declarations immediately after switch, tree navigation, and lease restore", async t => {
+  const { workspace } = await exposingAlice(t);
+  const f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  f.register();
+  await f.emit("session_start", { reason: "startup" });
+  const aliceMessages = f.messages();
+  f.entries.push(...aliceMessages.map(message => ({ type: "message", message })));
+  const aliceBranch = [...f.entries];
+  const project = (messages: SystemMessage[]) => f.emit("context_with_system", { messages });
+  const expectPeer = (persona: string, declared: boolean) => {
+    const reply = f.resolvePrompt(aliceMessages);
+    assert.match(reply.systemPrompt, new RegExp(`private prompt ${persona}`));
+    assert.equal(reply.messages.some(message => message.toolsAdded?.some(tool => tool.name === exposedName)), declared);
+  };
+  const expectStale = async () => {
+    assert.deepEqual(await f.emit("cache_warming_decision"), { action: "stop" });
+    const before = f.aborts();
+    await f.emit("before_provider_request", { payload: {} });
+    assert.equal(f.aborts(), before + 1);
+  };
+  await project(f.messages(f.pi.getActiveTools().filter(name => name !== exposedName)));
+  expectPeer("alice", false); // Hidden in the still-current projection, despite being active.
+  await project(aliceMessages);
+  expectPeer("alice", true);
+  await f.select("bob");
+  expectPeer("bob", false);
+  await expectStale();
+  const bobBranch = [...f.entries];
+  await project(f.messages());
+  f.entries.splice(0, f.entries.length, ...aliceBranch);
+  await f.emit("session_tree");
+  expectPeer("alice", true);
+  await expectStale();
+  await project(f.messages(f.pi.getActiveTools().filter(name => name !== exposedName)));
+  // A different leaf with identical authority and visibility still invalidates the old projection.
+  f.entries.push({ type: "message", message: { role: "user", content: "Different leaf" } });
+  await f.emit("session_tree");
+  expectPeer("alice", true);
+  await expectStale();
+  f.entries.splice(0, f.entries.length, ...bobBranch);
+  await f.emit("session_tree");
+  await f.commands.get("larva-mode").handler("auto", f.ctx);
+  await f.emit("before_agent_start");
+  const borrowed = await f.switchTool("alice", false);
+  assert.equal(borrowed.details.persistent, false, JSON.stringify(borrowed.details));
+  await project(aliceMessages);
+  expectPeer("alice", true);
+  await f.emit("agent_settled");
+  expectPeer("bob", false);
+  await expectStale();
 });
 
 test("Pi credits only source-correlated provider conversation slots", { timeout: 25_000 }, () => providerFixture(async f => {

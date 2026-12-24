@@ -15593,21 +15593,25 @@ var TOOL_BASELINE = "larva-tool-baseline";
 var LEGACY_TOOL_BASELINE = "larva-tool-declarations";
 function readToolReplay(branch) {
   const validNames = (value) => Array.isArray(value) && value.every((name) => typeof name === "string");
+  const retired = /* @__PURE__ */ new Set();
   let recorded;
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const entry = branch[index];
+  let hasLoadout = false;
+  for (const entry of branch) {
+    if (isRecord(entry) && entry.type === "message" && isRecord(entry.message) && entry.message.role === "system") {
+      hasLoadout = true;
+      continue;
+    }
     const data = entryData(entry, TOOL_BASELINE);
-    if (data && validNames(data.baseline) && validNames(data.visible)) {
-      recorded = { baseline: data.baseline, visible: data.visible };
-      break;
-    }
-    const legacy = entryData(entry, LEGACY_TOOL_BASELINE);
-    if (legacy && validNames(legacy.selected) && validNames(legacy.applied)) {
-      recorded = { baseline: legacy.selected, visible: legacy.applied };
-      break;
-    }
+    const legacy = data ? void 0 : entryData(entry, LEGACY_TOOL_BASELINE);
+    const baseline = data?.baseline ?? legacy?.selected;
+    const visible = data?.visible ?? legacy?.applied;
+    if (!validNames(baseline) || !validNames(visible)) continue;
+    recorded = { baseline, visible };
+    const manual = new Set(baseline);
+    for (const name of manual) retired.delete(name);
+    for (const name of visible) if (!manual.has(name)) retired.add(name);
   }
-  return { recorded, hasLoadout: branch.some((entry) => isRecord(entry) && entry.type === "message" && isRecord(entry.message) && entry.message.role === "system") };
+  return { recorded, hasLoadout, retired };
 }
 function isActionableCallback(message2) {
   return message2.customType === "larva-subagent-result" && isRecord(message2.details) || isActionableUplink(message2);
@@ -15996,6 +16000,7 @@ function larvaExtension(pi) {
   let selectingRoute = false;
   let uncertainModelEntry;
   let projection;
+  const sameProjectionAuthority = (state, prior) => prior.revision === state.treeRevision && prior.managed === state.session.composeSystemPrompt("", prior.declared);
   const lastModelEntry = (ctx) => ctx.sessionManager.getBranch().findLast((entry) => entry.type === "model_change");
   const reconcileRecordedModel = async (state, ctx) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -16010,7 +16015,9 @@ function larvaExtension(pi) {
       replyToSystemPrompt(request);
       return;
     }
-    state.session.resolveSystemPrompt(request, projection?.declared ?? new Set(state.visible));
+    const visible = new Set(state.visible);
+    const prior = projection;
+    state.session.resolveSystemPrompt(request, prior && sameProjectionAuthority(state, prior) && sameTools(prior.visible, visible) ? prior.declared : visible);
   });
   let unsubscribePrompt = subscribePrompt();
   let phase = { readiness: "initializing" };
@@ -16114,16 +16121,16 @@ function larvaExtension(pi) {
     ...composeToolPolicy(pi.getAllTools().filter((tool) => tool.exposure === "codemode" || tool.exposure === "deferred").map((tool) => tool.name), rules)
   ]);
   const sameTools = (left, right) => left.size === right.size && [...left].every((name) => right.has(name));
-  const retireExposure = (state, rails = state) => {
-    const baseline = new Set(rails.baseline);
-    for (const name of rails.visible) if (!baseline.has(name)) state.retiredExposed.add(name);
+  const retireExposure = (state) => {
+    const baseline = new Set(state.baseline);
+    for (const name of state.visible) if (!baseline.has(name)) state.retiredExposed.add(name);
   };
   const syncTools = (state, replay) => {
     const active = new Set(pi.getActiveTools());
     const registry = pi.getAllTools();
     const registered = new Set(registry.map((tool) => tool.name));
     const restored = replay?.recorded;
-    if (restored) retireExposure(state, restored);
+    if (replay) for (const name of replay.retired) state.retiredExposed.add(name);
     const previousBaseline = new Set(restored?.baseline ?? (replay ? [] : state.baseline));
     const previousVisible = new Set(restored?.visible ?? (replay ? [] : state.visible));
     const previousExposed = new Set([...previousVisible].filter((name) => !previousBaseline.has(name)));
@@ -16360,13 +16367,12 @@ function larvaExtension(pi) {
             }
           }
           const state2 = live;
-          if (state2?.session === session) {
+          if (state2?.session === session && action !== "startup") {
             if (action === "persona-switch" || action === "persona-restore" || action === "larva-persona" && isRecord(data) && "persona_id" in data) {
-              retireExposure(state2);
               reopenExposure(state2);
               state2.switchedThisTurn = action === "persona-switch";
             }
-            if (action !== "startup") syncTools(state2);
+            syncTools(state2);
             notifyRuntime();
             badge(ctx, session);
           }
@@ -16415,6 +16421,7 @@ function larvaExtension(pi) {
         child,
         () => live?.callbacks === callbacks && !session.routeUncertain
       );
+      const replay = readToolReplay(branch);
       const state = live = {
         key: key2,
         home,
@@ -16424,23 +16431,18 @@ function larvaExtension(pi) {
         ctx,
         callbacks,
         treeRevision: 0,
-        initialTools: saved?.initialTools ?? baseline,
+        // Do not turn Pi's already-active cold replay into defaults for older branches.
+        initialTools: saved?.initialTools ?? baseline.filter((name) => !replay.retired.has(name)),
         baseline: saved?.baseline ?? baseline,
         visible: saved?.visible ?? baseline,
-        retiredExposed: /* @__PURE__ */ new Set(),
+        retiredExposed: saved ? replay.retired : /* @__PURE__ */ new Set(),
         exposePhase: "open",
         switchedThisTurn: false
       };
       reopenExposure(state);
-      const replay = saved ? void 0 : readToolReplay(branch);
-      if (saved) retireExposure(state);
-      else if (replay?.recorded) {
-        retireExposure(state, replay.recorded);
-        state.initialTools = baseline.filter((name) => !state.retiredExposed.has(name));
-      }
       host[supervisorKey] = supervisor;
       unclaimed = void 0;
-      await refreshTools(state, replay);
+      await refreshTools(state, saved ? void 0 : replay);
       installAutocomplete(ctx);
       const binding = {
         sessionKey: key2,
@@ -16515,7 +16517,7 @@ function larvaExtension(pi) {
     projection = void 0;
     reopenExposure();
     if (!state) return;
-    const { key: key2, home, session, supervisor, initialTools, baseline, visible } = state;
+    const { key: key2, home, session, supervisor, initialTools } = state;
     supervisor.beginReload();
     const settle = async () => {
       const { settled } = await retireSupervisor(supervisor);
@@ -16526,7 +16528,8 @@ function larvaExtension(pi) {
         await session.detach();
         return;
       }
-      const fleet = { key: key2, home, supervisor, initialTools, baseline, visible };
+      syncTools(state);
+      const fleet = { key: key2, home, supervisor, initialTools, baseline: state.baseline, visible: state.visible };
       dispose = supervisor.subscribe(notifyRuntime);
       const record2 = { ...fleet, schema_version: 1, snapshot: await session.exportReloadSnapshot() };
       phase = handoverPhase(record2);
@@ -16597,8 +16600,8 @@ function larvaExtension(pi) {
     const branch = ctx.sessionManager.getBranch();
     await state.session.initialize(config, branch, "tree");
     if (state.session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
-    badge(ctx, state.session);
     await refreshTools(state, readToolReplay(branch));
+    badge(ctx, state.session);
     notifyRuntime();
   });
   pi.on("model_select", async ({ source }, ctx) => {
@@ -16637,7 +16640,7 @@ function larvaExtension(pi) {
         visible,
         (names) => state.session.composeSystemPrompt("", names)
       );
-      projection = { managed, visible, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
+      projection = { revision: state.treeRevision, managed, visible, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
       return messages && { messages };
     } catch {
       ctx.abort();
@@ -16653,7 +16656,7 @@ function larvaExtension(pi) {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
       const visible = new Set(state.visible);
-      if (state === live && prior === projection && !state.session.routeUncertain && prior.managed === state.session.composeSystemPrompt("", prior.declared) && [...prior.declared].every((name) => visible.has(name)) && [...prior.tools].every((name) => allowed.has(name))) {
+      if (state === live && prior === projection && !state.session.routeUncertain && sameProjectionAuthority(state, prior) && [...prior.declared].every((name) => visible.has(name)) && [...prior.tools].every((name) => allowed.has(name))) {
         prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
@@ -16668,7 +16671,7 @@ function larvaExtension(pi) {
     const prior = projection;
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("", prior.declared) || !sameTools(prior.visible, new Set(state.visible)) || !sameTools(prior.tools, tools)) return { action: "stop" };
+      if (prior !== projection || !sameProjectionAuthority(state, prior) || !sameTools(prior.visible, new Set(state.visible)) || !sameTools(prior.tools, tools)) return { action: "stop" };
     } catch {
       return { action: "stop" };
     }
