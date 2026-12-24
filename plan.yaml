@@ -169378,7 +169378,7 @@ phases:
       0).'
   - id: persona_tool_expose.repair_2
     name: Repair Retired-Exposure Pruning Across System Loadouts & Context Freeze
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169475,3 +169475,5 @@ phases:
     depends_on:
     - persona_tool_expose.repair_1
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-24T20:20:02.364345Z'
