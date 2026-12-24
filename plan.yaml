@@ -168750,7 +168750,7 @@ phases:
       0 failed, 0 skipped).'
 - id: persona_tool_expose
   name: Persona Tool Pre-Exposure (PersonaSpec.tools.expose, pi-larva 0.13.0)
-  status: pending
+  status: in_progress
   gate: 'All §3 and §5 requirements of design/persona-tool-exposure-spec.md verified
     on pi-larva 0.13.0: pure zero-I/O src/core/** schema/digest/policy algebra with
     100% legacy spec_digest compatibility, Native Pi 1.11+ derived two-rail provenance
@@ -168761,7 +168761,7 @@ phases:
   steps:
   - id: persona_tool_expose.core
     name: Pure Core Schema, Canonical Digest & Tool-Exposure Policy Algebra
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168854,6 +168854,8 @@ phases:
     - src/core/digest.ts
     - src/core/tool-policy.ts
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-24T19:21:22.655786Z'
   - id: persona_tool_expose.pi_extension
     name: Native Pi 1.11+ Extension Runtime, Provenance, Freeze & Live RPC Smoke
     status: pending
