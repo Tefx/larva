@@ -169258,7 +169258,7 @@ phases:
     agent: gate-reviewer
   - id: persona_tool_expose.repair_1
     name: Repair Delayed Replay Provenance & Post-Switch Prompt Coherence
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169356,3 +169356,5 @@ phases:
     depends_on:
     - persona_tool_expose.consolidate
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-24T19:56:44.028834Z'
