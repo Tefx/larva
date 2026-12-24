@@ -168876,7 +168876,7 @@ phases:
       spec verbatim; noted for Wave 2 / final receipt.'
   - id: persona_tool_expose.pi_extension
     name: Native Pi 1.11+ Extension Runtime, Provenance, Freeze & Live RPC Smoke
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -168977,9 +168977,11 @@ phases:
     depends_on:
     - persona_tool_expose.core
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-24T19:25:58.829161Z'
   - id: persona_tool_expose.cli_docs
     name: CLI fullPersona Output Parity & Architecture/Reference Documentation Sync
-    status: pending
+    status: claimed
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169055,6 +169057,8 @@ phases:
     depends_on:
     - persona_tool_expose.core
     agent: software-engineer
+    claimed_by: software-engineer
+    claimed_at: '2026-12-24T19:25:58.829571Z'
   - id: persona_tool_expose.consolidate
     name: Version 0.13.0 Bump, Codex Plugin Build Parity & Full-Workspace Convergence
     status: pending
