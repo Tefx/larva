@@ -169258,7 +169258,7 @@ phases:
     agent: gate-reviewer
   - id: persona_tool_expose.repair_1
     name: Repair Delayed Replay Provenance & Post-Switch Prompt Coherence
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169358,3 +169358,21 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-24T19:56:44.028834Z'
+    done_at: '2026-12-24T20:09:44.650427+00:00'
+    evidence: 'Merged commit 36d32ff4e24bbc098f349edf17b228fae5c2c03b onto main (ff-only
+      from 536e107e6e4b2887c8c80038e790be32e2d0ba63). Changed files: src/pi-extension.ts,
+      tests/integration/pi-extension-surface.test.ts, tests/e2e/pi-rpc.test.ts, plugins/codex/dist/pi-extension.js.
+      Fixed INV-PROVENANCE-TWO-RAIL via chronological branch-history replay derivation
+      in readToolReplay (zero schema migration on ReloadRecord v1 or larva-tool-baseline)
+      seeded on both cold resume/tree and reload handover, plus syncTools(state) in
+      session_shutdown before reload handover and replay-safe initialTools filtering;
+      fixed INV-COHERENCE-FENCE via sameProjectionAuthority(state, prior) (tracking
+      revision = state.treeRevision, checking prior.managed and prior.visible) in
+      read-only subscribePrompt while keeping prior projection intact for before_provider_request
+      and cache_warming_decision; moved session_tree badge/notifyRuntime after refreshTools.
+      Verification on committed 36d32ff4 (in isolated worktree): npm ci (exit 0);
+      npm run typecheck (exit 0); npm run build (exit 0); focused integration + native
+      Pi 1.11.0 RPC regressions (exit 0, 12/12 pass); npm test (exit 0, 650s timeout,
+      452 tests: 449 pass, 0 fail, 3 skipped, 0 cancelled); git diff --exit-code plugins/codex/
+      (exit 0 post-commit); git diff --check && git diff HEAD^ HEAD --check (exit
+      0).'
