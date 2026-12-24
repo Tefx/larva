@@ -169254,5 +169254,105 @@ phases:
     - design/larva-0.9-architecture.md
     - contracts/persona_spec.schema.json
     depends_on:
-    - persona_tool_expose.consolidate
+    - persona_tool_expose.repair_1
     agent: gate-reviewer
+  - id: persona_tool_expose.repair_1
+    name: Repair Delayed Replay Provenance & Post-Switch Prompt Coherence
+    status: pending
+    description: 'step_type: implementation
+
+      repo_change_policy: modifies_repo
+
+
+      Deliver:
+
+      - [INV-PROVENANCE-TWO-RAIL] `src/pi-extension.ts` (`readToolReplay`, `retireExposure`,
+      `syncTools`, `session_start`, `session_tree`, `stopCurrentSession`): preserve
+      exposure provenance across delayed native replay with zero schema migration
+      on `ReloadRecord` v1 or `larva-tool-baseline` (`{ baseline, visible }`). Prevent
+      a previously persona-exposed retired deferred tool `T` from being classified
+      as a manual activation, written into persisted `baseline`, or emitted in outbound
+      `payload.tools` across both (a) double `/reload` while `T` is unregistered/disconnected
+      and (b) persona switch `A -> B` (withdrawing `T`) followed by quit before the
+      next prompt and cold resume with `T` registered. Preserve disconnected manual-baseline
+      preservation for genuinely manual `baseline` tools.
+
+      - [INV-COHERENCE-FENCE] `src/pi-extension.ts` (`subscribePrompt`, `projection`,
+      persona switch / `session_tree` / lease-restore transitions): immediately after
+      a committed persona switch, branch switch, or lease restore updates `state.visible`,
+      `larva:resolve-system-prompt:v1` must resolve against current `state.visible`
+      rather than pairing the new persona prompt with stale `projection.declared`
+      from an earlier `context_with_system`. Preserve `hiddenDeclarations` semantics
+      for still-current projections and keep the prior `projection` snapshot intact
+      for `before_provider_request` and `cache_warming_decision` drift checks.
+
+      - [REGRESSIONS-AND-BUILD] `tests/integration/pi-extension-surface.test.ts`,
+      `tests/e2e/pi-rpc.test.ts`, `plugins/codex/**`: add hermetic integration and
+      native Pi 1.11.0 RPC regressions for double reload while disconnected, switch
+      + quit + cold-resume, immediate post-switch/branch/lease-restore peer resolver,
+      disconnected manual-baseline preservation, and still-current `hiddenDeclarations`;
+      rebuild via `npm run build` so tracked `plugins/codex/**` is byte-for-byte in
+      sync with `src/pi-extension.ts`.
+
+
+      Implementation Notes (Non-Binding):
+
+      - Branch history retains prior `larva-tool-baseline` / `larva-tool-declarations`
+      entries before the latest record; scanning prior entries since the last native
+      `system` loadout (or carrying branch-derived provenance without changing persisted/handover
+      schemas) can distinguish previously exposed retired tools from manual activations.
+
+      - For `larva:resolve-system-prompt:v1`, verify whether `projection` still matches
+      the active persona/visible state (`projection.managed === state.session.composeSystemPrompt("",
+      projection.declared)` and current `state.visible`) before preferring `projection.declared`,
+      leaving `projection` untouched for `before_provider_request` and `cache_warming_decision`.
+
+      - Advisory `binding_formula_edge_case` (`ns.length > 40` + `expose: ["mcp__*"]`
+      + exact `allow` for shortened name) matches the binding spec verbatim and requires
+      no code change.
+
+      - Run `npm test` with `timeout >= 600s` to clear both sequential real-time watchdog
+      E2E journeys and capture a fresh terminal aggregate receipt.
+
+
+      Boundary:
+
+      - Owner: software-engineer.
+
+      - scope.allowed_paths: ["src/pi-extension.ts", "tests/integration/pi-extension-surface.test.ts",
+      "tests/e2e/pi-rpc.test.ts", "plugins/codex/**"]
+
+      - scope.blocked_paths: ["plan.yaml", "package.json", "package-lock.json", "src/core/**",
+      "contracts/**"]
+
+      - Material effects: edits in-repo TypeScript extension, tests, and rebuilt `plugins/codex/**`
+      artifacts; hermetic temp-dir test runs only (never mutate host `~/.larva` or
+      `~/.pi/agent/settings.json`). Rollback: standard git revert.
+
+
+      Admit:
+
+      - Authority refs: `design/persona-tool-exposure-spec.md`, `src/pi-extension.ts`,
+      `tests/integration/pi-extension-surface.test.ts`, `tests/e2e/pi-rpc.test.ts`.
+
+      - Checks: `npm run typecheck && npm run build && npm test && git diff --exit-code
+      plugins/codex/ && git diff --check` (with `npm test` timeout >= 600s).
+
+      - Depends on: `persona_tool_expose.consolidate`.
+
+
+      Recovery:
+
+      - If an unforeseen contract contradiction arises, pause dependent changes, preserve
+      reproducer evidence, and escalate cleanly without modifying blocked paths or
+      schemas.'
+    verification: npm run typecheck && npm run build && npm test && git diff --exit-code
+      plugins/codex/ && git diff --check
+    refs:
+    - design/persona-tool-exposure-spec.md
+    - src/pi-extension.ts
+    - tests/integration/pi-extension-surface.test.ts
+    - tests/e2e/pi-rpc.test.ts
+    depends_on:
+    - persona_tool_expose.consolidate
+    agent: software-engineer
