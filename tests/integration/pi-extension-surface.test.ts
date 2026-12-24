@@ -1466,6 +1466,326 @@ test("provider fence requires a coherent transcript projection and never rewrite
   }
 });
 
+const exposedName = "mcp__fixture__lookup";
+function exposureHost(workspace: string) {
+  const f = tuiHost(workspace);
+  let pending: { namespace: { name: string }; ready: Promise<void> }[] = [];
+  let snapshots = 0, activations = 0;
+  const excluded = new Set<string>();
+  const activate = f.pi.setActiveTools.bind(f.pi);
+  f.pi.setActiveTools = names => {
+    activations++;
+    activate(names.filter(name => !excluded.has(name)));
+  };
+  const pi = Object.assign(f.pi, { getPendingNamespaces() {
+    snapshots++;
+    f.events.emit("exposure-snapshot");
+    return pending;
+  } });
+  larvaExtension(pi);
+  return { ...f, pi, excluded, snapshots: () => snapshots, activations: () => activations,
+    pend(name = "mcp__fixture") {
+      const { promise: ready, resolve, reject } = Promise.withResolvers<void>();
+      pending = [{ namespace: { name }, ready }];
+      return { resolve, reject };
+    },
+    clearPending() { pending = []; },
+    register(name = exposedName, parameters: unknown = { type: "object", properties: {} }) {
+      f.tools.set(name, { name, exposure: "deferred", description: name, parameters });
+    },
+    active: (name = exposedName) => pi.getActiveTools().includes(name),
+    select: (name: string) => f.commands.get("larva-persona").handler(name, f.ctx),
+    switchTool: (name: string, continue_task: boolean, signal?: AbortSignal) => f.tools.get("larva_persona_switch").execute(
+      "switch", { persona_id: name, reason: "Exercise deferred declarations", continue_task }, signal, undefined, f.ctx),
+    messages: (names = pi.getActiveTools()): SystemMessage[] => [{ role: "system", timestamp: 1, content: "Native prompt",
+      toolsAdded: names.map(name => ({ name, description: name, parameters: { type: "object", properties: {} } })) }],
+    rails: () => f.entries.findLast(entry => entry.customType === "larva-tool-baseline")?.data,
+  };
+}
+
+async function exposingAlice(t: TestContext) {
+  const env = await fixture(t);
+  t.after(isolateLarvaHome(env.home));
+  const aliceFile = join(env.home, "personas", "alice.json");
+  await writeFile(aliceFile, JSON.stringify(spec("alice", { tools: { allow: [], deny: [], expose: ["mcp__fixture__*"] } })));
+  await writeFile(join(env.home, "config.json"), JSON.stringify({ default_persona: "alice" }));
+  return { ...env, aliceFile };
+}
+
+const completedTurn = (toolResults: unknown[] = []) => ({ outcome: "completed", toolResults, messageEntryId: "assistant",
+  toolResultEntryIds: [], entries: [], continue: false, context: { messages: [] } });
+
+test("Pi exposure waits before Turn 1 and respects schema and host admission", async t => {
+  const { workspace } = await exposingAlice(t);
+  const f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  const connection = f.pend();
+  await f.emit("session_start", { reason: "startup" });
+  assert.equal(f.snapshots(), 0, "startup leaves later extensions free to advertise pending namespaces");
+  const observed = once(f.events, "exposure-snapshot");
+  const before = f.emit("before_agent_start", { messageType: "user" });
+  await observed;
+  assert.equal(f.active(), false);
+  const invalid = "mcp__fixture__invalid", cyclic = "mcp__fixture__cyclic", excluded = "mcp__fixture__excluded";
+  const literal: { self?: object } = {};
+  literal.self = literal;
+  f.register(invalid, { type: "object", properties: { $vectorSearch: { type: "string" } } });
+  f.register(cyclic, { type: "object", default: literal });
+  f.register(excluded);
+  f.excluded.add(excluded);
+  f.register();
+  connection.resolve();
+  await before;
+  const { messages } = await f.emit("context_with_system", { messages: f.messages() }) as { messages: SystemMessage[] };
+  const declared = messages.flatMap(message => message.toolsAdded ?? []).map(tool => tool.name);
+  assert.deepEqual(declared.filter(name => name.startsWith("mcp__fixture__")), [exposedName]);
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  assert.ok(!f.notifications.some(message => message.startsWith("tool-exposure:")));
+});
+
+test("Pi exposure timeout freezes replay, then reopens only on settlement; warnings are failure-only", async t => {
+  const { workspace } = await exposingAlice(t);
+  const f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  await f.emit("session_start", { reason: "startup" });
+  const warnings = () => f.notifications.filter(message => message.startsWith("tool-exposure:"));
+  const connection = f.pend();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const observed = once(f.events, "exposure-snapshot");
+  let done = false;
+  const before = f.emit("before_agent_start").then(() => { done = true; });
+  await observed;
+  // The readiness query and timer installation are synchronous in the same hook.
+  t.mock.timers.tick(9_999);
+  await Promise.resolve();
+  assert.equal(done, false);
+  t.mock.timers.tick(1);
+  await before;
+  t.mock.timers.reset();
+  assert.deepEqual(warnings(), ["tool-exposure: Timed out waiting for persona tool exposure."]);
+  assert.equal(f.active(), false);
+  f.register(); connection.resolve(); f.clearPending();
+  await f.emit("turn_end", completedTurn([{ toolName: "read" }]));
+  await f.emit("agent_end");
+  await f.emit("agent_before_settle", { ...completedTurn(), continue: true });
+  await f.emit("before_agent_start");
+  await f.emit("context_with_system", { messages: f.messages() });
+  assert.equal(f.active(), false, "retry and peer continuations share the original freeze");
+  assert.equal(f.snapshots(), 1);
+  await f.emit("agent_settled");
+  f.pend("mcp__unrelated");
+  await f.emit("before_agent_start");
+  assert.equal(f.active(), true);
+  await f.emit("agent_settled");
+  f.clearPending();
+  await f.emit("before_agent_start");
+  assert.equal(warnings().length, 1, "unrelated and absent readiness are silent");
+  await f.emit("agent_settled");
+  const rejected = f.pend();
+  const checkRejection = once(f.events, "exposure-snapshot");
+  const next = f.emit("before_agent_start");
+  await checkRejection;
+  rejected.reject(new Error(`Authorization: Bearer fixture-secret\n\x1b[31m${"😀".repeat(300)}`));
+  await next;
+  assert.equal(warnings().length, 2);
+  const diagnostic = warnings()[1].slice("tool-exposure: ".length);
+  assert.ok([...diagnostic].length <= 256);
+  assert.doesNotMatch(diagnostic, /fixture-secret|[\n\x1b]/);
+});
+
+test("Pi exposure discards cancelled waits and completions from a previous persona epoch", { timeout: 3_000 }, async t => {
+  const { workspace } = await exposingAlice(t);
+  const f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  await f.emit("session_start", { reason: "startup" });
+  const controller = new AbortController();
+  Object.assign(f.ctx, { signal: controller.signal });
+  const cancelled = f.pend();
+  const observed = once(f.events, "exposure-snapshot");
+  const first = f.emit("before_agent_start");
+  await observed;
+  const untouched = f.activations();
+  controller.abort();
+  await first; // Must return without the readiness promise settling.
+  f.register(); cancelled.resolve();
+  assert.equal(f.activations(), untouched);
+  assert.equal(f.active(), false);
+
+  Object.assign(f.ctx, { signal: undefined });
+  f.tools.delete(exposedName);
+  const stale = f.pend();
+  const nextSnapshot = once(f.events, "exposure-snapshot");
+  const second = f.emit("before_agent_start");
+  await nextSnapshot;
+  await f.select("bob");
+  await second;
+  f.register(); stale.reject(new Error("Stale connection"));
+  await f.emit("before_agent_start");
+  assert.equal(f.active(), false);
+  assert.equal(f.snapshots(), 2);
+  assert.ok(!f.notifications.some(message => message.startsWith("tool-exposure:")));
+});
+
+test("Pi exposure keeps manual ownership and retires delayed native replays across tree and reload", async t => {
+  const { workspace, aliceFile } = await exposingAlice(t);
+  let f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  await f.emit("session_start", { reason: "startup" });
+  await f.select("bob");
+  const manual = "mcp__fixture__manual";
+  f.register(manual);
+  f.pi.setActiveTools([...f.pi.getActiveTools(), manual]); // The loadout that native tool_search produces.
+  await f.emit("before_agent_start");
+  await f.emit("agent_settled");
+  assert.ok(f.rails().baseline.includes(manual));
+  await f.select("alice");
+  f.register();
+  await f.emit("before_agent_start");
+  assert.deepEqual(f.rails().visible.filter((name: string) => !f.rails().baseline.includes(name)), [exposedName]);
+  f.entries.push({ type: "message", message: { role: "system" } });
+  const aliceBranch = [...f.entries];
+  await f.emit("agent_settled");
+  await f.select("bob");
+  assert.equal(f.active(), false);
+  assert.equal(f.active(manual), true);
+  const bobBranch = [...f.entries];
+  // Navigate to a loadout Pi restored from a branch whose namespace is not yet registered.
+  f.tools.delete(exposedName);
+  f.pi.setActiveTools(f.pi.getActiveTools().filter(name => name !== exposedName));
+  f.entries.splice(0, f.entries.length, ...aliceBranch);
+  await f.emit("session_tree");
+  f.entries.splice(0, f.entries.length, ...bobBranch);
+  await f.emit("session_tree");
+  f.register(); f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+  await f.emit("before_agent_start");
+  assert.equal(f.active(), false, "late replay from the departed branch is not manual selection");
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  await f.emit("agent_settled");
+  await f.select("alice");
+  assert.equal(f.active(), true);
+  const menu = once(f.events, "dialog-opened");
+  const clear = f.shortcuts.get("ctrl+alt+p").handler(f.ctx);
+  await menu;
+  f.dialog().handleInput("\x1b[200~None\x1b[201~");
+  f.dialog().handleInput("\r");
+  await clear;
+  assert.equal(runtimeQuery(f.pi).activePersona, null);
+  assert.equal(f.active(), false);
+  assert.equal(f.active(manual), true);
+  await f.select("alice");
+  assert.equal(f.active(), true);
+  await f.emit("session_shutdown", { reason: "reload" });
+  await writeFile(aliceFile, JSON.stringify(spec("alice"))); // Reload reconciles against the updated spec.
+  f = exposureHost(workspace);
+  await f.emit("session_start", { reason: "reload" });
+  assert.ok(f.rails().baseline.includes(manual), "a disconnected manual tool still belongs to baseline");
+  f.register(); f.register(manual);
+  f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+  await f.emit("before_agent_start");
+  assert.equal(f.active(), false, "hydration remembers retired exposure while its server is absent");
+  assert.equal(f.active(manual), true, "baseline returns even without native replay");
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  // After inactivity is confirmed, a genuine new manual selection can own the same name.
+  f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+  await f.emit("tool_call", { toolName: "read", input: { path: "example" } });
+  assert.ok(f.rails().baseline.includes(exposedName));
+});
+
+for (const [boundaryEvent, continueTask] of [["turn_end", true], ["turn_end", false], ["agent_before_settle", true]] as const) test(
+  `Pi exposure preflights a committed borrow at ${boundaryEvent} (continue_task=${continueTask})`, { timeout: 3_000 }, async t => {
+  const { workspace, aliceFile } = await exposingAlice(t);
+  const f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  await f.emit("session_start", { reason: "startup" });
+  f.register();
+  await f.emit("before_agent_start");
+  assert.equal(f.active(), true);
+  await f.emit("agent_settled");
+  await f.select("bob");
+  assert.equal(f.active(), false);
+  await f.commands.get("larva-mode").handler("auto", f.ctx);
+  await f.emit("before_agent_start");
+  f.tools.delete(exposedName);
+  const connection = f.pend();
+  const cancelled = AbortSignal.abort();
+  assert.equal((await f.switchTool("alice", continueTask, cancelled)).isError, true);
+  assert.equal(runtimeQuery(f.pi).activePersona?.id, "bob");
+  f.entries.push({ type: "message", message: { role: "assistant", content: continueTask
+    ? [{ type: "toolCall", id: "switch" }]
+    : [{ type: "toolCall", id: "switch" }, { type: "toolCall", id: "read" }] } });
+  const switched = await f.switchTool("alice", continueTask);
+  assert.equal(switched.details.persistent, false, JSON.stringify(switched.details));
+  const results = [{ toolName: "larva_persona_switch", details: switched.details, isError: false }];
+  if (!continueTask) {
+    assert.equal(await f.emit("tool_call", { toolName: "read", input: { path: "example" } }), undefined);
+    results.push({ toolName: "read", details: {}, isError: false });
+  }
+  const count = f.snapshots();
+  const observed = once(f.events, "exposure-snapshot");
+  if (boundaryEvent === "agent_before_settle") await f.emit("turn_end", { ...completedTurn(), outcome: "error" });
+  const boundary = f.emit(boundaryEvent, completedTurn(results));
+  await observed;
+  assert.equal(f.active(), false);
+  f.register(); connection.resolve(); f.clearPending();
+  assert.equal((await boundary as { continue?: boolean } | undefined)?.continue, continueTask ? true : undefined);
+  assert.equal(f.snapshots(), count + 1);
+  assert.equal(f.active(), true);
+  await f.emit("agent_settled");
+  assert.equal(runtimeQuery(f.pi).activePersona?.id, "bob");
+  assert.equal(f.active(), false);
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  if (!continueTask) {
+    // An open phase and pending namespace alone do not authorize a terminal wait.
+    await f.select("alice");
+    f.pend();
+    await f.emit("turn_end", completedTurn());
+    assert.equal(f.snapshots(), count + 1);
+    f.clearPending();
+    await f.switchTool("bob", false);
+    await rm(aliceFile);
+    await f.emit("agent_settled");
+    assert.equal(runtimeQuery(f.pi).restoreFailed, true);
+    assert.equal(runtimeQuery(f.pi).activePersona?.id, "bob");
+    assert.equal(f.active(), false, "failed restore does not publish the origin's exposure");
+  }
+});
+
+test("Pi prompt resolution is read-only and coherence distinguishes declarations from callability", async t => {
+  const { workspace } = await exposingAlice(t);
+  const f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  await f.emit("session_start", { reason: "startup" });
+  f.register();
+  await f.emit("before_agent_start");
+  const project = (messages = f.messages()) => f.emit("context_with_system", { messages });
+  const provider = () => f.emit("before_provider_request", { payload: {} });
+  await project(f.messages(f.pi.getActiveTools().filter(name => name !== exposedName)));
+  await provider();
+  assert.equal(f.aborts(), 0, "native hiddenDeclarations are not required to equal visibility");
+  assert.equal(await f.emit("cache_warming_decision"), undefined);
+  f.register("mcp__fixture__late");
+  await provider();
+  assert.equal(f.aborts(), 0, "a late callable-only tool does not invalidate an admitted subset");
+  assert.equal(f.active("mcp__fixture__late"), false);
+  assert.deepEqual(await f.emit("cache_warming_decision"), { action: "stop" });
+  await project();
+  const messages = f.messages();
+  f.register(exposedName, { properties: { $vectorSearch: {} } });
+  const before = [f.snapshots(), f.activations(), f.entries.length];
+  const replies: { status: string; messages: SystemMessage[] }[] = [];
+  f.events.emit("larva:resolve-system-prompt:v1", { scope: "main", systemPrompt: "Native prompt", messages,
+    reply: (value: typeof replies[number]) => replies.push(value) });
+  assert.deepEqual([f.snapshots(), f.activations(), f.entries.length], before);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].status, "ok");
+  assert.ok(replies[0].messages[0].toolsAdded?.some(tool => tool.name === exposedName), "resolver uses the committed declaration, not live schema");
+  assert.deepEqual(await f.emit("cache_warming_decision"), { action: "stop" }, "visibility changed, callability did not");
+  assert.equal(f.active(), false);
+  assert.equal(await f.emit("tool_call", { toolName: exposedName, parentToolCallId: "nested" }), undefined);
+  await provider();
+  assert.equal(f.aborts(), 1, "a callable tool cannot validate a withdrawn declaration");
+});
+
 test("Pi credits only source-correlated provider conversation slots", { timeout: 25_000 }, () => providerFixture(async f => {
   // Real children and native tool output; vary only the parent provider's serialization.
   await f.config({ default_persona: "parent" });
@@ -1699,13 +2019,12 @@ test("structured prompt projection preserves native section replay and a single 
         sections: { ...sections, ...(typeof sections?.tools === "string" && { tools: `${sections.tools}\n\n${stale}` }), larva_persona: stale },
       }));
       const original = structuredClone(contaminated);
-      const expected = resolve(getCurrentSystemPrompt(native));
       const apply = async (messages: SystemMessage[]) =>
         (await f.emit("context_with_system", { messages }) as { messages: SystemMessage[] } | undefined)?.messages;
       const projected = await apply(contaminated);
       assert.ok(projected);
       const rendered = getCurrentSystemPrompt(projected);
-      assert.equal(rendered, expected);
+      assert.equal(rendered, resolve(getCurrentSystemPrompt(native)), "resolver reads the latest committed declarations");
       assert.equal(resolve(rendered), rendered);
       assert.equal(rendered.match(/larva:active-persona:begin/g)?.length, 1);
       assert.deepEqual(contaminated, original);
@@ -1729,7 +2048,6 @@ test("structured prompt projection preserves native section replay and a single 
     await writeFile(join(home, "personas", "alice.json"), JSON.stringify(spec("alice", { tools: { allow: ["read", "write"], deny: ["write"] } })));
     f.refuseBaselineWrites();
     await f.commands.get("larva-persona").handler("alice", f.ctx);
-    assert.doesNotMatch(resolve(stale), /larva_persona_switch|larva_subagent/);
     const winning = tool("read", "winning declaration");
     const messages = [
       { ...head, toolsAdded: [tool("read", "stale declaration"), tool("write"), tool("larva_parent"), tool("larva_subagent"), tool("larva_persona_switch")] },
@@ -1738,6 +2056,7 @@ test("structured prompt projection preserves native section replay and a single 
     const projected = await f.emit("context_with_system", { messages }) as { messages: SystemMessage[] };
     assert.deepEqual(projected.messages.flatMap(message => message.toolsAdded ?? []), [winning]);
     assert.doesNotMatch(getCurrentSystemPrompt(projected.messages), /larva_persona_switch|larva_subagent/);
+    assert.doesNotMatch(resolve(stale), /larva_persona_switch|larva_subagent/);
     assert.deepEqual(projected.messages.at(-1)?.toolsRemoved?.map(({ name }) => name), ["write", "larva_parent", "larva_subagent", "larva_persona_switch"]);
     assert.equal(await f.emit("context_with_system", projected), undefined);
     assert.equal(await f.emit("before_provider_request", { payload: projected }), undefined);

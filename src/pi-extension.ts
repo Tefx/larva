@@ -9,7 +9,7 @@ import { redactCredentials } from "./core/redact.ts";
 import { modelMapProfilePath, resolveLarvaHome } from "./core/paths.ts";
 import { clipCodePoints, isRecord } from "./core/predicates.ts";
 import { evaluateEffectiveCanSpawn } from "./core/spawn-policy.ts";
-import { composeToolPolicy, evaluateToolInvocation } from "./core/tool-policy.ts";
+import { composeToolPolicy, evaluateToolInvocation, selectExposedTools, selectPendingNamespacesForExpose } from "./core/tool-policy.ts";
 import type { EffectiveCanSpawn, LarvaRuntimeStateV1, PersonaSpec, SubagentWaitToolInput } from "./core/types.ts";
 import { entryData, reloadSessionProjection, SessionContext, type ChildProfileReport, type SessionAdapter, type SessionReloadSnapshot } from "./runtime/session-context.ts";
 import { branchCallbackEvidence, callbackText, isActionableUplink, type FrameBridge } from "./runtime/settlement-barrier.ts";
@@ -30,9 +30,29 @@ const forkKey = Symbol.for("larva.0.9.pi-session-fork");
 const supervisorKey = Symbol.for("larva.0.9.native-subagent-supervisor");
 const legacyFleetKey = Symbol.for("larva.pi.subagent.shared-state.v1");
 const HANDOVER_TIMEOUT_MS = 30_000;
+const DEFAULT_EXPOSE_WAIT_MS = 10_000;
+type ToolInfo = ReturnType<ExtensionAPI["getAllTools"]>[number] & { parameters?: unknown };
+type NativePi = ExtensionAPI & { getPendingNamespaces?(): readonly { namespace: { name: string }; ready: Promise<void> }[] };
 const TOOL_BASELINE = "larva-tool-baseline";
 const LEGACY_TOOL_BASELINE = "larva-tool-declarations";
-type FleetBinding = { key: string; home: string; initialTools: string[]; baseline: string[]; visible: string[] };
+type ToolRails = { baseline: string[]; visible: string[] };
+type FleetBinding = ToolRails & { key: string; home: string; initialTools: string[] };
+type ToolReplay = { recorded?: ToolRails; hasLoadout: boolean };
+
+function readToolReplay(branch: readonly unknown[]): ToolReplay {
+  const validNames = (value: unknown): value is string[] => Array.isArray(value) && value.every((name: unknown) => typeof name === "string");
+  let recorded: ToolRails | undefined;
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    const data = entryData(entry, TOOL_BASELINE);
+    if (data && validNames(data.baseline) && validNames(data.visible)) { recorded = { baseline: data.baseline, visible: data.visible }; break; }
+    const legacy = entryData(entry, LEGACY_TOOL_BASELINE);
+    if (legacy && validNames(legacy.selected) && validNames(legacy.applied)) { recorded = { baseline: legacy.selected, visible: legacy.applied }; break; }
+  }
+  return { recorded, hasLoadout: branch.some(entry => isRecord(entry) && entry.type === "message" &&
+    isRecord(entry.message) && entry.message.role === "system") };
+}
+
 type ReloadRecord = FleetBinding & { schema_version: 1; snapshot: SessionReloadSnapshot; supervisor: SubagentSupervisor };
 type SubagentMessage = Parameters<NativeBinding["steer"]>[0];
 type ActionableCallback =
@@ -470,19 +490,32 @@ function nativeCallbacks(pi: ExtensionAPI, ctx: ExtensionContext, child: boolean
   };
 }
 
-export default function larvaExtension(pi: ExtensionAPI): void {
+export default function larvaExtension(pi: NativePi): void {
   pi.registerFlag("larva-persona", { description: "Activate a Larva persona at startup", type: "string" });
   pi.registerFlag("larva-mode", { description: "Initial Larva switch mode: manual, confirm, auto, or free", type: "string" });
   const env = process.env;
   const child = env.LARVA_PI_LAUNCHED === "1";
   const descendant = child || Number(env.LARVA_PI_SUBAGENT_DEPTH) > 0;
   let live: (FleetBinding & { session: SessionContext; supervisor: SubagentSupervisor; personas: PersonaStore;
-    ctx: ExtensionContext; callbacks: ReturnType<typeof nativeCallbacks>; treeRevision: number; launchPersona?: PersonaSpec }) | undefined;
+    ctx: ExtensionContext; callbacks: ReturnType<typeof nativeCallbacks>; treeRevision: number; launchPersona?: PersonaSpec;
+    retiredExposed: Set<string>; exposePhase: "open" | "frozen"; switchedThisTurn: boolean }) | undefined;
+  let exposeWaitEpoch = 0;
+  let exposeWaitAbort = new AbortController();
+  function reopenExposure(state = live) {
+    exposeWaitEpoch++;
+    exposeWaitAbort.abort();
+    exposeWaitAbort = new AbortController();
+    if (state) {
+      state.exposePhase = "open";
+      state.switchedThisTurn = false;
+    }
+  }
   let profileTransition: ProfileTransition | undefined;
   let dispose: (() => void) | undefined;
   let selectingRoute = false;
   let uncertainModelEntry: string | undefined;
-  let projection: { managed: string; declared: ReadonlySet<string>; tools: Set<string>; bodies?: BodyProjection; requested?: Set<string> } | undefined;
+  let projection: { managed: string; visible: ReadonlySet<string>; declared: ReadonlySet<string>; tools: ReadonlySet<string>;
+    bodies?: BodyProjection; requested?: Set<string> } | undefined;
   const lastModelEntry = (ctx: ExtensionContext) => ctx.sessionManager.getBranch().findLast(entry => entry.type === "model_change");
   const reconcileRecordedModel = async (state: NonNullable<typeof live>, ctx: ExtensionContext) => {
     if (!state.session.routeUncertain || selectingRoute || !ctx.isIdle() || state !== live) return;
@@ -496,8 +529,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
   const subscribePrompt = () => pi.events.on(LARVA_RESOLVE_SYSTEM_PROMPT_EVENT, request => {
     const state = live;
     if (!state) { replyToSystemPrompt(request); return; }
-    const visible = new Set(composeToolPolicy(pi.getActiveTools(), policy(state)));
-    state.session.resolveSystemPrompt(request, visible);
+    state.session.resolveSystemPrompt(request, projection?.declared ?? new Set(state.visible));
   });
   let unsubscribePrompt: (() => void) | undefined = subscribePrompt();
   type ReloadView = { key: string; supervisor: SubagentSupervisor; session: SessionContext["runtimeState"] };
@@ -570,51 +602,104 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     ...state.visible, ...composeToolPolicy(pi.getAllTools().filter(tool => tool.exposure === "codemode" || tool.exposure === "deferred")
       .map(tool => tool.name), rules),
   ]);
-  const syncTools = (state = current(), branch?: readonly unknown[]) => {
-    const active = pi.getActiveTools();
-    const registered = new Set(pi.getAllTools().map(tool => tool.name));
-    const validNames = (value: unknown): value is string[] => Array.isArray(value) && value.every((name: unknown) => typeof name === "string");
-    let restored: { baseline: string[]; visible: string[] } | undefined;
-    if (branch) for (let index = branch.length - 1; index >= 0; index--) {
-      const entry = branch[index];
-      const data = entryData(entry, TOOL_BASELINE);
-      if (data && validNames(data.baseline) && validNames(data.visible)) { restored = { baseline: data.baseline, visible: data.visible }; break; }
-      const legacy = entryData(entry, LEGACY_TOOL_BASELINE);
-      if (legacy && validNames(legacy.selected) && validNames(legacy.applied)) { restored = { baseline: legacy.selected, visible: legacy.applied }; break; }
+  const sameTools = (left: ReadonlySet<string>, right: ReadonlySet<string>) =>
+    left.size === right.size && [...left].every(name => right.has(name));
+  const retireExposure = (state: NonNullable<typeof live>, rails: ToolRails = state) => {
+    const baseline = new Set(rails.baseline);
+    for (const name of rails.visible) if (!baseline.has(name)) state.retiredExposed.add(name);
+  };
+  const syncTools = (state: NonNullable<typeof live>, replay?: ToolReplay) => {
+    const active = new Set(pi.getActiveTools());
+    const registry: readonly ToolInfo[] = pi.getAllTools();
+    const registered = new Set(registry.map(tool => tool.name));
+    const restored = replay?.recorded;
+    if (restored) retireExposure(state, restored);
+    const previousBaseline = new Set(restored?.baseline ?? (replay ? [] : state.baseline));
+    const previousVisible = new Set(restored?.visible ?? (replay ? [] : state.visible));
+    const previousExposed = new Set([...previousVisible].filter(name => !previousBaseline.has(name)));
+    // Absence while a server is disconnected does not prove a manual disable.
+    const baseline = replay && !replay.hasLoadout ? new Set(restored?.baseline ?? state.initialTools)
+      : new Set([...previousBaseline].filter(name => !registered.has(name) || !previousVisible.has(name) || active.has(name)));
+    if (!replay || replay.hasLoadout) for (const name of active) {
+      if (!previousBaseline.has(name) && !previousExposed.has(name) && !state.retiredExposed.has(name)) baseline.add(name);
     }
-    const recordedBaseline = restored?.baseline;
-    const recordedVisible = restored?.visible;
-    const previous = branch ? recordedBaseline ?? active : state.baseline;
-    const previousVisible = branch ? recordedVisible ?? active : state.visible;
-    // Pi replays its visible declaration loadout on tree/resume. Restore only
-    // the tool names removed by Larva, never names explicitly disabled in Pi.
-    const hasLoadout = branch?.some(entry => isRecord(entry) && entry.type === "message" &&
-      isRecord(entry.message) && entry.message.role === "system");
-    const baseline = branch && !hasLoadout ? recordedBaseline ?? state.initialTools
-      : [...new Set([...previous.filter(name => !previousVisible.includes(name) || active.includes(name)), ...active])];
     const rules = policy(state);
-    const sameTools = (left: readonly string[], right: readonly string[]) =>
-      left.length === right.length && left.every(name => right.includes(name));
-    state.baseline = baseline.filter(name => registered.has(name));
-    state.visible = composeToolPolicy(state.baseline, rules);
-    if (!sameTools(active, state.visible)) pi.setActiveTools(state.visible);
-    state.visible = pi.getActiveTools();
-    if (branch ? !restored || !sameTools(previous, state.baseline) || !sameTools(previousVisible, state.visible)
-      : !sameTools(previous, state.baseline) || !sameTools(previousVisible, state.visible)) {
+    // Frozen runs can retain or lose exposure, but only a baseline tool can be
+    // added without a new persona preflight (e.g. a native tool_search action).
+    const candidates = state.exposePhase === "open" ? registry : registry.filter(({ name }) =>
+      baseline.has(name) || (previousExposed.has(name) && active.has(name)));
+    const { activeNames } = selectExposedTools(candidates, [...baseline], rules);
+    if (!sameTools(active, new Set(activeNames))) pi.setActiveTools(activeNames);
+    const visible = new Set(pi.getActiveTools());
+    for (const name of previousExposed) if (!visible.has(name)) state.retiredExposed.add(name);
+    for (const name of state.retiredExposed) {
+      if (baseline.has(name) || (registered.has(name) && !visible.has(name))) state.retiredExposed.delete(name);
+    }
+    state.baseline = [...baseline];
+    state.visible = [...visible];
+    if ((replay && !restored) || !sameTools(previousBaseline, baseline) || !sameTools(previousVisible, visible)) {
       try { pi.appendEntry(TOOL_BASELINE, { baseline: state.baseline, visible: state.visible }); }
       catch { /* Recording the baseline is not authority to bypass the applied policy. */ }
     }
     return rules;
   };
-  const refreshTools = async (state: NonNullable<typeof live>, branch?: readonly unknown[]) => {
+  const refreshTools = async (state: NonNullable<typeof live>, replay?: ToolReplay, signal?: AbortSignal) => {
+    const epoch = exposeWaitEpoch;
     const launchId = env.LARVA_PI_INITIAL_PERSONA_ID;
-    if (descendant && launchId) {
-      const launchPersona = await state.personas.get(launchId).catch(() => undefined);
-      state.launchPersona = launchPersona?.can_spawn === false ? undefined : launchPersona;
-    } else state.launchPersona = undefined;
-    if (state !== live) throw new LarvaError("LARVA_SESSION_BUSY", "Larva session was replaced.");
-    return syncTools(state, branch);
+    const launchPersona = descendant && launchId ? await state.personas.get(launchId).catch(() => undefined) : undefined;
+    if (state !== live || epoch !== exposeWaitEpoch || signal?.aborted) {
+      throw new LarvaError("LARVA_SESSION_BUSY", "Larva session or tool authority changed.");
+    }
+    state.launchPersona = launchPersona?.can_spawn === false ? undefined : launchPersona;
+    return syncTools(state, replay);
   };
+  async function prepareExposure(state: NonNullable<typeof live>, signal?: AbortSignal): Promise<boolean> {
+    const epoch = exposeWaitEpoch;
+    const cancelled = () => state !== live || exposeWaitEpoch !== epoch || signal?.aborted;
+    if (cancelled()) return false;
+    const toolPolicy = state.session.activePersona?.tools;
+    const getPendingNamespaces = typeof pi.getPendingNamespaces === "function" ? pi.getPendingNamespaces : undefined;
+    const canWait = state.exposePhase === "open" && !!toolPolicy?.expose?.length && getPendingNamespaces !== undefined;
+    let warning: string | undefined;
+    if (canWait) {
+      const pending = getPendingNamespaces.call(pi);
+      const names = new Set(selectPendingNamespacesForExpose(pending.map(({ namespace }) => namespace.name), toolPolicy));
+      const matching = pending.filter(({ namespace }) => names.has(namespace.name));
+      if (matching.length) {
+        const abort = signal ? AbortSignal.any([signal, exposeWaitAbort.signal]) : exposeWaitAbort.signal;
+        const { promise, resolve } = Promise.withResolvers<"timeout" | "cancelled">();
+        const onAbort = () => resolve("cancelled");
+        const timer = setTimeout(() => resolve("timeout"), DEFAULT_EXPOSE_WAIT_MS);
+        abort.addEventListener("abort", onAbort, { once: true });
+        if (abort.aborted) onAbort();
+        try {
+          const result = await Promise.race([Promise.allSettled(matching.map(({ ready }) => ready)), promise]);
+          if (result === "cancelled" || cancelled()) return false;
+          if (result === "timeout") warning = "Timed out waiting for persona tool exposure.";
+          else {
+            const failed = result.find(item => item.status === "rejected");
+            if (failed) {
+              const reason: unknown = failed.reason;
+              const detail = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "readiness rejected";
+              warning = `Persona tool readiness failed: ${detail}`;
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+          abort.removeEventListener("abort", onAbort);
+        }
+      }
+    }
+    try { await refreshTools(state, undefined, signal); }
+    catch (error) { if (cancelled()) return false; throw error; }
+    if (cancelled()) return false;
+    if (canWait) state.exposePhase = "frozen";
+    if (warning) {
+      try { reportPiOutcome(state.ctx, "tool-exposure", { warning: { message: clipCodePoints(terminalText(redactCredentials(warning)), 256) } }); }
+      catch { /* The diagnostic must not veto a fail-open request. */ }
+    }
+    return true;
+  }
   const badge = (ctx: ExtensionContext, session: SessionContext) => ctx.ui.setStatus("larva", session.badge);
   const installAutocomplete = (ctx: ExtensionContext) => {
     if (ctx.mode !== "tui" || autocompleteUIs.has(ctx.ui)) return;
@@ -753,10 +838,17 @@ export default function larvaExtension(pi: ExtensionAPI): void {
               if (committed) profileTransition.fence = supervisor.commitProfile(committed.name, fleet, committed.map);
             }
           }
-          if (live?.session === session) {
+          const state = live;
+          if (state?.session === session) {
+            if (action === "persona-switch" || action === "persona-restore" ||
+                (action === "larva-persona" && isRecord(data) && "persona_id" in data)) {
+              retireExposure(state);
+              reopenExposure(state);
+              state.switchedThisTurn = action === "persona-switch";
+            }
+            if (action !== "startup") syncTools(state);
             notifyRuntime();
             badge(ctx, session);
-            if (action !== "startup") syncTools();
           }
           if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         },
@@ -798,11 +890,21 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       const callbacks: ReturnType<typeof nativeCallbacks> = nativeCallbacks(pi, ctx, child,
         () => live?.callbacks === callbacks && !session.routeUncertain);
       const state = live = { key, home, personas, session, supervisor, ctx, callbacks, treeRevision: 0,
-        initialTools: saved?.initialTools ?? baseline, baseline: saved?.baseline ?? baseline, visible: saved?.visible ?? baseline };
+        initialTools: saved?.initialTools ?? baseline, baseline: saved?.baseline ?? baseline, visible: saved?.visible ?? baseline,
+        retiredExposed: new Set(), exposePhase: "open", switchedThisTurn: false };
+      reopenExposure(state);
+      const replay = saved ? undefined : readToolReplay(branch);
+      if (saved) retireExposure(state);
+      else if (replay?.recorded) {
+        retireExposure(state, replay.recorded);
+        // A cold resume can start with Pi's restored exposure already active.
+        // Do not make it a default for older branches with no loadout record.
+        state.initialTools = baseline.filter(name => !state.retiredExposed.has(name));
+      }
       host[supervisorKey] = supervisor;
       unclaimed = undefined;
       // Finish fallible session setup before any buffered usage can be recorded.
-      await refreshTools(state, saved ? undefined : branch);
+      await refreshTools(state, replay);
       installAutocomplete(ctx);
       const binding: NativeBinding = {
         sessionKey: key,
@@ -859,6 +961,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const state = live;
     live = undefined;
     projection = undefined;
+    reopenExposure();
     if (!state) return;
     const { key, home, session, supervisor, initialTools, baseline, visible } = state;
     supervisor.beginReload();
@@ -920,13 +1023,15 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     const state = live;
     if (!state) return;
     state.treeRevision++;
+    retireExposure(state);
+    reopenExposure(state);
     const config = state.session.config;
     if (!config) return;
     const branch = ctx.sessionManager.getBranch();
     await state.session.initialize(config, branch, "tree");
     if (state.session.routeUncertain) uncertainModelEntry = lastModelEntry(ctx)?.id;
     badge(ctx, state.session);
-    await refreshTools(state, branch);
+    await refreshTools(state, readToolReplay(branch));
     notifyRuntime();
   });
   pi.on("model_select", async ({ source }, ctx) => {
@@ -939,8 +1044,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     if (!state) { ctx.abort(); return; }
     await reconcileRecordedModel(state, ctx);
     if (event.messageType === "user") await state.session.beginUserTurn();
-    await refreshTools(state);
-    if (state.session.routeUncertain) ctx.abort();
+    if (await prepareExposure(state, ctx.signal) && state.session.routeUncertain) ctx.abort();
   });
   pi.on("message_start", async ({ message }) => {
     // Queued steering and follow-up user messages bypass before_agent_start.
@@ -955,9 +1059,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     if (!state || state.session.routeUncertain) { ctx.abort(); return; }
     try {
       const tools = allowedTools(state, await refreshTools(state));
-      const { managed, declared, messages } = projectTranscript(event, new Set(state.visible),
+      const visible = new Set(state.visible);
+      const { managed, declared, messages } = projectTranscript(event, visible,
         names => state.session.composeSystemPrompt("", names));
-      projection = { managed, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
+      projection = { managed, visible, declared, tools, bodies: projectedBodies(messages ?? event.messages, ctx) };
       return messages && { messages };
     } catch { ctx.abort(); }
   });
@@ -967,8 +1072,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     try {
       const rules = await refreshTools(state);
       const allowed = allowedTools(state, rules);
+      const visible = new Set(state.visible);
       if (state === live && prior === projection && !state.session.routeUncertain &&
-          prior.managed === state.session.composeSystemPrompt("", prior.declared) && [...prior.tools].every(name => allowed.has(name))) {
+          prior.managed === state.session.composeSystemPrompt("", prior.declared) &&
+          [...prior.declared].every(name => visible.has(name)) && [...prior.tools].every(name => allowed.has(name))) {
         prior.requested = requestBodies(payload, prior.bodies);
         return;
       }
@@ -983,10 +1090,10 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     try {
       const tools = allowedTools(state, await refreshTools(state));
       if (prior !== projection || prior.managed !== state.session.composeSystemPrompt("", prior.declared) ||
-          tools.size !== prior.tools.size || [...tools].some(name => !prior.tools.has(name))) return { action: "stop" };
+          !sameTools(prior.visible, new Set(state.visible)) || !sameTools(prior.tools, tools)) return { action: "stop" };
     } catch { return { action: "stop" }; }
   });
-  pi.on("turn_end", async event => {
+  pi.on("turn_end", async (event, ctx) => {
     const state = live;
     if (!state) return;
     if (projection) {
@@ -995,22 +1102,29 @@ export default function larvaExtension(pi: ExtensionAPI): void {
       projection.requested = undefined;
     }
     state.session.endContinuationTurn();
-    // Native tools can change launch authority before Pi prepares the next request.
-    await refreshTools(state);
-    if (state !== live || event.outcome !== "completed") return;
-    // Pi owns the immediate continuation; a user message would reset the borrow
-    // chain. Persona continuation and callbacks share this boundary.
-    const continuation = event.toolResults.some(result => result.toolName === "larva_persona_switch"
+    const switched = state.switchedThisTurn;
+    state.switchedThisTurn = false;
+    // Pi owns the immediate continuation; a user message would reset the borrow chain.
+    const continuation = event.outcome === "completed" && event.toolResults.some(result => result.toolName === "larva_persona_switch"
       && !result.isError && isRecord(result.details) && result.details.terminate === true)
       ? await state.session.continueTurn() : undefined;
     if (state !== live) return;
+    if (event.outcome === "completed" && (continuation?.status === "continue" || (switched && event.toolResults.length))) {
+      if (!await prepareExposure(state, ctx.signal)) return;
+    } else {
+      // Native tools can change launch authority before Pi prepares the next request.
+      await refreshTools(state);
+    }
+    if (state !== live || event.outcome !== "completed") return;
     const callbacks = state.callbacks.flush(state.supervisor, event);
     return continuation?.status === "continue" ? { ...callbacks, continue: true } : callbacks;
   });
-  pi.on("agent_before_settle", async event => {
+  pi.on("agent_before_settle", async (event, ctx) => {
     const state = live;
     if (!state || event.outcome !== "completed") return;
     const result = await state.session.continueTurn();
+    if (state !== live) return;
+    if (result.status === "continue" && !await prepareExposure(state, ctx.signal)) return;
     if (state !== live) return;
     const callbacks = state.callbacks.flush(state.supervisor, event);
     return result.status === "continue" ? { ...callbacks, continue: true } : callbacks;
@@ -1023,6 +1137,7 @@ export default function larvaExtension(pi: ExtensionAPI): void {
     try { await state.session.settleTurn({ allowContinuation: false }); }
     finally {
       if (state === live) {
+        reopenExposure(state);
         const last = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
         const stop = last?.type === "message" && last.message.role === "assistant" ? last.message.stopReason : undefined;
         const abnormal = event.aborted || stop === "error" || stop === "aborted";

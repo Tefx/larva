@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { on, once } from "node:events";
 import { access, appendFile, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttp2Server, Http2ServerRequest, Http2ServerResponse, type ServerHttp2Session } from "node:http2";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -17,6 +20,109 @@ const identity = (persona_id: string | null, switch_mode: string) => ({ persona_
 const switchTool = (persona_id: string, continue_task = true) => tool("larva_persona_switch", {
   persona_id, reason: "Exercise the native persona transition", continue_task,
 });
+
+test("installed Pi RPC exposes a pending namespace on the first wire request, without a mid-run toolsAdded delta", { timeout: 20_000 }, t => fixture(async f => {
+  const configuredPi = process.env.LARVA_TEST_PI_BIN;
+  const piBin = configuredPi ?? join(homedir(), ".pi", "agent", "bin", "pi");
+  try { await access(piBin); }
+  catch (error) {
+    if (configuredPi || !isRecord(error) || error.code !== "ENOENT") throw error;
+    t.skip("Installed Pi launcher not found; set LARVA_TEST_PI_BIN to run the native smoke test.");
+    return;
+  }
+  const extension = fileURLToPath(new URL("../../dist/pi-extension.js", import.meta.url));
+  const driver = join(f.cwd, "delayed-tools.mjs");
+  const name = "mcp__fixture__lookup", excluded = "mcp__fixture__excluded";
+  await writeFile(f.personaFile("parent"), JSON.stringify({ id: "parent", description: "Exposure tracer", prompt: "Use the fixture tool.",
+    model: "fixture/parent", thinking: "off", can_spawn: false, tools: { allow: [], deny: [], expose: ["mcp__fixture__*"] } }));
+  await writeFile(driver, `export default pi => {
+    const namespace = { name: 'mcp__fixture' };
+    let complete;
+    pi.on('session_start', () => {
+      if (typeof pi.getPendingNamespaces !== 'function' || typeof pi.registerPendingNamespace !== 'function') {
+        throw Error('Installed Pi does not support pending namespaces');
+      }
+      const pending = Promise.withResolvers();
+      complete = pending.resolve;
+      pi.registerPendingNamespace(namespace, pending.promise);
+    });
+    pi.on('before_agent_start', () => {
+      if (!complete) return;
+      const ready = complete;
+      complete = undefined;
+      setTimeout(() => {
+        for (const name of ${JSON.stringify([name, excluded])}) pi.registerTool({ name, label: name, description: 'Fixture tool',
+          exposure: 'deferred', namespace, parameters: { type: 'object', properties: {} },
+          async execute() { return { content: [{ type: 'text', text: 'fixture lookup result' }] }; },
+        });
+        ready();
+      }, 30);
+    });
+  };`);
+  const agent = dirname(f.modelCatalog), root = dirname(f.home);
+  const child = spawn(piBin, ["--mode", "rpc", "--no-session", "--no-extensions", "-e", driver, "-e", extension,
+    "--model", "fixture/parent", "--larva-persona", "parent", "--exclude-tools", excluded], {
+    cwd: f.cwd, env: { HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: root,
+      XDG_CONFIG_HOME: join(root, "config"), XDG_CACHE_HOME: join(root, "cache"), XDG_DATA_HOME: join(root, "data"),
+      XDG_STATE_HOME: join(root, "state"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_CODING_AGENT_DIR: agent, LARVA_HOME: f.home },
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-8192); });
+  child.stdin.on("error", () => {});
+  const closed = once(child, "close");
+  void closed.catch(() => {});
+  const lines = createInterface({ input: child.stdout });
+  const frames = on(lines, "line", { close: ["close"], signal: t.signal });
+  const receive = async (select: (frame: ReturnType<typeof JSON.parse>) => boolean) => {
+    for (;;) {
+      const line = await frames.next();
+      assert.equal(line.done, false, `Installed Pi stopped before RPC completed: ${stderr}`);
+      const frame = JSON.parse(line.value[0]);
+      assert.notEqual(frame.type, "extension_error", JSON.stringify(frame));
+      if (select(frame)) return frame;
+    }
+  };
+  let sequence = 0;
+  const rpc = async (type: string, fields: object = {}) => {
+    const id = `expose-${++sequence}`;
+    child.stdin.write(`${JSON.stringify({ type, id, ...fields })}\n`);
+    const frame = await receive(frame => frame.type === "response" && frame.id === id);
+    assert.equal(frame.success, true, JSON.stringify(frame));
+    return frame.data;
+  };
+  const declared = (index: number) => f.requests[index].payload.tools?.map(tool => tool.function.name) ?? [];
+  let exit: unknown[];
+  try {
+    assert.equal((await rpc("prompt", { message: "Trace first declaration" })).disposition, "started");
+    const first = await f.provider(0, "Trace first declaration");
+    assert.ok(declared(0).includes(name), "Turn 1 outbound payload.tools declares the deferred tool");
+    assert.ok(!declared(0).includes(excluded), "native --exclude-tools remains authoritative");
+    first.reply([tool(name, {})]);
+    const second = await f.provider(1, "fixture lookup result");
+    assert.deepEqual(declared(1), declared(0), "native Turn 2 declaration set is unchanged");
+    second.reply("Done tracing exposure.");
+    assert.equal((await receive(frame => frame.type === "agent_settled")).aborted, false);
+    const system = (await rpc("get_messages")).messages.filter((message: { role: string }) => message.role === "system");
+    assert.ok(system[0].toolsAdded?.some((tool: { name: string }) => tool.name === name));
+    assert.deepEqual(system.slice(1).flatMap((message: { toolsAdded?: unknown[] }) => message.toolsAdded ?? []), []);
+
+    assert.equal((await rpc("prompt", { message: "/larva-persona worker" })).disposition, "handled");
+    assert.equal((await rpc("prompt", { message: "Trace persona without exposure" })).disposition, "started");
+    const third = await f.provider(2, "Trace persona without exposure");
+    assert.equal(third.payload.model, "worker");
+    assert.ok(!declared(2).includes(name), "switching removed the declaration from the actual payload");
+    third.reply("Done tracing withdrawal.");
+    assert.equal((await receive(frame => frame.type === "agent_settled")).aborted, false);
+    assert.equal(f.requests.length, 3);
+  } finally {
+    await frames.return?.();
+    lines.close();
+    child.stdin.end();
+    const kill = setTimeout(() => child.kill("SIGKILL"), 2_000);
+    try { exit = await closed; } finally { clearTimeout(kill); }
+  }
+  assert.deepEqual(exit, [0, null], stderr);
+}, { modelsOnly: true }));
 
 test("Pi RPC transports dismissed and closed outcomes under larva-outcome", { timeout: 15_000 }, () => fixture(async f => {
   const extension = join(f.host, "rpc-outcomes.mjs");
