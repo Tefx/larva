@@ -21,8 +21,8 @@ const switchTool = (persona_id: string, continue_task = true) => tool("larva_per
   persona_id, reason: "Exercise the native persona transition", continue_task,
 });
 
-for (const transition of ["double reload", "switch and cold resume"] as const) test(
-  `installed Pi RPC exposes a pending namespace on the first request and rejects stale replay after ${transition}`,
+for (const transition of ["double reload", "switch and cold resume", "search after persisted removal", "search after pending replay expires"] as const) test(
+  `installed Pi RPC tracks deferred tool ownership through ${transition}`,
   { timeout: 25_000 }, t => fixture(async f => {
   const configuredPi = process.env.LARVA_TEST_PI_BIN;
   const piBin = configuredPi ?? join(homedir(), ".pi", "agent", "bin", "pi");
@@ -35,6 +35,7 @@ for (const transition of ["double reload", "switch and cold resume"] as const) t
   const extension = fileURLToPath(new URL("../../dist/pi-extension.js", import.meta.url));
   const driver = join(f.cwd, "delayed-tools.mjs"), registration = join(f.cwd, "registration");
   const name = "mcp__fixture__lookup", excluded = "mcp__fixture__excluded";
+  const search = transition === "search after persisted removal" || transition === "search after pending replay expires";
   const parent = { id: "parent", description: "Exposure tracer", prompt: "Use the fixture tool.",
     model: "fixture/parent", thinking: "off", can_spawn: false };
   await writeFile(f.personaFile("parent"), JSON.stringify({ ...parent, tools: { allow: [], deny: [], expose: ["mcp__fixture__*"] } }));
@@ -58,7 +59,15 @@ for (const transition of ["double reload", "switch and cold resume"] as const) t
         reply: result => ctx.ui.setStatus('fixture-prompt', JSON.stringify(result)) });
     } });
     if (existsSync(${JSON.stringify(registration)})) {
-      if (readFileSync(${JSON.stringify(registration)}, 'utf8') === 'registered') register();
+      const mode = readFileSync(${JSON.stringify(registration)}, 'utf8');
+      if (mode === 'registered') register();
+      if (mode === 'register-on-search') pi.on('tool_call', event => {
+        if (event.toolName !== 'tool_search') return;
+        const name = ${JSON.stringify(name)};
+        if (pi.getAllTools().some(tool => tool.name === name)) throw Error('Fixture tool registered before search');
+        register();
+        if (pi.getActiveTools().includes(name)) throw Error('Registration unexpectedly replayed the fixture tool');
+      });
       return;
     }
     let complete;
@@ -82,7 +91,11 @@ for (const transition of ["double reload", "switch and cold resume"] as const) t
   };`);
   const agent = dirname(f.modelCatalog), root = dirname(f.home);
   function start(sessionFile?: string) {
-    const child = spawn(piBin, ["--mode", "rpc", "--no-extensions", "-e", driver, "-e", extension, "--exclude-tools", excluded,
+    // On the search run, connect after Larva's tool_call admission but before
+    // native tool_search executes; no refresh sees the newly registered tool idle.
+    const extensions = search && sessionFile ? [extension, driver] : [driver, extension];
+    const child = spawn(piBin, ["--mode", "rpc", "--no-extensions", ...extensions.flatMap(path => ["-e", path]),
+      "--exclude-tools", excluded, ...(search ? ["-e", "builtin:tool-search", "--tools", "+tool_search"] : []),
       ...(sessionFile ? ["--session", sessionFile] : ["--model", "fixture/parent", "--larva-persona", "parent"])], {
       cwd: f.cwd, env: { HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: root,
         XDG_CONFIG_HOME: join(root, "config"), XDG_CACHE_HOME: join(root, "cache"), XDG_DATA_HOME: join(root, "data"),
@@ -158,6 +171,50 @@ for (const transition of ["double reload", "switch and cold resume"] as const) t
     };
     assert.ok(rails().visible.includes(name));
     assert.ok(!rails().baseline.includes(name));
+    if (search) {
+      await command("/larva-persona worker");
+      assert.ok(!rails().visible.includes(name));
+      let next = 2;
+      if (transition === "search after persisted removal") {
+        assert.equal((await rpc("prompt", { message: "Persist the tool removal" })).disposition, "started");
+        const removal = await f.provider(next++, "Persist the tool removal");
+        assert.ok(!declared(next - 1).includes(name));
+        removal.reply("Tool removed.");
+        await pi.settled();
+      }
+      const recordedRemoval = () => SessionManager.open(sessionFile).getBranch().some(e =>
+        e.type === "message" && e.message.role === "system" && e.message.toolsRemoved?.some(tool => tool.name === name));
+      assert.equal(recordedRemoval(), transition === "search after persisted removal");
+      await pi.close();
+      await writeFile(registration, "register-on-search");
+      pi = start(sessionFile);
+      assert.equal((await pi.rpc("prompt", { message: "Search for the disconnected tool" })).disposition, "started");
+      const beforeSearch = await f.provider(next, "Search for the disconnected tool");
+      assert.equal(beforeSearch.payload.model, "worker");
+      assert.ok(declared(next).includes("tool_search"), "native tool_search is declared");
+      assert.ok(!declared(next++).includes(name));
+      assert.ok(!rails().baseline.includes(name));
+      beforeSearch.reply([tool("tool_search", { query: name, limit: 1 })]);
+      const afterSearch = await f.provider(next, `- ${name}: Fixture tool`);
+      assert.ok(rails().baseline.includes(name), "tool_search activation becomes manual baseline");
+      assert.ok(rails().visible.includes(name), "tool_search activation remains visible");
+      assert.ok(declared(next++).includes(name), "tool_search activation reaches the next outbound request");
+      afterSearch.reply("Discovered the tool.");
+      await pi.settled();
+
+      await pi.close();
+      await writeFile(registration, "registered");
+      pi = start(sessionFile);
+      assert.equal((await pi.rpc("prompt", { message: "Resume the searched tool" })).disposition, "started");
+      const resumed = await f.provider(next, "Resume the searched tool");
+      assert.ok(rails().baseline.includes(name));
+      assert.ok(rails().visible.includes(name));
+      assert.ok(declared(next++).includes(name), "manual activation survives cold resume");
+      resumed.reply("The tool is still available.");
+      await pi.settled();
+      assert.equal(f.requests.length, next);
+      return;
+    }
     if (transition === "double reload") {
       await writeFile(registration, "disconnected");
       await writeFile(f.personaFile("parent"), JSON.stringify(parent));

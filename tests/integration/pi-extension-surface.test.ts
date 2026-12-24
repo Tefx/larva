@@ -1550,6 +1550,13 @@ test("Pi exposure waits before Turn 1 and respects schema and host admission", a
   const declared = messages.flatMap(message => message.toolsAdded ?? []).map(tool => tool.name);
   assert.deepEqual(declared.filter(name => name.startsWith("mcp__fixture__")), [exposedName]);
   assert.equal(f.rails().baseline.includes(exposedName), false);
+  // Turn 2 still recognizes active exposure from visible minus baseline, not
+  // from pending replay names that were cleared when Turn 1 froze.
+  await f.emit("turn_end", completedTurn([{ toolName: exposedName }]));
+  const next = await f.emit("context_with_system", { messages: f.messages() }) as { messages: SystemMessage[] };
+  assert.ok(next.messages.some(message => message.toolsAdded?.some(tool => tool.name === exposedName)));
+  assert.ok(f.rails().visible.includes(exposedName));
+  assert.equal(f.rails().baseline.includes(exposedName), false);
   assert.ok(!f.notifications.some(message => message.startsWith("tool-exposure:")));
 });
 
@@ -1652,7 +1659,7 @@ test("Pi exposure keeps manual ownership and retires delayed native replays acro
   f.register();
   await f.emit("before_agent_start");
   assert.deepEqual(f.rails().visible.filter((name: string) => !f.rails().baseline.includes(name)), [exposedName]);
-  f.entries.push({ type: "message", message: { role: "system" } });
+  f.entries.push(...f.messages().map(message => ({ type: "message", message })));
   const aliceBranch = [...f.entries];
   await f.emit("agent_settled");
   await f.select("bob");
@@ -1711,6 +1718,68 @@ test("Pi exposure keeps manual ownership and retires delayed native replays acro
   f.register();
   await f.emit("before_agent_start");
   assert.ok(f.active(), "the reloaded baseline still owns the manually activated tool");
+});
+
+for (const boundary of ["loadout omits exposure", "loadout removes then re-adds exposure", "context freeze"] as const) test(
+  `Pi replay keeps idle exposure across double reload and reconciles it at ${boundary}`, async t => {
+  const { workspace } = await exposingAlice(t);
+  let f = exposureHost(workspace);
+  t.after(() => f.emit("session_shutdown", { reason: "quit" }));
+  const manual = "mcp__fixture__manual";
+  await f.emit("session_start", { reason: "startup" });
+  await f.select("bob");
+  f.register(manual);
+  f.pi.setActiveTools([...f.pi.getActiveTools(), manual]);
+  await f.emit("turn_end", completedTurn([{ toolName: "tool_search" }]));
+  f.entries.push(...f.messages().map(message => ({ type: "message", message })));
+  f.register();
+  await f.select("alice");
+  assert.ok(f.active(), "exposure starts at idle, after the last system message");
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+  await f.select("bob");
+  assert.equal(f.active(), false);
+
+  const restart = async (reason: "reload" | "quit") => {
+    await f.emit("session_shutdown", { reason });
+    const { entries } = f;
+    f = exposureHost(workspace);
+    f.entries.push(...entries);
+    await f.emit("session_start", { reason: reason === "quit" ? "startup" : reason });
+    assert.ok(f.rails().baseline.includes(manual), "a disconnected manual tool keeps its ownership");
+    assert.equal(f.active(manual), false);
+  };
+  await restart("reload");
+  await restart("reload");
+  f.register();
+  f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+  await f.emit("before_agent_start");
+  assert.equal(f.active(), false, "idle exposure has not yet crossed a system loadout boundary");
+  assert.equal(f.rails().baseline.includes(exposedName), false);
+
+  const redeclared = boundary === "loadout removes then re-adds exposure";
+  if (boundary !== "context freeze") {
+    const [message] = f.messages(redeclared ? [exposedName] : []);
+    f.entries.push({ type: "message", message: { ...message, ...(redeclared && { toolsRemoved: [{ name: exposedName }] }) } });
+  }
+  await restart("quit");
+  const activate = () => {
+    f.register();
+    f.pi.setActiveTools([...f.pi.getActiveTools(), exposedName]);
+  };
+  if (boundary === "loadout omits exposure") {
+    activate();
+    await f.emit("before_agent_start");
+  } else {
+    await f.emit("before_agent_start");
+    if (redeclared) activate(); // Pi replay arrives in a later before_agent_start handler.
+    await f.emit("context_with_system", { messages: f.messages() });
+    if (!redeclared) {
+      activate(); // Native tool_search runs after Pi has discarded its pending names.
+      await f.emit("turn_end", completedTurn([{ toolName: "tool_search" }]));
+    }
+  }
+  assert.equal(f.active(), !redeclared);
+  assert.equal(f.rails().baseline.includes(exposedName), !redeclared);
 });
 
 test("Pi cold resume distinguishes an earlier exposed declaration from later manual ownership", async t => {

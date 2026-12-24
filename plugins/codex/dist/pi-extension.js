@@ -15594,11 +15594,20 @@ var LEGACY_TOOL_BASELINE = "larva-tool-declarations";
 function readToolReplay(branch) {
   const validNames = (value) => Array.isArray(value) && value.every((name) => typeof name === "string");
   const retired = /* @__PURE__ */ new Set();
+  const nativeDeclared = /* @__PURE__ */ new Set();
   let recorded;
   let hasLoadout = false;
   for (const entry of branch) {
     if (isRecord(entry) && entry.type === "message" && isRecord(entry.message) && entry.message.role === "system") {
       hasLoadout = true;
+      const { toolsRemoved, toolsAdded } = entry.message;
+      if (Array.isArray(toolsRemoved)) for (const item of toolsRemoved) {
+        if (isRecord(item) && typeof item.name === "string") nativeDeclared.delete(item.name);
+      }
+      if (Array.isArray(toolsAdded)) for (const item of toolsAdded) {
+        if (isRecord(item) && typeof item.name === "string") nativeDeclared.add(item.name);
+      }
+      for (const name of retired) if (!nativeDeclared.has(name)) retired.delete(name);
       continue;
     }
     const data = entryData(entry, TOOL_BASELINE);
@@ -16633,7 +16642,13 @@ function larvaExtension(pi) {
       return;
     }
     try {
-      const tools = allowedTools(state, await refreshTools(state));
+      const rules = await refreshTools(state);
+      if (state !== live) {
+        ctx.abort();
+        return;
+      }
+      state.retiredExposed.clear();
+      const tools = allowedTools(state, rules);
       const visible = new Set(state.visible);
       const { managed, declared, messages } = projectTranscript(
         event,

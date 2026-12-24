@@ -42,11 +42,21 @@ type ToolReplay = { recorded?: ToolRails; hasLoadout: boolean; retired: Set<stri
 function readToolReplay(branch: readonly unknown[]): ToolReplay {
   const validNames = (value: unknown): value is string[] => Array.isArray(value) && value.every((name: unknown) => typeof name === "string");
   const retired = new Set<string>();
+  const nativeDeclared = new Set<string>();
   let recorded: ToolRails | undefined;
   let hasLoadout = false;
   for (const entry of branch) {
     if (isRecord(entry) && entry.type === "message" && isRecord(entry.message) && entry.message.role === "system") {
       hasLoadout = true;
+      const { toolsRemoved, toolsAdded } = entry.message;
+      // Match native loadout projection: a declaration in both lists is added.
+      if (Array.isArray(toolsRemoved)) for (const item of toolsRemoved) {
+        if (isRecord(item) && typeof item.name === "string") nativeDeclared.delete(item.name);
+      }
+      if (Array.isArray(toolsAdded)) for (const item of toolsAdded) {
+        if (isRecord(item) && typeof item.name === "string") nativeDeclared.add(item.name);
+      }
+      for (const name of retired) if (!nativeDeclared.has(name)) retired.delete(name);
       continue;
     }
     const data = entryData(entry, TOOL_BASELINE);
@@ -56,8 +66,8 @@ function readToolReplay(branch: readonly unknown[]): ToolReplay {
     if (!validNames(baseline) || !validNames(visible)) continue;
     recorded = { baseline, visible };
     const manual = new Set(baseline);
-    // Pi can still replay an old declaration after newer rails omit it. Only
-    // a later baseline entry establishes manual ownership of the same name.
+    // Pi can replay old exposure after newer rails omit it. Keep protecting it
+    // until a later native loadout drops it or a baseline claims it.
     for (const name of manual) retired.delete(name);
     for (const name of visible) if (!manual.has(name)) retired.add(name);
   }
@@ -1075,7 +1085,12 @@ export default function larvaExtension(pi: NativePi): void {
     const state = live;
     if (!state || state.session.routeUncertain) { ctx.abort(); return; }
     try {
-      const tools = allowedTools(state, await refreshTools(state));
+      const rules = await refreshTools(state);
+      if (state !== live) { ctx.abort(); return; }
+      // Catch replays from before_agent_start first. Pi clears its pending
+      // names before freezing context; later activations can be manual again.
+      state.retiredExposed.clear();
+      const tools = allowedTools(state, rules);
       const visible = new Set(state.visible);
       const { managed, declared, messages } = projectTranscript(event, visible,
         names => state.session.composeSystemPrompt("", names));
