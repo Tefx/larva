@@ -168981,7 +168981,7 @@ phases:
     claimed_at: '2026-12-24T19:25:58.829161Z'
   - id: persona_tool_expose.cli_docs
     name: CLI fullPersona Output Parity & Architecture/Reference Documentation Sync
-    status: claimed
+    status: done
     description: 'step_type: implementation
 
       repo_change_policy: modifies_repo
@@ -169059,6 +169059,17 @@ phases:
     agent: software-engineer
     claimed_by: software-engineer
     claimed_at: '2026-12-24T19:25:58.829571Z'
+    done_at: '2026-12-24T19:30:34.271883+00:00'
+    evidence: 'Merged commit ebca2df4b8a3c35bbe744a8798d1d201a2c20f5c onto main (ff-only
+      from 725f8e0826b6ce5f2c18f599aa4e16381098b56a). Changed files: src/surfaces/cli-commands.ts,
+      tests/unit/cli-and-doctor.test.ts, design/larva-0.9-architecture.md, docs/reference/{ARCHITECTURE,PI_AGENT_PERSONA_SWITCH_POLICY,PI_EXTENSION_ASYNC_SUBAGENTS}.md.
+      Updated fullPersona to append ''; exposed: <list>'' only when tools.expose is
+      non-empty (byte-for-byte unchanged when absent/empty); added hermetic CLI validate/put/get/list/list
+      --full tests (human and --json) including bare ''*'' rejection; synced all four
+      docs with the 0.13.0 tools.expose contract. Verification (in isolated worktree):
+      npm run typecheck (exit 0); node --test tests/unit/cli-and-doctor.test.ts (exit
+      0, 16/16 pass); npm run build -- --dist-only (exit 0); git diff --check && git
+      diff --exit-code plugins/codex/ (exit 0).'
   - id: persona_tool_expose.consolidate
     name: Version 0.13.0 Bump, Codex Plugin Build Parity & Full-Workspace Convergence
     status: pending
