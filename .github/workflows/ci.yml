@@ -52,6 +52,9 @@ jobs:
             export LARVA_TEST_CHROME="$app_dir/$bin_rel"
             test -x "$LARVA_TEST_CHROME"
           fi
+          npm install --prefix "$sandbox/pi-runtime" --no-save --no-audit --no-fund @earendil-works/pi-coding-agent@1.11.0
+          export LARVA_TEST_PI_BIN="$sandbox/pi-runtime/node_modules/.bin/pi"
+          test -x "$LARVA_TEST_PI_BIN"
           mkdir "$sandbox/home"
           HOME="$sandbox/home" LARVA_HOME="$sandbox/larva" PI_CODING_AGENT_DIR="$sandbox/pi" npm test | tee "$sandbox/results.tap"
           if ! awk '/^# skipped [0-9]+$/ { summaries++; skipped += $3 } END { exit !(summaries == 1 && skipped == 0) }' "$sandbox/results.tap"; then
