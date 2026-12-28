@@ -110,7 +110,8 @@ function tuiHost(workspace: string, peerBus?: EventEmitter, sessionFile?: string
     modelRegistry: { find: (provider: string, id: string) => ({ provider, id, api: "openai-completions" }) },
     sessionManager: { getSessionId: () => sessionFile ?? "test-session", getSessionFile: () => sessionFile, getBranch: () => entries },
     ui: {
-      notify: (text: string) => notifications.push(text), setStatus: (k: string, v?: string) => { statuses.set(k, v); events.emit(`status:${k}`, v); },
+      notify: (text: string, level: string) => { notifications.push(text); events.emit("notify", text, level); },
+      setStatus: (k: string, v?: string) => { statuses.set(k, v); events.emit(`status:${k}`, v); },
       select: async (_: string, options: string[]) => options.find(option => option.startsWith("bob —")),
       addAutocompleteProvider: (fn: Function) => {
         autocompleteInstalls++;
@@ -508,6 +509,49 @@ test("Pi activity inspection honors a pre-aborted tool signal", async t => {
 
     const aborted = await tool.execute("abort", input, AbortSignal.abort(), undefined, f.ctx);
     assert.equal(aborted.isError, true, "a pre-aborted inspection must not return recorded activity");
+  } finally {
+    await f.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("tree navigation notifies the TUI only for actual route changes and publishes the refreshed tools once", async t => {
+  const { home, workspace } = await fixture(t);
+  t.after(isolateLarvaHome(home));
+  const f = tuiHost(workspace);
+  larvaExtension(f.pi);
+  try {
+    await f.emit("session_start", { reason: "startup" });
+    const select = (id: string) => f.commands.get("larva-persona").handler(id, f.ctx);
+    await select("alice");
+    const alice = [...f.entries];
+    await select("bob");
+    const notices: string[][] = [], badges: string[] = [];
+    f.events.on("notify", (text, level) => notices.push([text, level]));
+    f.events.on("status:larva", value => badges.push(value));
+    const navigate = async () => {
+      f.entries.splice(0, f.entries.length, ...alice);
+      notices.length = badges.length = 0;
+      await f.emit("session_tree");
+      // Pi clears synchronous chat notices when it redraws the destination.
+      assert.deepEqual(notices, [startup]);
+      notices.length = 0;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(badges, ["🎭 alice"]);
+      assert.ok(!f.pi.getActiveTools().includes("write"));
+    };
+    const startup = ["startup: Active persona: alice", "info"];
+    await navigate();
+    assert.deepEqual(notices, [["tree-route: Persona bob -> alice switched route surface/bob (off) -> surface/alice (off)", "warning"]]);
+    await select("bob");
+    await f.pi.setModel(f.ctx.modelRegistry.find("surface", "alice")!);
+    f.pi.setThinkingLevel("high");
+    await navigate();
+    assert.deepEqual(notices, [["tree-route: Persona bob -> alice switched route surface/alice (high) -> surface/alice (off)", "info"]]);
+    await f.pi.setModel(f.ctx.modelRegistry.find("surface", "chosen")!);
+    f.pi.setThinkingLevel("high");
+    await navigate();
+    assert.deepEqual([f.ctx.model?.id, f.pi.getThinkingLevel()], ["chosen", "high"]);
+    assert.deepEqual(notices, []);
   } finally {
     await f.emit("session_shutdown", { reason: "quit" });
   }

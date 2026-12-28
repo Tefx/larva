@@ -870,7 +870,7 @@ export default function larvaExtension(pi: NativePi): void {
           }
           const state = live;
           // Startup/tree handlers publish once their replayed tool rails are installed.
-          if (state?.session === session && action !== "startup") {
+          if (state?.session === session && action !== "startup" && action !== "tree-route") {
             if (action === "persona-switch" || action === "persona-restore" ||
                 (action === "larva-persona" && isRecord(data) && "persona_id" in data)) {
               reopenExposure(state);
@@ -880,7 +880,15 @@ export default function larvaExtension(pi: NativePi): void {
             notifyRuntime();
             badge(ctx, session);
           }
-          if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
+          if (action === "tree-route" && ctx.mode === "tui" && state?.session === session) {
+            // Pi clears the chat after session_tree returns. Notify on the next
+            // event-loop turn, unless another navigation or session took over.
+            const revision = state.treeRevision;
+            setImmediate(() => {
+              if (live !== state || state.treeRevision !== revision) return;
+              try { reportPiOutcome(ctx, action, data); } catch { /* A UI observer cannot undo navigation. */ }
+            });
+          } else if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         },
       };
       const inherited = reason === "fork" && fork && fork.home === home && fork.previous === previousSessionFile &&

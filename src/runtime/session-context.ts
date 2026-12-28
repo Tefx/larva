@@ -17,6 +17,9 @@ const ROUTE_ATTRIBUTION = "larva-native-route-attribution";
 
 type Awaitable<T> = T | Promise<T>;
 export type NativeRoute = { model: ModelMapEntry | null; thinking: ThinkingLevel; reasoning?: boolean };
+export type TreeRouteChange = {
+  from_persona_id: string | null; to_persona_id: string | null; from_route: NativeRoute; to_route: NativeRoute;
+};
 type StartupOverrides = { model?: boolean; thinking?: boolean };
 type RouteTarget = Partial<NativeRoute> & { preserveThinking?: ThinkingLevel };
 export type ModelMapProfile = { name: string; generation: number; map?: ModelMapDoc };
@@ -130,6 +133,14 @@ function routeEntry(entry: unknown): RouteTarget | undefined {
   if (entry.type === "thinking_level_change" && isThinkingLevel(entry.thinkingLevel)) return { thinking: entry.thinkingLevel };
 }
 
+function responseModel(entry: unknown): ModelMapEntry | undefined {
+  if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message)) return;
+  const { role, stopReason, api, provider, model } = entry.message;
+  if (role === "assistant" && stopReason !== "error" && stopReason !== "aborted" && api !== "pi-virtual") {
+    return nativeModel(provider, model);
+  }
+}
+
 export function personaCommit(entry: unknown) {
   const data = entryData(entry, PERSONA_COMMIT);
   if (data?.schema_version === 1 && Object.keys(data).length === 4 &&
@@ -157,6 +168,13 @@ function userRouteOverrides(branch: readonly unknown[], history: readonly unknow
   const overrides: RouteTarget = {};
   const origin: RouteTarget = {};
   const latestAttributed: RouteTarget = {};
+  // After tree navigation Pi can record a physical selection only in the reply.
+  // Compare against recorded history, not today's persona or model map.
+  const startupModel = !explicit?.model && startupRoute?.model;
+  let effectiveModel: NativeRoute["model"] | undefined;
+  if (startupModel) for (let i = after; i >= 0 && !effectiveModel; i--) {
+    effectiveModel = routeEntry(branch[i])?.model ?? responseModel(branch[i]);
+  }
   let pending: RouteTarget[] = [];
   let declarationAt: number | undefined;
   const flush = () => {
@@ -169,6 +187,7 @@ function userRouteOverrides(branch: readonly unknown[], history: readonly unknow
     if (route && isRecord(entry)) {
       const before = typeof entry.id === "string" ? attributed.get(entry.id) : undefined;
       if (route.model !== undefined) {
+        effectiveModel = route.model;
         latestAttributed.model = before ? route.model : undefined;
         if (origin.model === undefined && before?.model !== undefined) origin.model = before.model;
       }
@@ -178,6 +197,13 @@ function userRouteOverrides(branch: readonly unknown[], history: readonly unknow
       }
       if (!before) pending.push(route);
       continue;
+    }
+    const response = startupModel && responseModel(entry);
+    if (response && sameModel(startupModel, response) && effectiveModel && !sameModel(effectiveModel, response)
+        && (latestAttributed.model === undefined || !sameModel(latestAttributed.model, response))) {
+      pending.push({ model: response });
+      effectiveModel = response;
+      latestAttributed.model = undefined;
     }
     if (entryData(entry, "larva-tool-declarations")) {
       declarationAt = pending.length;
@@ -221,7 +247,7 @@ function userRouteOverrides(branch: readonly unknown[], history: readonly unknow
   return target;
 }
 
-function sameModel(a: NativeRoute["model"], b: NativeRoute["model"]): boolean {
+export function sameModel(a: NativeRoute["model"], b: NativeRoute["model"]): boolean {
   return a?.provider === b?.provider && a?.model_id === b?.model_id;
 }
 
@@ -480,8 +506,10 @@ export class SessionContext {
           this.#profile.error = isLarvaError(error) ? error : new LarvaError("LARVA_INTERNAL_ERROR", toErrorEnvelope(error).error.message);
         }
       }
+      const previousPersonaId = this.#persona?.id ?? null;
       let persona: PersonaSpec | null = null;
       let warning: ErrorInfo | undefined;
+      let before: NativeRoute | undefined;
       try {
         if (id !== null && !isValidPersonaId(id)) {
           throw new LarvaError("LARVA_BAD_INPUT", "Invalid startup persona selection.");
@@ -491,18 +519,21 @@ export class SessionContext {
           if (this.#child || explicit !== undefined || (commitIndex === -1 && persona)) this.#persistPersona(persona, "startup");
         };
         if (!this.#child && this.#profile.error) throw this.#profile.error;
-        const before = this.#readRoute();
-        const native = source === "startup" ? this.#options.flags?.native : undefined;
-        const overrides = !this.#child && explicit === undefined && (!persona || commitIndex !== -1)
-          ? userRouteOverrides(branch, history, commitIndex, persona,
-            source === "tree" ? undefined : before, native) : {};
-        if (!this.#child && (persona || overrides.model !== undefined || overrides.thinking)) {
-          const target: RouteTarget = { ...(persona && this.#routeFor(persona)), ...overrides };
-          // A model switch can reset thinking to a Pi default. Carry it over
-          // when possible, without requiring a level the new model may clamp.
-          if (!persona && overrides.model && !overrides.thinking) target.preserveThinking = before.thinking;
-          await this.#moveRoute(target, before, { commit, restoreExact: !persona || overrides.model !== undefined });
-        } else commit();
+        if (this.#child || (source === "tree" && (persona?.id ?? null) === previousPersonaId)) {
+          // Pi keeps the live selection when moving the leaf, including a resend.
+          commit();
+        } else {
+          before = this.#readRoute();
+          const native = source === "startup" ? this.#options.flags?.native : undefined;
+          const overrides = explicit === undefined && (!persona || commitIndex !== -1)
+            ? userRouteOverrides(branch, history, commitIndex, persona, source === "tree" ? undefined : before, native) : {};
+          if (persona || overrides.model !== undefined || overrides.thinking) {
+            const target: RouteTarget = { ...(persona && this.#routeFor(persona)), ...overrides };
+            // Preserve thinking if the new model permits it, even if Pi resets it.
+            if (!persona && overrides.model && !overrides.thinking) target.preserveThinking = before.thinking;
+            await this.#moveRoute(target, before, { commit, restoreExact: !persona || overrides.model !== undefined });
+          }
+        }
       } catch (error) {
         const info = toErrorEnvelope(error).error;
         if (explicit !== undefined || this.#child) {
@@ -518,6 +549,13 @@ export class SessionContext {
       this.#startupWarning = warning;
       this.#persona = persona;
       this.#report("startup", { persona_id: persona?.id ?? null, switch_mode: this.switchMode, warning });
+      if (source === "tree" && before && !warning) {
+        const after = this.#readRoute();
+        if (!sameModel(before.model, after.model) || before.thinking !== after.thinking) {
+          this.#report("tree-route", { from_persona_id: previousPersonaId, to_persona_id: persona?.id ?? null,
+            from_route: before, to_route: after } satisfies TreeRouteChange);
+        }
+      }
     });
   }
 

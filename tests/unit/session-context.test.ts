@@ -18,11 +18,15 @@ import type { PersonaSwitchContext, PersonaSwitchOutcome } from "../../src/runti
 import { SessionContext, type NativeRoute, type SessionAdapter } from "../../src/runtime/session-context.ts";
 import { composeSystemPrompt, replyToSystemPrompt } from "../../src/runtime/system-prompt.ts";
 import { PersonaStore } from "../../src/store/persona-store.ts";
+import { loadDiskModelMap } from "../../src/store/model-map.ts";
 
 const COMMIT = "larva-active-persona-commit";
 const MODE = "larva-agent-persona-switch-mode";
 const AUDIT = "larva-agent-persona-switch-audit";
 const request = { persona_id: "beta", reason: "Beta owns this task." };
+const reply = (model: string, stopReason = "stop", api = "openai-completions") => ({
+  type: "message", message: { role: "assistant", provider: "test", model, stopReason, api },
+});
 const model = (name: string): ModelMapEntry => ({ provider: "test", model_id: name });
 const pair = (name: string, thinking: ThinkingLevel): NativeRoute => ({ model: model(name), thinking });
 const entry = (customType: string, data: Record<string, unknown>) => ({ type: "custom", customType, data });
@@ -298,6 +302,7 @@ test("reload snapshot carries plain error data for a cross-realm profile failure
     details: { name: "default" }, exitCode: 1 });
   assert.equal(snapshot.startupWarning?.code, "LARVA_MODEL_MAP_INVALID");
   const restored = SessionContext.fromReloadSnapshot(snapshot, { ...options, loadProfile: async () => undefined }, config);
+  await restored.initialize(config, [commit(null)], "tree");
   assert.equal(restored.badge, "🎭 ⚠️ none (LARVA_MODEL_MAP_INVALID)");
   const result = await restored.larva_persona_switch(request, ctx);
   failure(result, "LARVA_MODEL_MAP_INVALID");
@@ -352,6 +357,99 @@ test("export fences new transitions and waits for an interrupted route write to 
   assert.deepEqual(adapter.readRoute(), pair("alpha", "low"));
 });
 
+test("same-persona tree refreshes authority but never writes a route, including larva:none", async t => {
+  const { session, personas, adapter, history, writes, userRoute, events } = await fixture(t, { recordRoute: true });
+  const config = parseLarvaConfig({ default_persona: "alpha" });
+  await session.initialize(config);
+  const { spec_digest, ...alpha } = await personas.get("alpha");
+  await personas.put("-", { stdinText: JSON.stringify({ ...alpha, prompt: "Updated", can_spawn: false,
+    tools: { deny: ["read"] }, model: "test/changed", thinking: "off" }) });
+  const live = pair("live", "xhigh");
+  userRoute(live);
+  const recorded = [{ type: "model_change", provider: "test", modelId: "old" },
+    { type: "thinking_level_change", thinkingLevel: "low" }];
+  const start = history.length, count = writes.length;
+  await session.initialize(config, [commit("alpha"), ...recorded], "tree");
+  assert.deepEqual(session.activePersona, await personas.get("alpha"));
+  assert.notEqual(session.activePersona?.spec_digest, spec_digest);
+  assert.equal(history.length, start);
+  await session.initialize(config, [], "tree");
+  assert.deepEqual(history.slice(start), [entry(COMMIT, { schema_version: 1, source: "startup", persona_id: "alpha",
+    spec_digest: session.activePersona?.spec_digest })]);
+  await personas.rm(["alpha"]);
+  await session.initialize(config, [commit("alpha")], "tree");
+  assert.equal(session.activePersona, null);
+  assert.match(session.badge, /LARVA_PERSONA_NOT_FOUND/);
+  await session.initialize(config, [commit(null), ...recorded], "tree");
+  assert.equal(session.badge, "🎭 none");
+  assert.deepEqual(adapter.readRoute(), live);
+  assert.equal(history.length, start + 1);
+  assert.equal(writes.length, count);
+  assert.deepEqual(events.map(e => e.action), Array(5).fill("startup"));
+});
+
+test("tree reports actual route changes, not merely different persona IDs", async t => {
+  const { session, events, adapter, userRoute } = await fixture(t);
+  const config = parseLarvaConfig({});
+  await session.initialize(config);
+  for (const [from, before, to, after, changed] of [
+    [null, pair("native", "off"), "alpha", pair("alpha", "low"), true],
+    ["alpha", pair("beta", "high"), "beta", pair("beta", "high"), false],
+    ["beta", pair("alpha", "high"), "alpha", pair("alpha", "low"), true],
+  ] as const) {
+    userRoute(before);
+    events.length = 0;
+    await session.initialize(config, [commit(to)], "tree");
+    assert.deepEqual(adapter.readRoute(), after);
+    assert.deepEqual(events, [{ action: "startup", data: { persona_id: to, switch_mode: "confirm", warning: undefined } },
+      ...(changed ? [{ action: "tree-route", data: { from_persona_id: from, to_persona_id: to,
+        from_route: before, to_route: after } }] : [])]);
+  }
+});
+
+test("tree does not announce a successful route switch after failed rollback", async t => {
+  const { session, events, adapter, faults } = await fixture(t);
+  const config = parseLarvaConfig({ default_persona: "alpha" });
+  await session.initialize(config);
+  faults.rejectThinking.add("high");
+  faults.rejectModels.add("alpha");
+  events.length = 0;
+  await session.initialize(config, [commit("beta")], "tree");
+  assert.deepEqual(adapter.readRoute(), pair("beta", "low"));
+  assert.equal(session.routeUncertain, true);
+  assert.deepEqual(events.map(event => event.action), ["route_uncertain", "startup"]);
+});
+
+test("cold resume distinguishes a tree-carried response from a normal persona reply and a failed or virtual turn", async t => {
+  const f = await fixture(t, { recordRoute: true });
+  const config = parseLarvaConfig({ default_persona: "alpha" });
+  await f.session.initialize(config);
+  const committed = f.history.slice();
+  const mapPath = join(f.home, "model-map.json");
+  const resume = async (branch: unknown[], selected: string, expected: string, explicit = false) => {
+    f.userRoute(pair(selected, "low"));
+    const session = new SessionContext({ ...f, flags: { native: { model: explicit } },
+      loadProfile: () => loadDiskModelMap(f.home, mapPath) });
+    await session.initialize(config, branch);
+    assert.deepEqual(f.adapter.readRoute(), pair(expected, "low"));
+  };
+  const carried = reply("chosen");
+  await resume([...committed, carried], "chosen", "chosen");
+  await resume([reply("alpha"), commit("alpha"), carried], "chosen", "chosen");
+  await resume([...committed, { type: "model_change", provider: "test", modelId: "stale" }, carried], "chosen", "chosen");
+  await resume([...committed, carried], "chosen", "alpha", true);
+  await resume([...committed, carried], "virtual-router", "alpha");
+  for (const ignored of [reply("chosen", "error"), reply("chosen", "aborted"), reply("chosen", "stop", "pi-virtual")]) {
+    await resume([...committed, ignored], "chosen", "alpha");
+  }
+  const ordinary = [...committed, reply("alpha")];
+  await writeFile(mapPath, JSON.stringify({ models: { "test/alpha": model("mapped") } }));
+  await resume(ordinary, "alpha", "mapped");
+  const { spec_digest: _digest, ...alpha } = await f.personas.get("alpha");
+  await f.personas.put("-", { stdinText: JSON.stringify({ ...alpha, model: "test/edited" }) });
+  await resume(ordinary, "alpha", "edited");
+});
+
 test("startup and tree restoration preserve independent native overrides only after the selected persona commit", async t => {
   const config = parseLarvaConfig({ default_persona: "gamma" });
   const { session, adapter, writes, userRoute } = await fixture(t);
@@ -364,7 +462,11 @@ test("startup and tree restoration preserve independent native overrides only af
   assert.deepEqual(writes, [], "do not touch an already restored native pair");
   await session.initialize(config, [...both, commit("beta"), manualModel], "tree");
   assert.deepEqual(adapter.readRoute(), pair("manual-model", "high"));
-  await session.initialize(config, [...both, commit("beta"), manualThinking], "tree");
+  const thinkingOnly = [...both, commit("beta"), manualThinking];
+  await session.initialize(config, thinkingOnly, "tree");
+  assert.deepEqual(adapter.readRoute(), pair("manual-model", "high"));
+  await session.initialize(config, both, "tree");
+  await session.initialize(config, thinkingOnly, "tree");
   assert.deepEqual(adapter.readRoute(), pair("beta", "medium"));
   await session.initialize(config, both, "tree");
   assert.deepEqual(adapter.readRoute(), pair("manual-model", "medium"));
@@ -389,6 +491,7 @@ test("route attribution survives reopen and tree even at a leaf preceding its at
   const borrowLeaf = f.history.findLastIndex(value => (value as { thinkingLevel?: string }).thinkingLevel === "high");
   assert.ok(borrowLeaf > 0);
   const midBorrow = f.history.slice(0, borrowLeaf + 1);
+  const interrupted = [...f.history, reply("beta")];
   await f.session.settleTurn();
   assert.deepEqual(f.adapter.readRoute(), pair("chosen", "xhigh"));
   await f.session.modelMap("alternate");
@@ -398,6 +501,9 @@ test("route attribution survives reopen and tree even at a leaf preceding its at
   await reopened.initialize(config, completeBranch);
   assert.deepEqual(f.adapter.readRoute(), pair("chosen", "xhigh"));
   f.userRoute(pair("beta", "high"));
+  await new SessionContext(f).initialize(config, interrupted);
+  assert.deepEqual(f.adapter.readRoute(), pair("chosen", "xhigh"));
+  await reopened.selectPersona("beta");
   await reopened.initialize(config, midBorrow, "tree");
   assert.deepEqual(f.adapter.readRoute(), pair("chosen", "xhigh"));
 
@@ -411,7 +517,7 @@ test("reopening an interrupted borrow from larva:none unwinds its route without 
   const config = parseLarvaConfig({ switch_mode: "auto" });
   await f.session.initialize(config);
   assert.equal((await f.session.larva_persona_switch(request, ctx)).ok, true);
-  const transcript = f.history.slice();
+  const transcript = [...f.history, reply("beta")];
   const reopen = (native?: { model: boolean; thinking: boolean }) => new SessionContext({ adapter: f.adapter, personas: f.personas,
     loadProfile: async () => undefined, flags: { native } });
   const restored = reopen();
@@ -444,6 +550,9 @@ test("legacy 0.8 borrow/restore audits do not outrank valid native overrides or 
   assert.deepEqual(adapter.readRoute(), pair("chosen", "xhigh"));
   userRoute(pair("alpha", "low"));
   await session.initialize(config, [...branch, change("new-user-route")], "tree");
+  assert.deepEqual(adapter.readRoute(), pair("alpha", "low"));
+  await session.selectPersona("beta");
+  await session.initialize(config, [...branch, change("new-user-route")], "tree");
   assert.deepEqual(adapter.readRoute(), pair("new-user-route", "xhigh"));
 });
 
@@ -464,17 +573,20 @@ test("larva:none tree restoration applies only recorded route components, with o
       await session.initialize(config, [...prefix, ...overrides], "tree");
       assert.equal(session.activePersona, null);
       assert.deepEqual(adapter.readRoute(), expected);
-      assert.deepEqual(events.at(-1)?.data, { persona_id: null, switch_mode: "confirm", warning: undefined });
+      assert.deepEqual(events.slice(-2), [
+        { action: "startup", data: { persona_id: null, switch_mode: "confirm", warning: undefined } },
+        { action: "tree-route", data: { from_persona_id: "beta", to_persona_id: null, from_route: pair("beta", "high"), to_route: expected } },
+      ]);
     }
   }
   const workerChange = { ...modelChange, modelId: "worker" };
   const nullBranch = [commit(null), workerChange];
   const reasoning = pair("beta", "high");
-  userRoute(reasoning);
+  await session.selectPersona("beta");
   await session.initialize(config, nullBranch, "tree");
   assert.equal(session.activePersona, null);
   assert.deepEqual(adapter.readRoute(), pair("worker", "off"));
-  assert.deepEqual(events.at(-1)?.data, { persona_id: null, switch_mode: "confirm", warning: undefined });
+  assert.deepEqual(events.at(-2)?.data, { persona_id: null, switch_mode: "confirm", warning: undefined });
 
   // An explicitly recorded incompatible level must fail after applying the model;
   // an unavailable model must fail even when no thinking level was recorded.
@@ -483,7 +595,7 @@ test("larva:none tree restoration applies only recorded route components, with o
     [...nullBranch, { ...thinkingChange, thinkingLevel: "high" }],
     [commit(null), { ...workerChange, modelId: "unavailable" }],
   ]) {
-    userRoute(reasoning);
+    await session.selectPersona("beta");
     await session.initialize(config, branch, "tree");
     assert.deepEqual(adapter.readRoute(), reasoning);
     assert.equal(session.activePersona, null);
@@ -492,11 +604,11 @@ test("larva:none tree restoration applies only recorded route components, with o
   }
 
   // Rejection of the unrecorded level must not undo a successful model restore.
+  await session.selectPersona("beta");
   faults.rejectThinking.add("high");
-  userRoute(reasoning);
   await session.initialize(config, [commit(null), modelChange], "tree");
   assert.deepEqual(adapter.readRoute(), pair("manual-model", "minimal"));
-  assert.deepEqual(events.at(-1)?.data, { persona_id: null, switch_mode: "confirm", warning: undefined });
+  assert.deepEqual(events.at(-2)?.data, { persona_id: null, switch_mode: "confirm", warning: undefined });
 
   userRoute(pair("cli-model", "max"));
   writes.length = 0;

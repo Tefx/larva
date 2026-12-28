@@ -1311,6 +1311,62 @@ for (const memory of [false, true]) test(`Pi RPC ${memory ? "in-memory" : "persi
     await check("free");
   }));
 
+for (const via of ["persona", "model", "none"]) test(`Pi RPC same-persona tree preserves the live route via ${via} through resend and resume`,
+  { timeout: 25_000 }, () => fixture(async f => {
+    const driver = join(f.host, "resend.mjs");
+    await writeFile(driver, `export default pi => pi.registerCommand('resend', { handler: async (_, ctx) => {
+      const entries = ctx.sessionManager.getEntries();
+      const user = entries.findLast(e => e.type === 'message' && e.message.role === 'user');
+      const start = entries.length;
+      const result = await ctx.navigateTree(user.id);
+      ctx.ui.setStatus('resend', JSON.stringify({ ...result, atParent: ctx.sessionManager.getLeafId() === user.parentId,
+        writes: ctx.sessionManager.getEntries().slice(start).map(e => e.customType ?? e.type) }));
+    } });`);
+    const bin = process.env.LARVA_TEST_PI_BIN;
+    const persona = via === "none" ? null : "parent";
+    await f.config({ default_persona: persona });
+    const pi = f.pi(["-e", driver], { bin });
+    assert.deepEqual(await pi.outcome(0, "startup"), identity(persona, "confirm"));
+    await pi.rpc("set_model", { provider: "fixture", modelId: "worker" });
+    await pi.rpc("set_thinking_level", { level: "low" });
+    const text = "Retry this prompt";
+    const first = await pi.prompt(text);
+    const original = await f.provider(0, text);
+    assert.equal(original.payload.model, "worker");
+    if (via === "persona") {
+      original.forbid();
+      const { message } = await pi.frame(first, "message_end", e => e.message.role === "assistant");
+      assert.equal(message.stopReason, "error");
+      assert.match(message.errorMessage, /403/);
+    } else original.reply("Original response");
+    await pi.settled(first);
+    if (via === "persona") await pi.command("/larva-persona parent");
+    else {
+      await pi.rpc("set_model", { provider: "fixture", modelId: "leaf" });
+      await pi.rpc("set_thinking_level", { level: "high" });
+    }
+    const expected = via === "persona" ? ["fixture", "parent", "low"] : ["fixture", "leaf", "high"];
+    assert.deepEqual(await pi.route(), expected);
+    const from = await pi.prompt("/resend", "handled");
+    const frame = await pi.frame(from, "extension_ui_request", e => e.statusKey === "resend");
+    const { cancelled, writes, atParent } = JSON.parse(frame.statusText);
+    assert.equal(cancelled, false);
+    assert.deepEqual(await pi.outcome(from, "startup"), identity(persona, "confirm"));
+    assert.deepEqual(await pi.route(), expected, `navigation wrote ${JSON.stringify(writes)}`);
+    assert.equal(atParent, true);
+    assert.deepEqual(writes.filter((type: string) => ["model_change", "thinking_level_change", "larva-native-route-attribution"].includes(type)), []);
+    const resend = await pi.prompt(text);
+    const request = await f.provider(1, text);
+    assert.equal(request.payload.model, expected[1]);
+    request.reply("Retried successfully");
+    await pi.settled(resend);
+    const { sessionFile } = await pi.rpc("get_state");
+    assert.equal((await pi.close()).code, 0);
+    const resumed = f.pi(["--session", sessionFile], { bin, model: null });
+    assert.deepEqual(await resumed.outcome(0, "startup"), identity(persona, "confirm"));
+    assert.deepEqual(await resumed.route(), expected);
+  }, { modelsOnly: true }));
+
 test("Pi RPC tree restores larva:none route overrides and retains explicit launch mode across reload", { timeout: 30_000 }, () => fixture(async f => {
   await f.config({ default_persona: null, switch_mode: "free" });
   const catalog = JSON.parse(await readFile(f.modelCatalog, "utf8"));
@@ -1337,7 +1393,8 @@ test("Pi RPC tree restores larva:none route overrides and retains explicit launc
     }) });
     pi.registerCommand('fixture-nav', { handler: async (id, ctx) => report(ctx, await ctx.navigateTree(id)) });
   };`);
-  let pi = f.pi(["-e", driver, "--larva-mode", "manual", "--thinking", "off"]);
+  const bin = process.env.LARVA_TEST_PI_BIN;
+  let pi = f.pi(["-e", driver, "--larva-mode", "manual", "--thinking", "off"], { bin });
   assert.deepEqual(await pi.outcome(0, "startup"), identity(null, "manual"));
   const project = async (text: string) => {
     const from = await pi.prompt(text, "handled");
@@ -1374,10 +1431,12 @@ test("Pi RPC tree restores larva:none route overrides and retains explicit launc
 
   models.pop(); // The transcript still records a model that Pi can no longer select.
   await writeFile(f.modelCatalog, JSON.stringify(catalog));
-  pi = f.pi(["-e", driver, "--session", sessionFile, "--larva-mode", "manual"]);
+  pi = f.pi(["-e", driver, "--session", sessionFile, "--larva-mode", "manual"], { bin });
   assert.deepEqual(await pi.outcome(0, "startup"), identity("parent", "manual"));
   for (const committed of [true, false]) {
     for (const variation of ["model", "thinking", "both"]) {
+      // Enter the root from a different persona so its recorded route is restored.
+      await navigate(named);
       await navigate(root);
       if (committed) await pi.prompt("/fixture-none", "handled");
       if (variation !== "thinking") {
@@ -1412,6 +1471,7 @@ test("Pi RPC tree restores larva:none route overrides and retains explicit launc
       assert.deepEqual(await pi.command("/larva-mode"), { mode: "manual" });
     }
   }
+  await navigate(named);
   await navigate(root);
   await pi.prompt("/fixture-none", "handled");
   await pi.rpc("set_model", { provider: "fixture", modelId: "worker" });
@@ -1428,7 +1488,14 @@ test("Pi RPC tree restores larva:none route overrides and retains explicit launc
     const { warning, ...actual } = await pi.outcome(from, "startup");
     assert.deepEqual(actual, identity(null, "manual"));
     if (target === retired) assert.equal(warning?.code, "LARVA_MODEL_UNAVAILABLE");
-    else assert.equal(warning, undefined);
+    else {
+      assert.equal(warning, undefined);
+      assert.deepEqual(await pi.outcome(from, "tree-route"), {
+        from_persona_id: "parent", to_persona_id: null,
+        from_route: { model: { provider: "fixture", model_id: "parent" }, thinking: "high" },
+        to_route: { model: { provider: "fixture", model_id: "worker" }, thinking: "off" },
+      });
+    }
     assert.deepEqual(await pi.route(), target === retired ? before : ["fixture", "worker", "off"]);
   }
 
@@ -1450,12 +1517,12 @@ test("Pi RPC tree restores larva:none route overrides and retains explicit launc
   await pi.settled(native);
   assert.deepEqual(await pi.route(), ["fixture", "leaf", "high"]);
   assert.equal((await pi.close()).code, 0);
-  const cli = f.pi(["--session", sessionFile, "--model", "fixture/leaf", "--thinking", "minimal"]);
+  const cli = f.pi(["--session", sessionFile, "--thinking", "minimal"], { bin, model: "fixture/leaf" });
   assert.deepEqual(await cli.outcome(0, "startup"), identity(null, "auto"), "last mode entry is off the selected branch");
   assert.deepEqual(await cli.route(), ["fixture", "leaf", "minimal"], "native startup keeps both CLI overrides");
   assert.equal((await cli.close()).code, 0);
 
-  pi = f.pi(["-e", driver]);
+  pi = f.pi(["-e", driver], { bin });
   assert.deepEqual(await pi.outcome(0, "startup"), identity(null, "free"));
   const initial = await mark();
   for (const choice of ["confirm", "manual"]) {

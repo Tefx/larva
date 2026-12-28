@@ -9029,6 +9029,13 @@ function routeEntry(entry) {
   }
   if (entry.type === "thinking_level_change" && isThinkingLevel(entry.thinkingLevel)) return { thinking: entry.thinkingLevel };
 }
+function responseModel(entry) {
+  if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message)) return;
+  const { role, stopReason, api, provider, model } = entry.message;
+  if (role === "assistant" && stopReason !== "error" && stopReason !== "aborted" && api !== "pi-virtual") {
+    return nativeModel(provider, model);
+  }
+}
 function personaCommit(entry) {
   const data = entryData(entry, PERSONA_COMMIT);
   if (data?.schema_version === 1 && Object.keys(data).length === 4 && (data.source === "user" || data.source === "tool" || data.source === "startup") && (data.persona_id === null ? data.spec_digest === null : isValidPersonaId(data.persona_id) && typeof data.spec_digest === "string" && /^sha256:[0-9a-f]{64}$/.test(data.spec_digest))) return data;
@@ -9050,6 +9057,11 @@ function userRouteOverrides(branch, history, after, persona, startupRoute, expli
   const overrides = {};
   const origin = {};
   const latestAttributed = {};
+  const startupModel = !explicit?.model && startupRoute?.model;
+  let effectiveModel;
+  if (startupModel) for (let i = after; i >= 0 && !effectiveModel; i--) {
+    effectiveModel = routeEntry(branch[i])?.model ?? responseModel(branch[i]);
+  }
   let pending = [];
   let declarationAt;
   const flush = () => {
@@ -9062,6 +9074,7 @@ function userRouteOverrides(branch, history, after, persona, startupRoute, expli
     if (route && isRecord(entry)) {
       const before = typeof entry.id === "string" ? attributed.get(entry.id) : void 0;
       if (route.model !== void 0) {
+        effectiveModel = route.model;
         latestAttributed.model = before ? route.model : void 0;
         if (origin.model === void 0 && before?.model !== void 0) origin.model = before.model;
       }
@@ -9071,6 +9084,12 @@ function userRouteOverrides(branch, history, after, persona, startupRoute, expli
       }
       if (!before) pending.push(route);
       continue;
+    }
+    const response = startupModel && responseModel(entry);
+    if (response && sameModel(startupModel, response) && effectiveModel && !sameModel(effectiveModel, response) && (latestAttributed.model === void 0 || !sameModel(latestAttributed.model, response))) {
+      pending.push({ model: response });
+      effectiveModel = response;
+      latestAttributed.model = void 0;
     }
     if (entryData(entry, "larva-tool-declarations")) {
       declarationAt = pending.length;
@@ -9363,8 +9382,10 @@ var SessionContext = class _SessionContext {
           this.#profile.error = isLarvaError(error) ? error : new LarvaError("LARVA_INTERNAL_ERROR", toErrorEnvelope(error).error.message);
         }
       }
+      const previousPersonaId = this.#persona?.id ?? null;
       let persona = null;
       let warning;
+      let before;
       try {
         if (id !== null && !isValidPersonaId(id)) {
           throw new LarvaError("LARVA_BAD_INPUT", "Invalid startup persona selection.");
@@ -9374,21 +9395,18 @@ var SessionContext = class _SessionContext {
           if (this.#child || explicit !== void 0 || commitIndex === -1 && persona) this.#persistPersona(persona, "startup");
         };
         if (!this.#child && this.#profile.error) throw this.#profile.error;
-        const before = this.#readRoute();
-        const native = source === "startup" ? this.#options.flags?.native : void 0;
-        const overrides = !this.#child && explicit === void 0 && (!persona || commitIndex !== -1) ? userRouteOverrides(
-          branch,
-          history,
-          commitIndex,
-          persona,
-          source === "tree" ? void 0 : before,
-          native
-        ) : {};
-        if (!this.#child && (persona || overrides.model !== void 0 || overrides.thinking)) {
-          const target = { ...persona && this.#routeFor(persona), ...overrides };
-          if (!persona && overrides.model && !overrides.thinking) target.preserveThinking = before.thinking;
-          await this.#moveRoute(target, before, { commit, restoreExact: !persona || overrides.model !== void 0 });
-        } else commit();
+        if (this.#child || source === "tree" && (persona?.id ?? null) === previousPersonaId) {
+          commit();
+        } else {
+          before = this.#readRoute();
+          const native = source === "startup" ? this.#options.flags?.native : void 0;
+          const overrides = explicit === void 0 && (!persona || commitIndex !== -1) ? userRouteOverrides(branch, history, commitIndex, persona, source === "tree" ? void 0 : before, native) : {};
+          if (persona || overrides.model !== void 0 || overrides.thinking) {
+            const target = { ...persona && this.#routeFor(persona), ...overrides };
+            if (!persona && overrides.model && !overrides.thinking) target.preserveThinking = before.thinking;
+            await this.#moveRoute(target, before, { commit, restoreExact: !persona || overrides.model !== void 0 });
+          }
+        }
       } catch (error) {
         const info = toErrorEnvelope(error).error;
         if (explicit !== void 0 || this.#child) {
@@ -9403,6 +9421,17 @@ var SessionContext = class _SessionContext {
       this.#startupWarning = warning;
       this.#persona = persona;
       this.#report("startup", { persona_id: persona?.id ?? null, switch_mode: this.switchMode, warning });
+      if (source === "tree" && before && !warning) {
+        const after = this.#readRoute();
+        if (!sameModel(before.model, after.model) || before.thinking !== after.thinking) {
+          this.#report("tree-route", {
+            from_persona_id: previousPersonaId,
+            to_persona_id: persona?.id ?? null,
+            from_route: before,
+            to_route: after
+          });
+        }
+      }
     });
   }
   /** Close transition admission, cancel confirmation, and drain accepted work before invalidating the adapter. */
@@ -11532,8 +11561,8 @@ function sanitizeRpcError(raw) {
   return clipCodePoints(clean, 300);
 }
 function selectAssistantModel(message2) {
-  const { responseModel } = message2;
-  return responseModel !== void 0 && responseModel !== null && responseModel !== "" ? responseModel : message2.model;
+  const { responseModel: responseModel2 } = message2;
+  return responseModel2 !== void 0 && responseModel2 !== null && responseModel2 !== "" ? responseModel2 : message2.model;
 }
 function boundedUsageIdentity(value) {
   return typeof value === "string" && value.length <= 256 && value.isWellFormed() && Buffer.byteLength(value) <= 256 ? value : void 0;
@@ -14995,6 +15024,13 @@ function reportPiOutcome(ctx, action, data) {
     ctx.ui.setStatus("larva-outcome", JSON.stringify(outcome));
     return;
   }
+  if (action === "tree-route" && ctx.mode === "tui") {
+    const { from_persona_id, to_persona_id, from_route, to_route } = data;
+    const route = ({ model, thinking }) => `${model ? `${model.provider}/${model.model_id}` : "No model"} (${thinking})`;
+    const text2 = `Persona ${from_persona_id ?? "larva:none"} -> ${to_persona_id ?? "larva:none"} switched route ${route(from_route)} -> ${route(to_route)}`;
+    ctx.ui.notify(`${action}: ${terminalText(text2)}`, sameModel(from_route.model, to_route.model) ? "info" : "warning");
+    return;
+  }
   const info = data;
   const level = info.error || info.isError || action === "restore_failed" || action === "route_uncertain" ? "error" : info.warning ? "warning" : "info";
   const d = data;
@@ -16376,7 +16412,7 @@ function larvaExtension(pi) {
             }
           }
           const state2 = live;
-          if (state2?.session === session && action !== "startup") {
+          if (state2?.session === session && action !== "startup" && action !== "tree-route") {
             if (action === "persona-switch" || action === "persona-restore" || action === "larva-persona" && isRecord(data) && "persona_id" in data) {
               reopenExposure(state2);
               state2.switchedThisTurn = action === "persona-switch";
@@ -16385,7 +16421,16 @@ function larvaExtension(pi) {
             notifyRuntime();
             badge(ctx, session);
           }
-          if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
+          if (action === "tree-route" && ctx.mode === "tui" && state2?.session === session) {
+            const revision = state2.treeRevision;
+            setImmediate(() => {
+              if (live !== state2 || state2.treeRevision !== revision) return;
+              try {
+                reportPiOutcome(ctx, action, data);
+              } catch {
+              }
+            });
+          } else if (action !== "larva-model-map") reportPiOutcome(ctx, action, data);
         }
       };
       const inherited = reason === "fork" && fork && fork.home === home && fork.previous === previousSessionFile && fork.target === ctx.sessionManager.getSessionFile() && fork.sourceId !== ctx.sessionManager.getSessionId() && (fork.target !== void 0 || fork.memory?.deref() === ctx.sessionManager) ? fork.mode : void 0;

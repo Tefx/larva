@@ -5,7 +5,7 @@ import { isLarvaError, LarvaError, toErrorEnvelope } from "../core/errors.ts";
 import { resolveModelRoute, isValidProfileName } from "../core/model-map.ts";
 import { modelMapProfilePath } from "../core/paths.ts";
 import { classifyRun, runRowAction } from "../runtime/outbox.ts";
-import type { ModelMapOutcome, SessionContext } from "../runtime/session-context.ts";
+import { sameModel, type ModelMapOutcome, type NativeRoute, type SessionContext, type TreeRouteChange } from "../runtime/session-context.ts";
 import type { SubagentSupervisor } from "../runtime/supervisor.ts";
 import { loadDiskModelMap } from "../store/model-map.ts";
 import type { PersonaStore } from "../store/persona-store.ts";
@@ -19,6 +19,13 @@ export function reportPiOutcome(ctx: ExtensionContext, action: string, data: unk
     // Pi's native RPC setStatus event carries a string. Encode the entire
     // envelope inside that field; do not inject UI-only data into model context.
     ctx.ui.setStatus("larva-outcome", JSON.stringify(outcome));
+    return;
+  }
+  if (action === "tree-route" && ctx.mode === "tui") {
+    const { from_persona_id, to_persona_id, from_route, to_route } = data as TreeRouteChange;
+    const route = ({ model, thinking }: NativeRoute) => `${model ? `${model.provider}/${model.model_id}` : "No model"} (${thinking})`;
+    const text = `Persona ${from_persona_id ?? "larva:none"} -> ${to_persona_id ?? "larva:none"} switched route ${route(from_route)} -> ${route(to_route)}`;
+    ctx.ui.notify(`${action}: ${terminalText(text)}`, sameModel(from_route.model, to_route.model) ? "info" : "warning");
     return;
   }
   const info = data as { message?: string; warning?: { message: string }; error?: { message: string }; isError?: boolean };

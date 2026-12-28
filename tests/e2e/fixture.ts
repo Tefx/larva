@@ -18,7 +18,7 @@ export const tool = (name: string, input: object): Tool => ({ name, input });
 export type Answer = string | Tool[];
 type Payload = { model: string; messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] };
 type Request = {
-  payload: Payload; last: string; reply(answer: Answer, usage?: object, reportedModel?: string): void; waitClosed(): Promise<void>;
+  payload: Payload; last: string; reply(answer: Answer, usage?: object, reportedModel?: string): void; forbid(): void; waitClosed(): Promise<void>;
 };
 
 // One event-driven journal for the transport and provider; the race with process
@@ -97,6 +97,7 @@ async function setup(root: string, cleanup: (() => Promise<unknown>)[], options:
       assert.ok(last);
       const id = `e2e-${requests.entries.length}`;
       requests.push({ payload, last: typeof last.content === "string" ? last.content : JSON.stringify(last.content),
+        forbid() { response.writeHead(403, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { message: "Forbidden" } })); },
         reply: (answer, usage, reportedModel = payload.model) => sse(response, reportedModel, answer, id, usage), async waitClosed() {
           if (response.destroyed) return;
           try { await once(response, "close", { signal: AbortSignal.timeout(5_000) }); }
@@ -150,9 +151,9 @@ async function setup(root: string, cleanup: (() => Promise<unknown>)[], options:
       return requests.find(`provider request containing ${text}`, () => requests.entries.slice(from).find(r => r.last.includes(text)),
         timeout === undefined ? undefined : AbortSignal.timeout(timeout));
     },
-    pi(args: string[] = []) {
-      return piClient(start([piScript, "--mode", "rpc", "--no-extensions", ...(options.modelsOnly ? [] : ["-e", provider]), "-e", join(dist, "pi-extension.js"),
-        "--model", "fixture/native", ...args], cwd, env, cleanup));
+    pi(args: string[] = [], { bin, model = "fixture/native" }: { bin?: string; model?: string | null } = {}) {
+      return piClient(start([...(bin ? [] : [piScript]), "--mode", "rpc", "--no-extensions", ...(options.modelsOnly ? [] : ["-e", provider]), "-e", join(dist, "pi-extension.js"),
+        ...(model ? ["--model", model] : []), ...args], cwd, env, cleanup, bin));
     },
     mcp() { return mcpClient(start([join(cache, "mcp-server.mjs")], host, env, cleanup)); },
     cliMcp() { return mcpClient(cli(["mcp"])); },
@@ -180,8 +181,8 @@ export async function fixture(fn: (f: Fixture) => Promise<void>, options: SetupO
   if (errors.length > 1) throw new AggregateError(errors, "E2E journey and/or teardown failed");
 }
 
-function start(args: string[], cwd: string, env: NodeJS.ProcessEnv, cleanup: (() => Promise<unknown>)[]) {
-  const child = spawn(process.execPath, args, { cwd, env, stdio: "pipe" });
+function start(args: string[], cwd: string, env: NodeJS.ProcessEnv, cleanup: (() => Promise<unknown>)[], bin = process.execPath) {
+  const child = spawn(bin, args, { cwd, env, stdio: "pipe" });
   let stderr = "", stdout = "";
   const transcript = () => `${stderr}\n${stdout.slice(-6000)}`;
   const frames = journal<ReturnType<typeof JSON.parse>>(transcript);
