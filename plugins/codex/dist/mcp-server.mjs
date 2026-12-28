@@ -11809,7 +11809,7 @@ import { join as join13 } from "node:path";
 
 // src/surfaces/cli-commands.ts
 async function packageVersion() {
-  if (true) return "0.13.0";
+  if (true) return "0.13.1";
   const manifest = JSON.parse(await readFile2(new URL("../../package.json", import.meta.url), "utf8"));
   if (manifest !== null && typeof manifest === "object" && "version" in manifest && typeof manifest.version === "string") {
     return manifest.version;
